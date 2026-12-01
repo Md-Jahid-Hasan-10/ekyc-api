@@ -2,13 +2,36 @@ spring:
   application:
     name: ekyc-api
 
-  # Postgres. The connection URL points at the `ekyc` database with the `shared` schema —
-  # the one schema BOTH deployables are allowed to touch. Every other schema is owned by a
-  # single module and reached through its own role. See MASTER.md §3.
+  # Postgres. There is ONE database and SEVERAL roles — the module boundary is
+  # enforced by Postgres roles and row-level security, not by separate servers.
+  #
+  # Each schema is reached through its OWN role. The API owns four schemas —
+  # auth, client, session, workflow — and owns `shared` as ekyc_shared_owner
+  # so its Flyway can run the outbox migrations (decision D39).
+  #
+  # There is deliberately NO single "EKYC_DB_USER" for the application. One user
+  # for the whole API would give it one identity across every schema, which is
+  # exactly the boundary the design exists to enforce. Task 3.1's FlywayFactory
+  # replaces this single datasource with one per schema; the values below are
+  # the names those datasources bind to.
+  #
+  # The variable naming is EKYC_DB_USER_<SCHEMA>, the same convention the
+  # worker uses, so the compose override can set both sides the same way.
   datasource:
     url: ${EKYC_DB_URL:jdbc:postgresql://localhost:5432/ekyc}
-    username: ${EKYC_DB_USER:ekyc_api_app}
     password: ${EKYC_DB_PASSWORD:ekyc_local_dev}
+    # The administrative role. Used only to create schemas and run privileged
+    # setup — NOT the role the application connects as.
+    owner-username: ${EKYC_DB_OWNER_USER:ek_admin}
+    owner-password: ${EKYC_DB_OWNER_PASSWORD:ek_admin}
+    # One role per schema the API owns.
+    usernames:
+      auth: ${EKYC_DB_USER_AUTH:ekyc_auth_app}
+      client: ${EKYC_DB_USER_CLIENT:ekyc_client_app}
+      session: ${EKYC_DB_USER_SESSION:ekyc_session_app}
+      workflow: ${EKYC_DB_USER_WORKFLOW:ekyc_workflow_app}
+      # The API OWNS `shared` — it runs the migrations that create the outbox.
+      shared: ${EKYC_DB_USER_SHARED:ekyc_shared_owner}
     hikari:
       pool-name: ekyc-api-pool
       maximum-pool-size: 10
