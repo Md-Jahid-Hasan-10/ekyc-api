@@ -1,0 +1,69 @@
+spring:
+  application:
+    name: ekyc-api
+
+  # Postgres. The connection URL points at the `ekyc` database with the `shared` schema —
+  # the one schema BOTH deployables are allowed to touch. Every other schema is owned by a
+  # single module and reached through its own role. See MASTER.md §3.
+  datasource:
+    url: ${EKYC_DB_URL:jdbc:postgresql://localhost:5432/ekyc}
+    username: ${EKYC_DB_USER:ekyc_api_app}
+    password: ${EKYC_DB_PASSWORD:ekyc_local_dev}
+    hikari:
+      pool-name: ekyc-api-pool
+      maximum-pool-size: 10
+      minimum-idle: 2
+      connection-timeout: 30000
+
+  jpa:
+    hibernate:
+      # Flyway owns the schema. Hibernate must never write DDL.
+      ddl-auto: validate
+    open-in-view: false
+    properties:
+      hibernate:
+        default_schema: shared
+        jdbc:
+          lob:
+            non_contextual_creation: true
+
+  flyway:
+    enabled: false        # migrations are per-schema and applied by the schema owner, not the API
+    locations: classpath:db/migration
+
+  kafka:
+    bootstrap-servers: ${EKYC_KAFKA_BOOTSTRAP:localhost:9092}
+    consumer:
+      group-id: ${EKYC_KAFKA_GROUP:ekyc-api}
+      auto-offset-reset: earliest
+      enable-auto-commit: false
+    producer:
+      key-serializer: org.apache.kafka.common.serialization.StringSerializer
+      value-serializer: org.springframework.kafka.support.serializer.JsonSerializer
+    properties:
+      spring.json.add.type.headers: false
+
+  data:
+    redis:
+      host: ${EKYC_REDIS_HOST:localhost}
+      port: ${EKYC_REDIS_PORT:6379}
+
+server:
+  port: ${EKYC_API_PORT:8080}
+  shutdown: graceful
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info,metrics,prometheus
+  endpoint:
+    health:
+      probes:
+        enabled: true
+      show-details: when-authorized
+
+logging:
+  level:
+    root: INFO
+    com.ekyc: ${EKYC_LOG_LEVEL:INFO}
