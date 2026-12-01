@@ -1,0 +1,35 @@
+# --- Build output ---
+target/
+*.jar
+*.war
+*.class
+
+# --- Maven wrapper (the wrapper jar is downloaded, not committed) ---
+.mvn/wrapper/maven-wrapper.jar
+
+# --- IDE ---
+.idea/
+*.iml
+*.ipr
+*.iws
+.vscode/
+*.classpath
+*.project
+.settings/
+nbproject/
+
+# --- Local config / secrets ---
+.env
+.env.*
+!.env.example
+application-local.yml
+application-local.yaml
+application-local.properties
+
+# --- Logs ---
+*.log
+logs/
+
+# --- OS ---
+.DS_Store
+Thumbs.db
