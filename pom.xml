@@ -29,7 +29,7 @@
         <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
         <lombok.version>1.18.36</lombok.version>
         <testcontainers.version>1.21.3</testcontainers.version>
-        <contracts.version>0.1.0-SNAPSHOT</contracts.version>
+        <contracts.version>0.1.0</contracts.version>
     </properties>
 
     <dependencies>
@@ -88,14 +88,13 @@
             The shared vocabulary. This is installed locally with `mvn clean install` in
             ekyc-common-contracts (decision D4 — there is no artifact registry).
 
-            NOTE: this is 0.1.0-SNAPSHOT for now. It must be switched to the published
-            0.1.0 jar once task 2.9 lands and the contracts library is finalised.
+            0.1.0 is the first released contract surface (task 2.9). A change to it from
+            here on is a breaking change for every consumer and gets its own version.
         -->
         <dependency>
             <groupId>com.ekyc</groupId>
             <artifactId>ekyc-common-contracts</artifactId>
             <version>${contracts.version}</version>
-            <!-- TODO(0.4): switch to 0.1.0 once task 2.9 (contracts finalisation) lands. -->
         </dependency>
 
         <!-- Test -->
