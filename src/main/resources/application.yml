@@ -158,6 +158,59 @@ management:
       probes:
         enabled: true
       show-details: when-authorized
+      # ---------------------------------------------------------------------------
+      # THE TWO HEALTH GROUPS — task 4.3.
+      #
+      # They are NOT the same question, and merging them is how a database outage turns
+      # into a restart storm:
+      #
+      #   LIVENESS  — "is this process worth keeping?" The answer is about the JVM, not
+      #               about the dependencies. If Postgres is down, the API can still serve
+      #               cached reads and drain connections. Restarting it would not fix
+      #               Postgres, and would make the outage worse.
+      #
+      #   READINESS — "should traffic be sent here?" The answer IS about the
+      #               dependencies. A service that cannot reach Postgres or Kafka must
+      #               be taken out of the load balancer's rotation, and put back when
+      #               they return.
+      #
+      # The groups are SEPARATE on purpose, and Kubernetes reads them separately:
+      # a failing liveness probe kills the pod, a failing readiness probe only removes
+      # it from the service endpoints.
+      #
+      # `livenessState` and `readinessState` are Spring's own indicators — the
+      # AvailabilityChangeEvent ones. `db`, `kafka` and `redis` are the dependencies.
+      # `kafka` and `redis` are contributed by the custom indicators in
+      # com.ekyc.api.actuator; Boot has a Redis one but NO Kafka one.
+      #
+      # The liveness group deliberately includes NOTHING but the liveness state. Adding
+      # `db` to it would mean a database blip restarts every API pod — turning a
+      # recoverable dependency outage into a full outage.
+      # ---------------------------------------------------------------------------
+      group:
+        liveness:
+          include: livenessState
+        readiness:
+          include: readinessState,db,kafka,redis
+      # A single failing indicator must fail the whole group. The default for
+      # `additional-path` is "never", which would let a failing indicator be ignored
+      # unless a path server-side was ALSO down — the wrong way round.
+      additional-path: server:/health/liveness
+  info:
+    # The /actuator/info payload. Build information is what makes it worth exposing:
+    # "which commit is this process running?" is the first question asked when a
+    # running instance behaves differently from the one in the repository.
+    env:
+      enabled: true
+    java:
+      enabled: true
+    os:
+      enabled: true
+  prometheus:
+    # The scrape target must be named, or Prometheus has nothing to scrape.
+    metrics:
+      export:
+        enabled: true
 
 logging:
   level:
