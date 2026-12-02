@@ -93,6 +93,9 @@ class ActuatorHealthIT {
     @Autowired
     private HealthEndpointGroups healthEndpointGroups;
 
+    @Autowired
+    private org.springframework.context.ApplicationContext context;
+
     @Test
     @DisplayName("the health endpoint reports UP and names both groups")
     void healthEndpointIsUpAndNamesBothGroups() {
@@ -173,6 +176,30 @@ class ActuatorHealthIT {
                             + "or thread stacks", path)
                     .isNotEqualTo(HttpStatus.OK);
         }
+    }
+
+    @Test
+    @DisplayName("there is NO generated security password — the platform has no user record")
+    void thereIsNoGeneratedSecurityPassword() {
+        // Boot's `UserDetailsServiceAutoConfiguration` creates an in-memory user with a
+        // generated password and prints it in the startup log. MEASURED, not assumed: that
+        // password still authenticates against the AuthenticationManager even though no
+        // endpoint uses HTTP Basic — so the platform was accepting a credential it did not
+        // intend to have, one that changes on every restart and that is written to the log
+        // aggregator where it is durable and readable by anyone with log access.
+        //
+        // The autoconfiguration is excluded in `EkycApiApplication`, so there is no
+        // `UserDetailsService` bean at all.
+        assertThat(context.getBeanNamesForType(
+                org.springframework.security.core.userdetails.UserDetailsService.class))
+                .as("the API authenticates by API key and by JWT; there is no user record to "
+                        + "look up, so Boot's default in-memory user must not exist")
+                .isEmpty();
+
+        assertThat(context.getBeanNamesForType(
+                org.springframework.security.provisioning.InMemoryUserDetailsManager.class))
+                .as("the generated password must be gone, not merely unreferenced")
+                .isEmpty();
     }
 
     @Test

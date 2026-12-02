@@ -122,5 +122,21 @@ logging:
   level:
     root: INFO
     com.ekyc: ${EKYC_LOG_LEVEL:INFO}
-  pattern:
-    console: "%d{yyyy-MM-dd'T'HH:mm:ss.SSSXXX} %-5level [%X{correlationId:-}] %logger{36} - %msg%n"
+  # ---------------------------------------------------------------------------
+  # There is deliberately NO `pattern.console` here.
+  #
+  # A `pattern.console` overrides the structured format, and the structured format is
+  # the contract: hand-off H6 requires ONE correlation ID to appear in the API's log,
+  # the worker's log AND the stored `audit_events` row — an incident is read by
+  # joining the two sides' lines on that ID. A line in one format and a line in the
+  # other cannot be joined, and the trace breaks at the seam with no error to show
+  # for it.
+  #
+  # The base `application.yml` sets `logging.structured.format.console: logstash` and
+  # `logging.structured.json.context.include: false`, and this profile inherits both.
+  # A log line's shape must not depend on which profile produced it — a format that
+  # changes with the profile is a format that is only ever tested in one of them, and
+  # the profile nobody tests is the one that goes wrong in production.
+  #
+  # The old pattern is preserved in git history if it is ever wanted back.
+  # ---------------------------------------------------------------------------

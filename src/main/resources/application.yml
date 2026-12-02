@@ -216,6 +216,46 @@ logging:
   level:
     root: INFO
     com.ekyc: ${EKYC_LOG_LEVEL:INFO}
+  # ---------------------------------------------------------------------------
+  # The log format — task 4.2. ONE JSON OBJECT PER LINE.
+  #
+  # `logstash` is Spring Boot's own structured format (Boot 3.4+), so the platform gets
+  # JSON logging without a third-party encoder and without a second dependency to keep in
+  # step between the API and the worker. Boot swaps the console encoder for a
+  # `StructuredLogEncoder` when this property is set, and it does so BEFORE the application
+  # logs anything — so there is no window in which a line is emitted in the old format.
+  #
+  # The resulting line carries: @timestamp, level, level_value, logger_name, thread_name,
+  # message, the four context fields from the MDC (correlationId, traceId, clientId, event),
+  # the `service` member added by `com.ekyc.api.common.JsonLoggingConfig`, and stack_trace
+  # when an exception was logged.
+  #
+  # WHY IT IS SET HERE AND NOT IN A PROFILE FILE. A log line's shape must not depend on
+  # which profile produced it — a format that changes with the profile is a format that is
+  # only ever tested in one of them, and the profile nobody tests is the one that goes
+  # wrong in production. This is set identically in every environment, including the
+  # no-profile test context.
+  # ---------------------------------------------------------------------------
+  structured:
+    format:
+      console: logstash
+    json:
+      # ---------------------------------------------------------------------------
+      # The MDC is NOT written by Boot's formatter.
+      #
+      # `com.ekyc.api.common.JsonLoggingConfig` writes the four context fields itself,
+      # each with a defined behaviour when the MDC has no value for it. If Boot wrote the
+      # MDC too, every line would carry the field TWICE — and a JSON object with two
+      # `correlationId` keys is not something a log aggregator should have to parse.
+      #
+      # The reason the platform wants its own writer is the correlation ID: it must be on
+      # EVERY line, including the ones written outside a request (a Kafka admin thread, a
+      # scheduler, a shutdown hook). Boot's MDC dump omits a key that is absent, so on those
+      # threads the field would simply vanish — and a field that is sometimes present and
+      # sometimes absent cannot be queried reliably.
+      # ---------------------------------------------------------------------------
+      context:
+        include: false
 
 # ---------------------------------------------------------------------------
 # The per-schema datasources — task 3.1.

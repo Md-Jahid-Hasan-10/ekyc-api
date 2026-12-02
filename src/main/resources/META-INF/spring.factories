@@ -1,0 +1,12 @@
+# The platform's structured-log customizer — task 4.2.
+#
+# Boot loads every `StructuredLoggingJsonMembersCustomizer` registered under this key and
+# applies each one to the JSON members of every structured log line. This is Boot's own
+# supported extension point (Spring Boot 3.4+), which is why the platform adds the
+# `service` member here rather than pulling in a third-party JSON encoder.
+#
+# The alternative — a hand-written Logback encoder — would have meant a dependency to keep
+# in step across two deployables, and a field list declared in a class rather than
+# asserted by a test.
+org.springframework.boot.logging.structured.StructuredLoggingJsonMembersCustomizer=\
+com.ekyc.api.common.JsonLoggingConfig
