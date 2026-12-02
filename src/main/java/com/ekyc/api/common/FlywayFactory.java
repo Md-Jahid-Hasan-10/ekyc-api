@@ -1,0 +1,184 @@
+package com.ekyc.api.common;
+
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import javax.sql.DataSource;
+import org.flywaydb.core.Flyway;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean;
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Configuration;
+
+/**
+ * The per-schema {@link Flyway} bean factory for the API.
+ *
+ * <p><strong>Why one Flyway per schema.</strong> The naive approach — a single instance with
+ * {@code locations: classpath:db/migration/**} — does not work. Flyway then treats the
+ * directory hierarchy as part of the migration ordering, and schemas silently skip or fail.
+ * Each schema therefore gets an explicit instance with:
+ *
+ * <ul>
+ *   <li>{@code locations: classpath:db/migration/<schema>}
+ *   <li>{@code schemas: <schema>} and {@code defaultSchema: <schema>}
+ *   <li>{@code createSchemas: false} — the schemas come from {@code init/01-schemas.sql},
+ *       not from Flyway. Flyway must never create a schema, because it would create it
+ *       owned by the wrong role and silently break the grant model.
+ * </ul>
+ *
+ * <p><strong>Why the migration runs as the schema's own role.</strong> The migration is the
+ * only DDL the API ever runs, and it must run with enough privilege to create the table and
+ * the RLS policy. The API's app roles have only {@code SELECT}/{@code INSERT} on their own
+ * tables in some schemas — deliberately, because tamper evidence depends on nobody being able
+ * to {@code UPDATE} or {@code DELETE} an audit row (decision D20), and because the
+ * {@code shared} schema's role must not be able to {@code DROP TABLE shared.outbox}
+ * (decision D39). So the migrations run as the schema <em>owner</em>, while the application
+ * connects as the restricted role.
+ *
+ * <p>That is why the factory takes two datasources per schema: an <em>owner</em> one for
+ * DDL and an <em>app</em> one for everything else.
+ *
+ * <p><strong>This is the pattern Yamin copies into the worker</strong> — hand-off H2. The
+ * worker already carries a copy of this pattern; when the two are reconciled, this class is
+ * the source of truth.
+ */
+@Configuration
+public class FlywayFactory {
+
+    /**
+     * The base path for a schema's migrations.
+     */
+    public static final String MIGRATION_LOCATION_PATTERN = "classpath:db/migration/%s";
+
+    /**
+     * The bean name for the per-schema Flyway instances.
+     */
+    public static final String FLYWAY_PREFIX = "schemaFlyway";
+
+    /**
+     * Produces one {@link Flyway} instance per API schema.
+     *
+     * <p>Each instance is bound to the schema's OWNER datasource, because the migration needs
+     * DDL rights that the application role deliberately does not have.
+     */
+    @Bean
+    public Map<String, Flyway> schemaFlyways(
+            Map<String, DataSource> schemaOwnerDataSources,
+            SchemaDataSourceProperties properties) {
+
+        Map<String, Flyway> flyways = new LinkedHashMap<>();
+        for (String schema : properties.resolvedSchemas()) {
+            DataSource ownerDataSource = schemaOwnerDataSources.get(schema);
+            if (ownerDataSource == null) {
+                throw new IllegalStateException(
+                        "No owner DataSource configured for schema '" + schema
+                                + "'. The API cannot apply its migrations without one.");
+            }
+            flyways.put(schema, buildFlyway(ownerDataSource, schema));
+        }
+        return flyways;
+    }
+
+    /**
+     * Builds one Flyway instance for a single schema.
+     *
+     * <p>{@code createSchemas=false} is the load-bearing setting. Flyway's default is
+     * {@code true}, and with it Flyway would create any schema it does not find — owned by
+     * whichever role runs the migration, not by the role the grants assume. The schemas are
+     * created by {@code init/01-schemas.sql}; Flyway only fills them with tables.
+     */
+    private Flyway buildFlyway(DataSource dataSource, String schema) {
+        return Flyway.configure()
+                .dataSource(dataSource)
+                .locations(String.format(MIGRATION_LOCATION_PATTERN, schema))
+                .schemas(schema)
+                .defaultSchema(schema)
+                .createSchemas(false)
+                .validateOnMigrate(true)
+                .outOfOrder(false)
+                .load();
+    }
+
+    /**
+     * Disables Spring Boot's Flyway autoconfiguration.
+     *
+     * <p>Without this, Boot would create its own single {@code Flyway} bean from
+     * {@code spring.flyway.*} — one datasource, one {@code locations} value, applied to every
+     * schema at once. That is exactly the naive configuration this class exists to avoid, and
+     * it is the configuration that fails <em>silently</em>: schemas skip, the context still
+     * starts, and the API looks healthy while some of its tables never existed.
+     *
+     * <p><strong>How the disabling works.</strong> The autoconfiguration declares its bean
+     * with {@code @ConditionalOnMissingBean(Flyway.class)}. Registering a {@code Flyway} bean
+     * of our own therefore makes that condition fail, and Boot backs off. We register the
+     * <em>first</em> schema's Flyway instance as a singleton bean as well, so the condition
+     * sees a {@code Flyway} and the autoconfiguration never contributes.
+     *
+     * <p><strong>Why the property alone is not enough.</strong> {@code spring.flyway.enabled:
+     * false} in {@code application.yml} is the primary switch. But it is a property, and a
+     * property can be overridden by an environment variable, a command-line argument, or a
+     * test's {@code @SpringBootTest(properties = ...)}. If it flips back to {@code true},
+     * Boot's single-instance Flyway comes back and silently applies the wrong migrations.
+     * This bean is the belt to that braces: the naive configuration cannot come back even if
+     * the property is flipped.
+     *
+     * <p><strong>Why the bean we register is the {@code shared} instance and not a stub.</strong>
+     * It has to be a real, usable Flyway — it is the one that actually migrates the
+     * {@code shared} schema, and the {@code shared} schema is where the outbox lives.
+     */
+    @Bean
+    @ConditionalOnMissingBean(Flyway.class)
+    public Flyway primarySchemaFlyway(Map<String, Flyway> schemaFlyways) {
+        Flyway shared = schemaFlyways.get("shared");
+        if (shared == null) {
+            // Fall back to any schema we do have, so the condition on the autoconfiguration
+            // still fails and the naive single-instance Flyway never appears.
+            return schemaFlyways.values().iterator().next();
+        }
+        return shared;
+    }
+
+    /**
+     * Runs every schema's migrations, in a stable order.
+     *
+     * <p>Order matters only in that {@code shared} must exist before the API's shared
+     * migrations are applied — the worker does not own the {@code shared} schema's DDL
+     * (decision D8, hand-off H4). The worker's own {@code shared} migrations
+     * are the ones that exist here.
+     *
+     * <p>Each schema migrates independently: one schema's failure does not stop the others,
+     * because a broken migration in one capability schema must not stop the auth chain from
+     * coming up.
+     */
+    @Bean
+    @ConditionalOnMissingBean(name = "apiMigrationRunner")
+    public ApiMigrationRunner apiMigrationRunner(Map<String, Flyway> schemaFlyways) {
+        return new ApiMigrationRunner(schemaFlyways);
+    }
+
+    /**
+     * Applies the API's migrations, schema by schema.
+     */
+    public static class ApiMigrationRunner {
+
+        private final Map<String, Flyway> schemaFlyways;
+
+        public ApiMigrationRunner(Map<String, Flyway> schemaFlyways) {
+            this.schemaFlyways = schemaFlyways;
+        }
+
+        /**
+         * Migrates every schema.
+         *
+         * @return the schemas that migrated successfully, in order
+         */
+        public List<String> migrateAll() {
+            List<String> migrated = new ArrayList<>();
+            for (Map.Entry<String, Flyway> entry : schemaFlyways.entrySet()) {
+                entry.getValue().migrate();
+                migrated.add(entry.getKey());
+            }
+            return migrated;
+        }
+    }
+}

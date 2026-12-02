@@ -146,6 +146,21 @@
             </plugin>
 
             <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-surefire-plugin</artifactId>
+                <configuration>
+                    <!--
+                        Surefire runs the unit tests; failsafe (the `integration` profile)
+                        runs the *IT classes. Without this exclusion, `./mvnw clean verify`
+                        would try to start Testcontainers on a machine with no Docker.
+                    -->
+                    <excludes>
+                        <exclude>**/*IT.java</exclude>
+                    </excludes>
+                </configuration>
+            </plugin>
+
+            <plugin>
                 <groupId>org.springframework.boot</groupId>
                 <artifactId>spring-boot-maven-plugin</artifactId>
                 <configuration>
@@ -159,4 +174,45 @@
             </plugin>
         </plugins>
     </build>
+
+    <profiles>
+        <!--
+            The integration profile. MASTER.md §5 Rule 8 names the two commands:
+
+              ./mvnw clean verify              build + unit tests
+              ./mvnw verify -Pintegration     Testcontainers, real Postgres and Kafka
+
+            The `IT` suffix is the convention: failsafe runs the *IT classes and surefire
+            runs everything else. That split is what lets `./mvnw clean verify` stay fast
+            and free of Docker, while the integration suite gets its own explicit command.
+
+            Stage 3 lives almost entirely in this profile — the RLS proof is an integration
+            test against a real Postgres, because a superuser bypasses RLS and the test would
+            pass while the production connection fails.
+        -->
+        <profile>
+            <id>integration</id>
+            <build>
+                <plugins>
+                    <plugin>
+                        <groupId>org.apache.maven.plugins</groupId>
+                        <artifactId>maven-failsafe-plugin</artifactId>
+                        <configuration>
+                            <includes>
+                                <include>**/*IT.java</include>
+                            </includes>
+                        </configuration>
+                        <executions>
+                            <execution>
+                                <goals>
+                                    <goal>integration-test</goal>
+                                    <goal>verify</goal>
+                                </goals>
+                            </execution>
+                        </executions>
+                    </plugin>
+                </plugins>
+            </build>
+        </profile>
+    </profiles>
 </project>
