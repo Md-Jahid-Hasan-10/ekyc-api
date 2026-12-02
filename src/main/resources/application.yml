@@ -398,3 +398,36 @@ ekyc:
     minimum-password-length: ${EKYC_AUTH_MIN_PASSWORD_LENGTH:12}
     # FALSE. See the header.
     expose-reset-token: ${EKYC_AUTH_EXPOSE_RESET_TOKEN:false}
+
+  # ---------------------------------------------------------------------------
+  # The session module — task 8.1.
+  #
+  # THE TWO TTLs ARE SEPARATE, AND THEY MEASURE DIFFERENT THINGS.
+  #
+  #   handoff-code-ttl — TEN MINUTES. The window in which a handoff code can be
+  #     exchanged for a session token. It is short because the code travels by SMS, by
+  #     email and through a link in a message the customer may not open for hours. A
+  #     code valid for a day is a code sitting in someone's inbox for a day.
+  #
+  #   session-ttl — TWENTY-FOUR HOURS. The window in which the customer may resume and
+  #     finish the journey. It is long because the journey includes a human reading a
+  #     document, and because the resume flow (task 8.4) must work for a customer who
+  #     comes back the next day.
+  #
+  # WHY THE SESSION TTL IS NOT "UNTIL THE CUSTOMER IS DONE". Because a session that
+  # never ends is a session whose token never stops working, and the whole point of
+  # the opaque-token design is that the session's STATE decides the token's authority.
+  # A hard expiry is the backstop that keeps an abandoned session from leaving a live
+  # credential behind indefinitely.
+  # ---------------------------------------------------------------------------
+  session:
+    session-ttl: ${EKYC_SESSION_TTL:24h}
+    handoff-code-ttl: ${EKYC_HANDOFF_CODE_TTL:10m}
+    # The base URL of the hosted flow. The handoff URL is built from it, so it is a
+    # DEPLOYMENT SETTING and not a constant — a hardcoded host would send every
+    # customer to whichever environment the build happened to be made in.
+    #
+    # The prod profile uses a BARE `${EKYC_WEB_BASE_URL}` with no default, so a
+    # production deploy that forgot to set it fails the startup validator rather than
+    # sending real customers to localhost.
+    web-base-url: ${EKYC_WEB_BASE_URL:http://localhost:3000}

@@ -103,6 +103,7 @@ public class ProfileRequiredEnvValidator implements BeanFactoryPostProcessor {
         requirements.put("ekyc.cors.allowed-origins", "EKYC_CORS_ALLOWED_ORIGINS");
         requirements.put("ekyc.encryption.master-key", "EKYC_ENCRYPTION_MASTER_KEY");
         requirements.put("ekyc.jwt.secret", "EKYC_JWT_SECRET");
+        requirements.put("ekyc.session.web-base-url", "EKYC_WEB_BASE_URL");
         return Collections.unmodifiableMap(requirements);
     }
 

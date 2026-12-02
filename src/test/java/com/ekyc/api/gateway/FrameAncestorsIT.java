@@ -6,6 +6,7 @@ import java.util.UUID;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
+import com.ekyc.api.common.IntegrationTestSecrets;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.context.TestConfiguration;
@@ -98,6 +99,11 @@ class FrameAncestorsIT {
         registry.add("spring.datasource.url", POSTGRES::getJdbcUrl);
         registry.add("spring.datasource.username", POSTGRES::getUsername);
         registry.add("spring.datasource.password", POSTGRES::getPassword);
+
+        // The encryption master key. The service decodes it in its constructor, so a
+        // missing key refuses the boot.
+        registry.add("ekyc.encryption.master-key",
+                () -> IntegrationTestSecrets.ENCRYPTION_MASTER_KEY);
     }
 
     /** The tenant WITH configured frame origins. */

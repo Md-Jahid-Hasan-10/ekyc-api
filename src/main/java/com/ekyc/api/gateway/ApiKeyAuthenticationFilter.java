@@ -120,6 +120,8 @@ public class ApiKeyAuthenticationFilter extends OncePerRequestFilter {
      *       sign in</li>
      *   <li>{@code /api/v1/auth/reset-password} — carries the reset token</li>
      *   <li>{@code /api/v1/auth/accept-invite} — carries the invitation token</li>
+     *   <li>{@code /api/v1/sessions/exchange} — exchanges a handoff code for a session
+     *       token, so it carries its own credential</li>
      * </ul>
      *
      * <p><strong>NOTHING ELSE UNDER {@code /api/v1/} IS EXEMPT.</strong> Every other path
@@ -127,8 +129,14 @@ public class ApiKeyAuthenticationFilter extends OncePerRequestFilter {
      * DASHBOARD route — which is authenticated by the staff JWT — is unaffected, and no
      * bank-facing endpoint loses its key.
      *
-     * <p>A test asserts both halves of this: that every exempted path is one of the six
-     * above, and that a path like {@code /api/v1/sessions} is still refused without a key.
+     * <p><strong>THE SESSION-CREATION ROUTE IS NOT EXEMPT.</strong>
+     * {@code /api/v1/kyc-sessions} is a BANK-facing endpoint and it demands the bank's API
+     * key like any other. Only the EXCHANGE is exempt, because only the exchange is called
+     * by the customer — who has no API key and must never have one.
+     *
+     * <p>A test asserts both halves of this: that every exempted path is one of the seven
+     * above, and that a path like {@code /api/v1/kyc-sessions} is still refused without a
+     * key.
      */
     static final List<String> EXEMPT_PATH_PREFIXES = List.of(
             "/api/v1/auth/login",
@@ -136,7 +144,8 @@ public class ApiKeyAuthenticationFilter extends OncePerRequestFilter {
             "/api/v1/auth/logout",
             "/api/v1/auth/forgot-password",
             "/api/v1/auth/reset-password",
-            "/api/v1/auth/accept-invite");
+            "/api/v1/auth/accept-invite",
+            "/api/v1/sessions/exchange");
 
     private final ApiKeyResolver resolver;
 

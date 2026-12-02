@@ -136,6 +136,24 @@ ekyc:
   cors:
     allowed-origins: ${EKYC_CORS_ALLOWED_ORIGINS}
 
+  # ---------------------------------------------------------------------------
+  # The session module — task 8.1.
+  #
+  # THE WEB BASE URL IS BARE, AND THAT IS THE POINT.
+  #
+  # The handoff URL is what the bank sends to the customer. It is built from this value,
+  # so a wrong value sends real customers to the wrong place — to a staging host, or to
+  # nothing at all. There is no default here, and the startup validator from task 4.1
+  # fails the boot naming EKYC_WEB_BASE_URL if it is not set.
+  #
+  # The TTLs are NOT bare. A missing TTL is not a security hole — it is a session that
+  # lives for a different length of time than intended, and the defaults in the base
+  # file are the correct ones. The base URL is different because its default is
+  # localhost, and localhost is never the right answer in production.
+  # ---------------------------------------------------------------------------
+  session:
+    web-base-url: ${EKYC_WEB_BASE_URL}
+
 logging:
   level:
     root: INFO

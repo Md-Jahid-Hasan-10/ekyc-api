@@ -27,13 +27,17 @@ import org.junit.jupiter.api.Test;
  * <p><strong>THE EXEMPTION IS A HOLE, SO IT NEEDS A TEST ON BOTH SIDES.</strong>
  *
  * <ul>
- *   <li>The exempt list must contain EXACTLY the six credential-issuing endpoints. One
+ *   <li>The exempt list must contain EXACTLY the seven credential-issuing endpoints. One
  *       more — say a bare {@code /api/v1/auth/} — would exempt the whole auth namespace,
  *       and a bank-facing endpoint could lose its key.</li>
  *   <li>Every OTHER path under {@code /api/v1/} must still be refused without a key. The
  *       exemption is the only thing protecting the rest of the API, and it is exactly the
  *       kind of change that widens by accident.</li>
  * </ul>
+ *
+ * <p><strong>THE SEVENTH ENTRY IS TASK 8.1's HANDOFF-CODE EXCHANGE</strong>, and it is
+ * the same category as the other six: an endpoint whose caller has no credential yet. The
+ * customer arrives with a handoff code and nothing else.
  */
 class AuthRouteExemptionTest {
 
@@ -61,10 +65,26 @@ class AuthRouteExemptionTest {
         // THE OTHER HALF OF THE CONTRACT. The exemption is a hole in the API's
         // authentication, and this is the assertion that says the hole is exactly as
         // small as it was meant to be.
+        //
+        // AND THE SESSION-CREATION ROUTE IS IN THIS LIST, DELIBERATELY. Creating a
+        // session is a BANK-facing act — the bank is asking the platform to start a
+        // journey for one of its customers — so it demands the bank's API key like every
+        // other bank-facing endpoint. Only the EXCHANGE is customer-facing, and only the
+        // exchange is exempt.
+        assertThat(ApiKeyAuthenticationFilter.isExempt("/api/v1/kyc-sessions")).isFalse();
         assertThat(ApiKeyAuthenticationFilter.isExempt("/api/v1/sessions")).isFalse();
         assertThat(ApiKeyAuthenticationFilter.isExempt("/api/v1/config")).isFalse();
         assertThat(ApiKeyAuthenticationFilter.isExempt("/api/v1/decisions")).isFalse();
         assertThat(ApiKeyAuthenticationFilter.isExempt("/api/v1/clients")).isFalse();
+    }
+
+    @Test
+    @DisplayName("the handoff-code exchange is exempt — it is how you GET a credential")
+    void theHandoffCodeExchangeIsExempt() {
+        // Task 8.1's exchange endpoint. The customer has no API key, no staff JWT and no
+        // session token — the handoff code IS their whole credential. Demanding an API key
+        // here would deadlock the journey in exactly the way the login endpoint did.
+        assertThat(ApiKeyAuthenticationFilter.isExempt("/api/v1/sessions/exchange")).isTrue();
     }
 
     @Test
@@ -79,32 +99,38 @@ class AuthRouteExemptionTest {
     }
 
     @Test
-    @DisplayName("the exempt list holds exactly six endpoints and no more")
-    void theExemptListHoldsExactlySixEndpoints() {
+    @DisplayName("the exempt list holds exactly seven endpoints and no more")
+    void theExemptListHoldsExactlySevenEndpoints() {
         // The count is the guard against the list widening by accident. A bare
         // "/api/v1/auth/" entry would exempt the whole auth namespace, and it would still
-        // be six entries if a real one were dropped in its place — so the count AND the
+        // be seven entries if a real one were dropped in its place — so the count AND the
         // contents are both asserted.
-        assertThat(ApiKeyAuthenticationFilter.EXEMPT_PATH_PREFIXES).hasSize(6);
+        assertThat(ApiKeyAuthenticationFilter.EXEMPT_PATH_PREFIXES).hasSize(7);
         assertThat(ApiKeyAuthenticationFilter.EXEMPT_PATH_PREFIXES).containsExactlyInAnyOrder(
                 "/api/v1/auth/login",
                 "/api/v1/auth/refresh",
                 "/api/v1/auth/logout",
                 "/api/v1/auth/forgot-password",
                 "/api/v1/auth/reset-password",
-                "/api/v1/auth/accept-invite");
+                "/api/v1/auth/accept-invite",
+                "/api/v1/sessions/exchange");
     }
 
     @Test
     @DisplayName("no exempt entry is a bare namespace prefix")
     void noExemptEntryIsABareNamespacePrefix() {
         // "/api/v1/auth/" as an entry would exempt EVERY auth path, including any future
-        // one. Every entry must name a COMPLETE endpoint.
+        // one. Every entry must name a COMPLETE endpoint — a specific path, not a subtree.
+        //
+        // THE RULE IS ABOUT SEGMENTS, NOT ABOUT THE NUMBER OF THEM. "/api/v1/auth/login"
+        // has two segments after the version prefix and names ONE endpoint.
+        // "/api/v1/auth/login/step" would have three and would exempt a whole sub-tree.
+        // "/api/v1/auth/" has one and a trailing slash, and would exempt the namespace.
         for (String prefix : ApiKeyAuthenticationFilter.EXEMPT_PATH_PREFIXES) {
-            assertThat(prefix).startsWith("/api/v1/auth/");
             assertThat(prefix).doesNotEndWith("/");
-            // A complete endpoint name has a segment after "auth/".
-            assertThat(prefix.substring("/api/v1/auth/".length())).doesNotContain("/");
+            String afterVersion = prefix.substring("/api/v1/".length());
+            // Exactly ONE or TWO segments — never a trailing slash, never three.
+            assertThat(afterVersion.split("/").length).isBetween(1, 2);
         }
     }
 
@@ -120,7 +146,8 @@ class AuthRouteExemptionTest {
                 "/api/v1/auth/logout",
                 "/api/v1/auth/forgot-password",
                 "/api/v1/auth/reset-password",
-                "/api/v1/auth/accept-invite");
+                "/api/v1/auth/accept-invite",
+                "/api/v1/sessions/exchange");
 
         assertThat(ApiKeyAuthenticationFilter.EXEMPT_PATH_PREFIXES)
                 .containsExactlyInAnyOrderElementsOf(controllerPaths);

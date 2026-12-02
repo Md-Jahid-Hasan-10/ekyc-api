@@ -8,6 +8,7 @@ import javax.sql.DataSource;
 import com.fasterxml.jackson.databind.JsonNode;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
+import com.ekyc.api.common.IntegrationTestSecrets;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.actuate.health.Health;
 import org.springframework.boot.actuate.health.HealthEndpointGroup;
@@ -85,6 +86,11 @@ class ActuatorHealthIT {
         // deliberately unreachable broker.
         registry.add("management.endpoint.health.group.readiness.include",
                 () -> "readinessState,db");
+
+        // The encryption master key. The service decodes it in its constructor, so a
+        // missing key refuses the boot.
+        registry.add("ekyc.encryption.master-key",
+                () -> IntegrationTestSecrets.ENCRYPTION_MASTER_KEY);
     }
 
     @Autowired

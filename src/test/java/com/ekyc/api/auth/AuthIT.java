@@ -2,6 +2,7 @@ package com.ekyc.api.auth;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import com.ekyc.api.common.IntegrationTestSecrets;
 import com.ekyc.api.gateway.ApiKeyResolver;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -97,9 +98,11 @@ class AuthIT {
      *
      * <p>The IT needs the secret to be SET, because the filters fail closed without one —
      * and a fail-closed filter would make every assertion here pass for the wrong reason.
+     *
+     * <p>The value itself lives in {@link IntegrationTestSecrets}, because the encryption
+     * master key is needed by every context-booting IT and the two belong together.
      */
-    private static final String JWT_SECRET =
-            "an-integration-test-signing-secret-of-adequate-length";
+    private static final String JWT_SECRET = IntegrationTestSecrets.JWT_SECRET;
 
     @DynamicPropertySource
     static void properties(DynamicPropertyRegistry registry) {
@@ -112,8 +115,13 @@ class AuthIT {
         registry.add("spring.datasource.username", POSTGRES::getUsername);
         registry.add("spring.datasource.password", POSTGRES::getPassword);
 
-        registry.add("ekyc.jwt.secret", () -> JWT_SECRET);
+        registry.add("ekyc.jwt.secret", () -> IntegrationTestSecrets.JWT_SECRET);
         registry.add("ekyc.jwt.issuer", () -> "ekyc-api");
+
+        // The encryption master key. See IntegrationTestSecrets — the service decodes it
+        // in its constructor, so a missing key refuses the boot.
+        registry.add("ekyc.encryption.master-key",
+                () -> IntegrationTestSecrets.ENCRYPTION_MASTER_KEY);
 
         // The lockout threshold, lowered so the test does not need five wrong passwords to
         // reach it. It is a policy number, and the policy is configuration — which is

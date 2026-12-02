@@ -9,6 +9,7 @@ import ch.qos.logback.classic.spi.ILoggingEvent;
 import ch.qos.logback.core.read.ListAppender;
 import com.ekyc.api.common.CorrelationIdHolder;
 import com.ekyc.api.common.JsonLoggingConfig;
+import com.ekyc.api.common.IntegrationTestSecrets;
 import jakarta.servlet.FilterChain;
 import jakarta.servlet.ServletException;
 import jakarta.servlet.http.HttpServletRequest;
@@ -94,6 +95,11 @@ class CorrelationIdIT {
         registry.add("spring.datasource.url", POSTGRES::getJdbcUrl);
         registry.add("spring.datasource.username", POSTGRES::getUsername);
         registry.add("spring.datasource.password", POSTGRES::getPassword);
+
+        // The encryption master key. The service decodes it in its constructor, so a
+        // missing key refuses the boot.
+        registry.add("ekyc.encryption.master-key",
+                () -> IntegrationTestSecrets.ENCRYPTION_MASTER_KEY);
     }
 
     /** The correlation ID this test sends, so it can look for exactly that value. */

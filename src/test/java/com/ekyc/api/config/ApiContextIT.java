@@ -7,6 +7,7 @@ import javax.sql.DataSource;
 import org.flywaydb.core.Flyway;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
+import com.ekyc.api.common.IntegrationTestSecrets;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.autoconfigure.flyway.FlywayAutoConfiguration;
 import org.springframework.boot.test.context.SpringBootTest;
@@ -65,6 +66,12 @@ class ApiContextIT {
         registry.add("spring.datasource.username", POSTGRES::getUsername);
         registry.add("spring.datasource.password", POSTGRES::getPassword);
         registry.add("spring.datasource.url", POSTGRES::getJdbcUrl);
+
+        // The encryption master key. The service decodes it in its constructor, so a
+        // missing key refuses the boot — which is the right behaviour in production and
+        // means every context-booting IT has to supply one.
+        registry.add("ekyc.encryption.master-key",
+                () -> IntegrationTestSecrets.ENCRYPTION_MASTER_KEY);
     }
 
     @Autowired

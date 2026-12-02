@@ -141,7 +141,8 @@ class ProfileSplitTest {
             "EKYC_REDIS_PASSWORD=prod-redis-password",
             "EKYC_CORS_ALLOWED_ORIGINS=https://dashboard.bank.example",
             "EKYC_ENCRYPTION_MASTER_KEY=prod-master-key",
-            "EKYC_JWT_SECRET=prod-jwt-secret"
+            "EKYC_JWT_SECRET=prod-jwt-secret",
+            "EKYC_WEB_BASE_URL=https://flow.bank.example"
         };
     }
 
