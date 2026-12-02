@@ -82,7 +82,13 @@ class TenantIsolationIT {
 
         java.util.Map<String, DataSource> ownerDataSources =
                 new SchemaDataSourceConfig().schemaOwnerDataSources(properties);
-        new FlywayFactory().schemaFlyways(ownerDataSources, properties).get("shared").migrate();
+        // The probe table is a TEST FIXTURE, so it is applied from the fixtures location.
+        // The real production migrations are not applied here — the shared schema's
+        // production tables are covered by SharedSchemaIT, and applying both in one
+        // Flyway location would collide on version 1.
+        new FlywayFactory()
+                .buildTestFixtureFlyway(ownerDataSources.get("shared"), "shared")
+                .migrate();
 
         // Seed as the OWNER. The owner cannot INSERT either — FORCE ROW LEVEL SECURITY
         // applies to the owner as well — so the seed has to state the tenant explicitly,

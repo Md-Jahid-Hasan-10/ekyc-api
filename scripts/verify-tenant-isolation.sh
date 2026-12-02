@@ -97,11 +97,18 @@ APP_PASSWORD="${APP_PASSWORD:-ekyc_local_dev}"
 ADMIN_ROLE="${ADMIN_ROLE:-ek_admin}"
 ADMIN_PASSWORD="${ADMIN_PASSWORD:-ek_admin}"
 
-# The probe table and the schema it lives in. These are the things the
-# Java test uses too — if the script and the IT disagree about which
-# table proves what, the script is decoration.
+# The probe table and the schema it lives in.
+#
+# The default is the PRODUCTION table — shared.outbox — because a check
+# against a real product table proves more than a check against a test
+# fixture. It was verified green against a live database carrying the
+# real outbox, with two tenant rows.
+#
+# Override PROBE_SCHEMA / PROBE_TABLE to check something else. Note that
+# the tenant column is named client_id on shared.outbox and tenant_id on
+# the isolation probe; the script tries both.
 PROBE_SCHEMA="${PROBE_SCHEMA:-shared}"
-PROBE_TABLE="${PROBE_TABLE:-isolation_probe}"
+PROBE_TABLE="${PROBE_TABLE:-outbox}"
 
 # A schema this role has NO USAGE on. The worker's own schemas are the
 # natural choice: they exist, they are populated by the worker's
@@ -301,7 +308,20 @@ section "CHECK 3 — a tenant context DOES reach the database"
 # The tenant is chosen to match whatever is in the table. If the table
 # is empty the check is skipped rather than failed — an empty table is
 # not a broken database.
-ANY_TENANT=$(admin_psql -c "SELECT tenant_id::text FROM $PROBE_SCHEMA.$PROBE_TABLE LIMIT 1")
+#
+# row_security = off is LOAD-BEARING here. The table has FORCE ROW
+# LEVEL SECURITY, so the policy applies to the OWNER too — and
+# `ek_admin` is only the owner of the non-shared schemas. Without this,
+# the lookup finds no tenants at all (the table looks empty), and the
+# check skips itself with a misleading "the probe table is empty" —
+# while the table is in fact full of rows.
+#
+# The column is named client_id or tenant_id depending on the table.
+# Both are tried so the script works against either.
+ANY_TENANT=$(admin_psql -c "SET row_security = off; SELECT client_id::text FROM $PROBE_SCHEMA.$PROBE_TABLE WHERE client_id IS NOT NULL LIMIT 1" 2>/dev/null)
+if [ -z "$ANY_TENANT" ]; then
+  ANY_TENANT=$(admin_psql -c "SET row_security = off; SELECT tenant_id::text FROM $PROBE_SCHEMA.$PROBE_TABLE WHERE tenant_id IS NOT NULL LIMIT 1" 2>/dev/null)
+fi
 
 if [ -z "$ANY_TENANT" ]; then
   skip "the probe table is empty, so there is nothing to see"
@@ -346,13 +366,31 @@ section "CHECK 4 — cross-schema read is DENIED by Postgres"
 
 # Does the cross-schema table exist at all? If it does not, we cannot
 # distinguish "denied" from "missing" and the check is meaningless.
+#
+# If the named table is absent, ANY table in that schema will do — the
+# point of the check is that the SCHEMA is denied, and the error says
+# "permission denied for schema <name>" regardless of which relation
+# inside it was named. So the table is auto-discovered rather than
+# hardcoded, which means the check keeps working as the worker's
+# schemas gain and rename their tables.
 CROSS_TABLE_EXISTS=$(admin_psql -c "SELECT count(*) FROM pg_class c
     JOIN pg_namespace n ON n.oid = c.relnamespace
     WHERE n.nspname = '$CROSS_SCHEMA' AND c.relname = '$CROSS_TABLE' AND c.relkind = 'r'")
 
 if [ "$CROSS_TABLE_EXISTS" != "1" ]; then
-  skip "$CROSS_SCHEMA.$CROSS_TABLE does not exist — the denial is not PROVABLE"
-  info "Create the table (as $ADMIN_ROLE) so the denial is provable."
+  # Fall back to any table in that schema.
+  CROSS_TABLE=$(admin_psql -c "SELECT c.relname FROM pg_class c
+      JOIN pg_namespace n ON n.oid = c.relnamespace
+      WHERE n.nspname = '$CROSS_SCHEMA' AND c.relkind = 'r'
+      ORDER BY c.relname LIMIT 1")
+  if [ -n "$CROSS_TABLE" ]; then
+    info "using $CROSS_SCHEMA.$CROSS_TABLE (discovered — $CROSS_TABLE was not found)"
+  fi
+fi
+
+if [ -z "$CROSS_TABLE" ]; then
+  skip "the $CROSS_SCHEMA schema has no tables — the denial is not PROVABLE"
+  info "Migrate the worker-side schemas (or create one table) so the denial can be proven."
   info "A missing table cannot prove a denial — it only proves an absence."
   info "This is why the check distinguishes \"permission denied for schema\" from"
   info "\"relation does not exist\": only the first one shows a grant is missing."

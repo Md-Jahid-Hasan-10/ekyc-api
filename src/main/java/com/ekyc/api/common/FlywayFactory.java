@@ -51,6 +51,27 @@ public class FlywayFactory {
     public static final String MIGRATION_LOCATION_PATTERN = "classpath:db/migration/%s";
 
     /**
+     * The base path for a schema's TEST-FIXTURE migrations.
+     *
+     * <p><strong>WHY THE FIXTURES LIVE SOMEWHERE ELSE.</strong> The isolation probe is a
+     * table that exists only so the RLS policy can be proven against. It is not part of the
+     * product's schema, and it must not be applied to a real database.
+     *
+     * <p>It also cannot share a location with the production migrations, because of how
+     * Flyway versions work. A location holds migrations named {@code V<n>__<name>.sql}, and
+     * two migrations with the same {@code n} in one location are an error: "Found more than
+     * one migration with version 1". The probe is {@code V1} (it is the first thing the
+     * shared schema ever had), and {@code shared.outbox} is also {@code V1} (it is the first
+     * thing the shared schema needs in production). Putting them in one location would make
+     * the shared schema unmigratable.
+     *
+     * <p>So the fixtures get their own location, and the tests that need them ask for that
+     * location explicitly. A test that wanted the probe would otherwise have to apply the
+     * real outbox migration too — which would put a production table in a test database.
+     */
+    public static final String TEST_FIXTURE_LOCATION_PATTERN = "classpath:db/test-fixtures/%s";
+
+    /**
      * The bean name for the per-schema Flyway instances.
      */
     public static final String FLYWAY_PREFIX = "schemaFlyway";
@@ -91,6 +112,29 @@ public class FlywayFactory {
         return Flyway.configure()
                 .dataSource(dataSource)
                 .locations(String.format(MIGRATION_LOCATION_PATTERN, schema))
+                .schemas(schema)
+                .defaultSchema(schema)
+                .createSchemas(false)
+                .validateOnMigrate(true)
+                .outOfOrder(false)
+                .load();
+    }
+
+    /**
+     * Builds a Flyway instance that applies a schema's TEST FIXTURES.
+     *
+     * <p>Used by the integration tests that need a table to prove the RLS policy against,
+     * without applying the schema's real production migrations. See
+     * {@link #TEST_FIXTURE_LOCATION_PATTERN} for why the fixtures need their own location.
+     *
+     * @param dataSource the schema's owner datasource — the fixtures need DDL rights
+     * @param schema     the schema the fixtures belong to
+     * @return the Flyway instance
+     */
+    public Flyway buildTestFixtureFlyway(DataSource dataSource, String schema) {
+        return Flyway.configure()
+                .dataSource(dataSource)
+                .locations(String.format(TEST_FIXTURE_LOCATION_PATTERN, schema))
                 .schemas(schema)
                 .defaultSchema(schema)
                 .createSchemas(false)

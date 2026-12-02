@@ -1,0 +1,85 @@
+-- =====================================================================
+--  db/migration/shared/V2__create_outbox_index.sql  —  task 5.4
+--
+--  THE PARTIAL INDEX ON THE OUTBOX.
+--
+--  -------------------------------------------------------------------
+--  WHY IT IS PARTIAL
+--
+--  The poller only ever asks one question:
+--
+--      SELECT id FROM shared.outbox
+--       WHERE published_at IS NULL
+--         AND attempts < ?
+--         AND (locked_until IS NULL OR locked_until < now())
+--       ORDER BY created_at
+--       LIMIT ?
+--       FOR UPDATE SKIP LOCKED
+--
+--  Once a row is published, `published_at` is set and the row is dead
+--  weight — it will never be claimed again. A full index on `created_at`
+--  would keep every published row in the index forever, and the index
+--  would grow without bound while the query's cost grew with it.
+--
+--  A PARTIAL index keeps only the rows the query can actually use:
+--
+--      CREATE INDEX ... ON shared.outbox (created_at) WHERE published_at IS NULL
+--
+--  The predicate in the index is the same predicate in the query, so
+--  Postgres uses the index for exactly this scan and ignores it for
+--  anything else. The index shrinks back to only the pending backlog as
+--  rows are published — which is the number that is actually small.
+--
+--  -------------------------------------------------------------------
+--  WHY THE PREDICATE IS `published_at IS NULL` AND NOT SOMETHING ELSE
+--
+--  The query has three conditions, and only one of them is in the index
+--  predicate:
+--
+--    published_at IS NULL   — IN the predicate. It is the "still
+--                              relevant" test. Rows that fail it are
+--                              never claimed again.
+--
+--    attempts < ?            — NOT in the predicate. The threshold is a
+--                              runtime value, so it cannot be. It is a
+--                              filter on top of the index scan.
+--
+--    locked_until < now()   — NOT in the predicate. `now()` changes
+--                              every statement, so it cannot be either.
+--
+--  The rule for a partial index predicate is that it must be
+--  IMMUTABLE — Postgres evaluates it once, at insert time, to decide
+--  whether the row belongs in the index at all. `now()` is not
+--  immutable, and `attempts < ?` is not either. Only `published_at IS
+--  NULL` survives that test.
+--
+--  So the index covers the pending backlog exactly, and the other two
+--  conditions are applied as a cheap filter while scanning it.
+--
+--  -------------------------------------------------------------------
+--  WHY A SEPARATE MIGRATION FILE
+--
+--  Because a migration is a unit that applies atomically and is
+--  recorded by its checksum. Adding the index to V1 would change V1's
+--  checksum, and every database that has already applied V1 would then
+--  fail Flyway's validation on the next deploy.
+--
+--  That is not hypothetical here — the worker's test fixtures already
+--  reference `V1__create_outbox.sql` and `V3__create_consumer_dedup.sql`
+--  by name, and the numbering is part of the contract between the two
+--  deployables. V2 for the index keeps V1's checksum stable.
+-- =====================================================================
+
+CREATE INDEX idx_outbox_unpublished ON shared.outbox (created_at)
+    WHERE published_at IS NULL;
+
+-- The poller's claim filters on `attempts` and `locked_until` too. A
+-- second index on the lease column helps when the backlog is large and
+-- many rows are locked rather than published.
+--
+-- The lease columns are NULL for a row that has never been claimed, and
+-- Postgres indexes NULLs, so `locked_until IS NULL` is a usable index
+-- condition. The index is partial on the same "still relevant" test, so
+-- it does not grow with the published history.
+CREATE INDEX idx_outbox_locked ON shared.outbox (locked_until)
+    WHERE published_at IS NULL;

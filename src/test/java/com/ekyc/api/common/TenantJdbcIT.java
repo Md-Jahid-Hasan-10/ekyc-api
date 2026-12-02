@@ -90,7 +90,9 @@ class TenantJdbcIT {
 
         java.util.Map<String, DataSource> ownerDataSources =
                 new SchemaDataSourceConfig().schemaOwnerDataSources(properties);
-        new FlywayFactory().schemaFlyways(ownerDataSources, properties).get("shared").migrate();
+        new FlywayFactory()
+                .buildTestFixtureFlyway(ownerDataSources.get("shared"), "shared")
+                .migrate();
 
         try (Connection connection = DriverManager.getConnection(
                         POSTGRES.getJdbcUrl(), POSTGRES.getUsername(), POSTGRES.getPassword());
