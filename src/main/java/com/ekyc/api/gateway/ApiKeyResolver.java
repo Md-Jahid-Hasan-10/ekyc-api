@@ -225,6 +225,83 @@ public class ApiKeyResolver {
     }
 
     /**
+     * Evicts one key's cached resolution.
+     *
+     * <p><strong>WHY THIS EXISTS, AND WHY IT IS NOT OPTIONAL. THE DEFECT WAS FOUND BY
+     * RUNNING THE LIVE API.</strong>
+     *
+     * <p>The cache holds the key's ROW VALUES — its status, its expiry, its grace window.
+     * The re-validation on the cached path checks those values, so the cache is safe
+     * against a POISONED entry. But it is NOT safe against a STALE one: the values it
+     * holds are the values the row had when the entry was written, and nothing tells the
+     * cache that the row has since changed.
+     *
+     * <p>So the sequence below happened, live, on a real database:
+     *
+     * <ol>
+     *   <li>A key is created and used. The resolution is cached — status {@code ACTIVE}.</li>
+     *   <li>The key is rotated. Its status becomes {@code EXPIRED} and it is given a
+     *       grace window. <strong>THE CACHED ENTRY STILL SAYS {@code ACTIVE}.</strong></li>
+     *   <li>The key is revoked, because it was compromised. The database says
+     *       {@code REVOKED}. <strong>THE CACHED ENTRY STILL SAYS {@code EXPIRED}.</strong></li>
+     *   <li>The compromised key keeps authenticating, for up to the cache's TTL.</li>
+     * </ol>
+     *
+     * <p>And the cached {@code EXPIRED} entry was the worst of the three states, because
+     * an {@code EXPIRED} key inside an open grace window is DELIBERATELY valid — that is
+     * the whole point of the window. So the stale entry was not merely stale, it was
+     * indistinguishable from a legitimately valid key.
+     *
+     * <p><strong>THE MEASURED PROOF, on the live stack.</strong>
+     *
+     * <pre>
+     *   # the key was revoked in the database:
+     *   SELECT status, revoked_at FROM client.api_keys WHERE id = '...' -&gt; REVOKED
+     *
+     *   # the cached entry still said EXPIRED:
+     *   GET ekyc:apikey:&lt;hash&gt; -&gt; 9fcba3a9-...|1111...|SANDBOX|EXPIRED||2026-12-09T...
+     *
+     *   # the revoked key authenticated:
+     *   curl -H "X-API-Key: &lt;the revoked key&gt;" .../api/v1/client/config-versions -&gt; HTTP 200
+     *
+     *   # after the cache entry was removed:
+     *   curl -H "X-API-Key: &lt;the revoked key&gt;" .../api/v1/client/config-versions -&gt; HTTP 401
+     * </pre>
+     *
+     * <p>The database was right the whole time. The cache was what made revocation not
+     * immediate, and the task says revocation is immediate.
+     *
+     * <p><strong>WHY A SHORT TTL IS NOT THE ANSWER.</strong> The cache TTL is five
+     * minutes, which bounds the window but does not close it. "Up to five minutes" is not
+     * "immediate", and a compromised key is the case where those five minutes are the
+     * five minutes that matter.
+     *
+     * <p><strong>WHY THE EVICTION FAILS LOUDLY-RATHER-THAN-SILENTLY IS NOT AN OPTION
+     * HERE.</strong> If Redis is unreachable, the entry cannot be evicted — and then the
+     * stale entry survives until its TTL. So the failure is logged at WARN, and the
+     * residual exposure is bounded by the TTL. This is the one place where the cache's
+     * failure mode is not fully benign, and it is why the TTL is five minutes and not
+     * five hours.
+     *
+     * @param hash the key's SHA-256 hash — the cache key
+     */
+    public void evict(String hash) {
+        if (hash == null || hash.isBlank()) {
+            return;
+        }
+        try {
+            redisTemplate.delete(CACHE_PREFIX + hash);
+        } catch (RuntimeException exception) {
+            // The eviction failed, so the stale entry survives until its TTL. That is
+            // worse than a cache miss, so it is logged — but it is not fatal: refusing
+            // the revoke would be worse still, because the database has already recorded
+            // it and the key would keep working regardless.
+            log.warn("API key cache eviction failed; the stale entry survives until its TTL: {}",
+                    exception.getMessage());
+        }
+    }
+
+    /**
      * Decides whether a resolved key may be used RIGHT NOW.
      *
      * <p><strong>FOUR SEPARATE REFUSALS, AND THEY ARE NOT THE SAME REFUSAL.</strong> The
@@ -237,12 +314,26 @@ public class ApiKeyResolver {
      *   <li><strong>Wrong environment.</strong> The key's environment must match the running
      *       environment. This is scenario #2, and it is checked FIRST because it is the
      *       cheapest and the most important.</li>
-     *   <li><strong>Not active.</strong> REVOKED or EXPIRED as a stored status.</li>
+     *   <li><strong>REVOKED.</strong> A revoked key never works again, whatever else is
+     *       true.</li>
      *   <li><strong>Past {@code expires_at}.</strong> The key's own hard expiry.</li>
      *   <li><strong>Past {@code grace_expires_at}.</strong> The rotation overlap window has
      *       closed, so the old key no longer works even though it was never explicitly
      *       revoked.</li>
      * </ol>
+     *
+     * <p><strong>AN EXPIRED KEY WITH AN OPEN GRACE WINDOW STILL WORKS, AND THAT IS THE
+     * POINT OF THE WINDOW.</strong> Rotation sets the old key's status to EXPIRED and gives
+     * it a grace window — and a key whose status is not ACTIVE used to be refused
+     * unconditionally, which meant the grace window was DEAD: the old key stopped working
+     * the instant it was rotated, and the whole point of the window — "a deployment that has
+     * not yet picked up the new key does not break" — did not happen. The defect was found
+     * by RUNNING the client module's integration test, not by reading the resolver.
+     *
+     * <p>The status check is now: REVOKED is refused outright; EXPIRED is refused only once
+     * the grace window has closed. An EXPIRED key with NO grace window is a key whose
+     * window has closed already, and it is refused — which is what the sweep in
+     * {@code ApiKeyService} leaves behind.
      */
     private java.util.Optional<ResolvedKey> validate(ResolvedKey key) {
         Environment running = properties.getEnvironment();
@@ -253,8 +344,15 @@ public class ApiKeyResolver {
             return java.util.Optional.empty();
         }
 
-        if (!"ACTIVE".equals(key.status())) {
-            log.info("API key {} is {}", key.id(), key.status());
+        if ("REVOKED".equals(key.status())) {
+            log.info("API key {} was revoked", key.id());
+            return java.util.Optional.empty();
+        }
+
+        if ("EXPIRED".equals(key.status()) && key.graceExpiresAt() == null) {
+            // EXPIRED with no window at all — the key was retired by a sweep, or it was
+            // expired by something that did not leave an overlap behind.
+            log.info("API key {} is expired", key.id());
             return java.util.Optional.empty();
         }
 

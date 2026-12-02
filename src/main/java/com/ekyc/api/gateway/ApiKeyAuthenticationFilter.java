@@ -1,5 +1,6 @@
 package com.ekyc.api.gateway;
 
+import com.ekyc.api.common.CredentialKind;
 import com.ekyc.api.common.TenantContext;
 import com.ekyc.api.common.TenantContextInterceptor.TenantIdentity;
 import com.ekyc.contracts.envelope.Environment;
@@ -180,8 +181,15 @@ public class ApiKeyAuthenticationFilter extends OncePerRequestFilter {
 
         TenantIdentity identity = new TenantIdentity(key.clientId(), key.environment());
 
+        // THE AUTHORITY RECORDS WHICH CREDENTIAL THIS IS.
+        //
+        // The tenant is the same whoever calls, so the principal cannot distinguish a bank
+        // server from a person in the bank's console. The audit trail needs the
+        // distinction — a publish made by the bank's own server must not be recorded as
+        // a person's act — so the kind of credential rides along as an authority.
         UsernamePasswordAuthenticationToken authentication =
-                new UsernamePasswordAuthenticationToken(identity, null, java.util.List.of());
+                new UsernamePasswordAuthenticationToken(identity, null,
+                        java.util.List.of(CredentialKind.API_KEY.asAuthority()));
         authentication.setDetails(key.id());
         SecurityContextHolder.getContext().setAuthentication(authentication);
 

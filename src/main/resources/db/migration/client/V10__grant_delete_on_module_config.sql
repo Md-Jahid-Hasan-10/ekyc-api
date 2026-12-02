@@ -1,0 +1,69 @@
+-- =====================================================================
+--  db/migration/client/V10__grant_delete_on_module_config.sql
+--
+--  THE PUBLISH REWRITES THE RELATIONAL VIEW, AND THE RELATIONAL VIEW
+--  NEEDS A DELETE GRANT TO DO IT.
+--
+--  -------------------------------------------------------------------
+--  WHY THIS MIGRATION EXISTS — A DEFECT FOUND BY RUNNING, NOT BY
+--  READING
+--
+--  Task 4.14's publish does five things in one transaction: archive the
+--  old published version, publish the new one, REWRITE the
+--  `module_config` rows from the payload, write the audit row, and
+--  commit.
+--
+--  The rewrite is a DELETE followed by an INSERT, not an UPDATE, and
+--  that is deliberate: the payload's module list may have gained or
+--  lost steps, and a diff would have to handle both the added steps
+--  and the removed ones. A DELETE-then-INSERT has no cases to get
+--  wrong.
+--
+--  But `module_config` was granted SELECT, INSERT and UPDATE and NOT
+--  DELETE — so the publish failed with:
+--
+--    ERROR: permission denied for table module_config
+--
+--  Every publish, from the first one, on a real database. The unit
+--  tests did not catch it because they mock the JdbcTemplate, and a
+--  mocked template does not check permissions. The integration test
+--  did catch it, because it runs as `ekyc_client_app` against a real
+--  Postgres.
+--
+--  -------------------------------------------------------------------
+--  WHY THE GRANT IS SAFE, AND WHY IT IS NOT THE SAME AS THE
+--  APPEND-ONLY TRAIL
+--
+--  `module_config` holds the RELATIONAL VIEW of a configuration
+--  version's payload. It is derived state: the jsonb payload in
+--  `config_versions` is the source, and these rows are what the
+--  runtime reads. Deleting a row here does not destroy a record of
+--  something that happened — it removes one step from the view of a
+--  DRAFT, and the publish writes the whole view back.
+--
+--  The rule that "a trail that can be edited is not a trail" applies
+--  to `client_change_audit`, and that table grants INSERT and SELECT
+--  only — no UPDATE, no DELETE. That is where the append-only
+--  property lives, and this migration does not touch it.
+--
+--  The rule that "a published configuration is the record of what a
+--  customer was verified under" applies to `config_versions`, and
+--  THAT table still has no DELETE grant. This migration does not
+--  touch it either.
+--
+--  So the DELETE grant lands on exactly one table — the one that
+--  holds derived state — and the two tables that must not be
+--  edited keep their protection.
+--
+--  -------------------------------------------------------------------
+--  WHY DELETE IS SCOPED TO THE TENANT ANYWAY
+--
+--  The RLS policy on `module_config` carries BOTH clauses, and
+--  FORCE ROW LEVEL SECURITY applies to the table's owner as well as
+--  to the app role. So a DELETE issued by the app role can only
+--  remove rows whose `client_id` equals the session's tenant — the
+--  same boundary every other statement in this schema is under. The
+--  grant adds the PRIVILEGE; the policy still decides the SCOPE.
+-- =====================================================================
+
+GRANT DELETE ON client.module_config TO ekyc_client_app;

@@ -1,5 +1,6 @@
 package com.ekyc.api.gateway;
 
+import com.ekyc.api.common.CredentialKind;
 import com.ekyc.api.common.TenantContextInterceptor.TenantIdentity;
 import com.ekyc.contracts.envelope.Environment;
 import io.jsonwebtoken.Claims;
@@ -233,8 +234,10 @@ public class JwtAuthenticationFilter extends OncePerRequestFilter {
 
         TenantIdentity identity = new TenantIdentity(clientId, environment);
 
+        // THE AUTHORITY RECORDS WHICH CREDENTIAL THIS IS — a named person, not a machine.
         UsernamePasswordAuthenticationToken authentication =
-                new UsernamePasswordAuthenticationToken(identity, null, List.of());
+                new UsernamePasswordAuthenticationToken(identity, null,
+                        List.of(CredentialKind.STAFF_USER.asAuthority()));
         authentication.setDetails(userId);
         SecurityContextHolder.getContext().setAuthentication(authentication);
 
@@ -294,8 +297,11 @@ public class JwtAuthenticationFilter extends OncePerRequestFilter {
 
         TenantIdentity identity = new TenantIdentity(session.clientId(), environment);
 
+        // THE AUTHORITY RECORDS WHICH CREDENTIAL THIS IS — the customer, on their own
+        // session. Not a staff user and not a machine.
         UsernamePasswordAuthenticationToken authentication =
-                new UsernamePasswordAuthenticationToken(identity, null, List.of());
+                new UsernamePasswordAuthenticationToken(identity, null,
+                        List.of(CredentialKind.SESSION_TOKEN.asAuthority()));
         authentication.setDetails(session.sessionId());
         SecurityContextHolder.getContext().setAuthentication(authentication);
 

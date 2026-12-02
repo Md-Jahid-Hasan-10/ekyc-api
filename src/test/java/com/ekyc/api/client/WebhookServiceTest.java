@@ -1,0 +1,229 @@
+package com.ekyc.api.client;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
+
+import com.ekyc.api.client.model.ClientRequests;
+import com.ekyc.api.client.model.ClientResponses;
+import java.util.List;
+import java.util.UUID;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.DisplayName;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.ExtendWith;
+import org.mockito.ArgumentCaptor;
+import org.mockito.Mock;
+import org.mockito.junit.jupiter.MockitoExtension;
+import org.mockito.junit.jupiter.MockitoSettings;
+import org.mockito.quality.Strictness;
+import org.springframework.jdbc.core.JdbcTemplate;
+
+/**
+ * The webhook endpoints — the secret, and the event list.
+ *
+ * <p><strong>THE TWO THINGS THIS TEST GUARDS.</strong>
+ *
+ * <ol>
+ *   <li><strong>The secret is shown ONCE and stored HASHED.</strong> The bank needs the
+ *       plaintext to verify our signature — exactly once. After that the platform keeps
+ *       only the hash and cannot show the secret again.</li>
+ *   <li><strong>The event list is validated against the platform's own event names.</strong> A
+ *       typo would otherwise create an endpoint subscribed to something that will never be
+ *       published, and the tenant would discover it the first time they expected to be told
+ *       and were not.</li>
+ * </ol>
+ */
+@ExtendWith(MockitoExtension.class)
+@MockitoSettings(strictness = Strictness.LENIENT)
+class WebhookServiceTest {
+
+    private static final UUID CLIENT_ID =
+            UUID.fromString("11111111-1111-1111-1111-111111111111");
+
+    @Mock
+    private JdbcTemplate clientJdbcTemplate;
+
+    private WebhookService service;
+
+    @BeforeEach
+    void setUp() {
+        ClientTenantScope tenantScope = new ClientTenantScope(clientJdbcTemplate,
+                gatewayProperties(),
+                new org.springframework.transaction.support.TransactionOperations() {
+                    @Override
+                    public <T> T execute(
+                            org.springframework.transaction.support.TransactionCallback<T> callback) {
+                        return callback.doInTransaction(null);
+                    }
+                });
+
+        service = new WebhookService(clientJdbcTemplate, tenantScope);
+    }
+
+    private com.ekyc.api.gateway.GatewayProperties gatewayProperties() {
+        com.ekyc.api.gateway.GatewayProperties properties =
+                new com.ekyc.api.gateway.GatewayProperties();
+        properties.setEnvironment(com.ekyc.contracts.envelope.Environment.SANDBOX);
+        return properties;
+    }
+
+    // -------------------------------------------------------------------------
+    //  The secret
+    // -------------------------------------------------------------------------
+
+    @Test
+    @DisplayName("The secret is 43 characters of Base64url, and the stored hash is NOT the "
+            + "plaintext")
+    void theSecretIsRandomBase64urlAndStoredHashed() {
+        ClientResponses.CreatedWebhookEndpoint created = service.create(CLIENT_ID,
+                new ClientRequests.CreateWebhookEndpoint("https://bank.example/hook",
+                        List.of("session.created")));
+
+        assertThat(created.signingSecret()).hasSize(43);
+        assertThat(created.signingSecret()).doesNotContain("+").doesNotContain("/")
+                .doesNotContain("=");
+
+        ArgumentCaptor<Object[]> captor = ArgumentCaptor.forClass(Object[].class);
+        verify(clientJdbcTemplate).update(
+                org.mockito.ArgumentMatchers.contains("INSERT INTO client.webhook_endpoints"),
+                captor.capture());
+
+        Object[] arguments = captor.getValue();
+        String storedHash = (String) arguments[3];
+
+        assertThat(storedHash).isNotEqualTo(created.signingSecret());
+        assertThat(storedHash).isEqualTo(
+                com.ekyc.api.gateway.ApiKeyResolver.hashKey(created.signingSecret()));
+    }
+
+    @Test
+    @DisplayName("Two endpoints get DIFFERENT secrets")
+    void twoEndpointsDiffer() {
+        ClientResponses.CreatedWebhookEndpoint first = service.create(CLIENT_ID,
+                new ClientRequests.CreateWebhookEndpoint("https://bank.example/one",
+                        List.of("session.created")));
+        ClientResponses.CreatedWebhookEndpoint second = service.create(CLIENT_ID,
+                new ClientRequests.CreateWebhookEndpoint("https://bank.example/two",
+                        List.of("session.created")));
+
+        assertThat(first.signingSecret()).isNotEqualTo(second.signingSecret());
+    }
+
+    @Test
+    @DisplayName("The endpoint record carries NO field for the secret or its hash")
+    void theEndpointRecordCarriesNoSecret() {
+        List<String> fieldNames =
+                java.util.Arrays.stream(com.ekyc.api.client.model.WebhookEndpoint.class
+                                .getRecordComponents())
+                        .map(java.lang.reflect.RecordComponent::getName)
+                        .toList();
+
+        assertThat(fieldNames)
+                .contains("url", "events", "status")
+                .doesNotContain("secret")
+                .doesNotContain("secretHash")
+                .doesNotContain("signingSecret")
+                .doesNotContain("plaintext");
+    }
+
+    // -------------------------------------------------------------------------
+    //  The event list
+    // -------------------------------------------------------------------------
+
+    @Test
+    @DisplayName("A known event name is accepted")
+    void aKnownEventIsAccepted() {
+        service.create(CLIENT_ID, new ClientRequests.CreateWebhookEndpoint(
+                "https://bank.example/hook", List.of("session.created")));
+    }
+
+    @Test
+    @DisplayName("An UNKNOWN event name is refused, and the error names it")
+    void anUnknownEventIsRefused() {
+        assertThatThrownBy(() -> service.create(CLIENT_ID,
+                new ClientRequests.CreateWebhookEndpoint("https://bank.example/hook",
+                        List.of("session.created", "session.exploded"))))
+                .isInstanceOf(ClientExceptions.Unprocessable.class)
+                .hasMessageContaining("session.exploded");
+    }
+
+    @Test
+    @DisplayName("EVERY unknown event name is named, not just the first")
+    void everyUnknownEventIsNamed() {
+        assertThatThrownBy(() -> service.create(CLIENT_ID,
+                new ClientRequests.CreateWebhookEndpoint("https://bank.example/hook",
+                        List.of("session.exploded", "workflow.exploded"))))
+                .isInstanceOf(ClientExceptions.Unprocessable.class)
+                .hasMessageContaining("session.exploded")
+                .hasMessageContaining("workflow.exploded");
+    }
+
+    @Test
+    @DisplayName("A refused endpoint is NOT written")
+    void aRefusedEndpointIsNotWritten() {
+        assertThatThrownBy(() -> service.create(CLIENT_ID,
+                new ClientRequests.CreateWebhookEndpoint("https://bank.example/hook",
+                        List.of("session.exploded"))))
+                .isInstanceOf(ClientExceptions.Unprocessable.class);
+
+        verify(clientJdbcTemplate, never()).update(
+                org.mockito.ArgumentMatchers.contains("INSERT INTO client.webhook_endpoints"),
+                any(Object[].class));
+    }
+
+    @Test
+    @DisplayName("The known event list is EXACTLY the platform's seventeen topics")
+    void theKnownEventListMatchesTheTopics() {
+        // The list is closed, and it is the same list as the Kafka topics script. A
+        // mismatch here would mean an endpoint subscribing to a topic that does not
+        // exist, or a topic nobody subscribes to.
+        assertThat(WebhookService.KNOWN_EVENTS).hasSize(17);
+        assertThat(WebhookService.KNOWN_EVENTS).contains(
+                "audit.event",
+                "document.uploaded",
+                "document.quality_checked",
+                "ocr.completed",
+                "face.liveness_completed",
+                "face.match_completed",
+                "screening.completed",
+                "risk.evaluated",
+                "notification.sent",
+                "webhook.delivery_attempted",
+                "webhook.delivery_failed",
+                "session.created",
+                "session.step_completed",
+                "session.submitted",
+                "session.abandoned",
+                "workflow.application_created",
+                "workflow.verdict_final");
+    }
+
+    // -------------------------------------------------------------------------
+    //  Update
+    // -------------------------------------------------------------------------
+
+    @Test
+    @DisplayName("An update with an unknown event is refused")
+    void anUpdateWithAnUnknownEventIsRefused() {
+        assertThatThrownBy(() -> service.update(CLIENT_ID, UUID.randomUUID(),
+                new ClientRequests.UpdateWebhookEndpoint(null, List.of("nope"), null)))
+                .isInstanceOf(ClientExceptions.Unprocessable.class);
+    }
+
+    @Test
+    @DisplayName("An update with an invalid status is refused")
+    void anUpdateWithAnInvalidStatusIsRefused() {
+        assertThatThrownBy(() -> service.update(CLIENT_ID, UUID.randomUUID(),
+                new ClientRequests.UpdateWebhookEndpoint(null, null, "MAYBE")))
+                .isInstanceOf(ClientExceptions.Unprocessable.class)
+                .hasMessageContaining("ACTIVE")
+                .hasMessageContaining("DISABLED");
+    }
+}

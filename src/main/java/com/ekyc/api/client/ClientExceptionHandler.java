@@ -1,0 +1,173 @@
+package com.ekyc.api.client;
+
+import com.ekyc.api.common.CorrelationIdHolder;
+import com.ekyc.contracts.api.ApiError;
+import com.ekyc.contracts.api.ApiResponse;
+import jakarta.servlet.http.HttpServletRequest;
+import java.util.LinkedHashMap;
+import java.util.Map;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.http.HttpStatus;
+import org.springframework.http.ResponseEntity;
+import org.springframework.web.bind.annotation.ExceptionHandler;
+import org.springframework.web.bind.annotation.RestControllerAdvice;
+
+/**
+ * Maps the client module's failures to HTTP statuses.
+ *
+ * <p><strong>WHY A SEPARATE ADVICE, AND WHY IT MATTERS.</strong> The auth module's advice
+ * exists because of a defect that was only visible by RUNNING the service: a wrong
+ * password fell through to the gateway's catch-all and came back as a
+ * <strong>500 {@code internal.error}</strong>. A 500 says "the platform is broken" and
+ * pages somebody; a 422 says "your request breaks a rule" and does not.
+ *
+ * <p>The client module's failures have exactly the same character — a well-formed request
+ * that breaks a rule — and exactly the same risk of falling through to a 500 if nothing
+ * maps them. So they are mapped here, explicitly, rather than by hoping the catch-all
+ * produces something sensible.
+ *
+ * <p><strong>THE STATUSES.</strong>
+ *
+ * <ul>
+ *   <li>{@link ClientExceptions.PolicyFloorViolation} → 422, with the offending field and
+ *       the rule it broke. The caller is authenticated and the request is well-formed; it
+ *       is the VALUE that is not allowed, and the caller needs to know which value and
+ *       why.</li>
+ *   <li>{@link ClientExceptions.ImmutableResource} → 422. A published config version is
+ *       immutable, and no retry will help — the answer is "publish a new version".</li>
+ *   <li>{@link ClientExceptions.InvalidConfigPayload} → 422, with EVERY violation. The task
+ *       says the client must be able to fix the config from the message alone, so all the
+ *       violations come back at once.</li>
+ *   <li>{@link ClientExceptions.NotFound} → 404.</li>
+ *   <li>{@link ClientExceptions.Unprocessable} → 422, with the code and details the caller
+ *       supplied.</li>
+ * </ul>
+ *
+ * <p><strong>NOTHING HERE IS A 400.</strong> A 400 means "you sent me something malformed";
+ * every failure in this module is a well-formed request that breaks a rule, and calling
+ * that a 400 would tell the caller their JSON was wrong when it was not.
+ */
+@RestControllerAdvice(assignableTypes = ClientController.class)
+public class ClientExceptionHandler {
+
+    private static final Logger log = LoggerFactory.getLogger(ClientExceptionHandler.class);
+
+    /**
+     * The code for a write that would break a policy floor.
+     *
+     * <p>Distinct from the generic unprocessable code because the caller needs to branch on
+     * it: this one means "the platform will never accept this value, no matter what you
+     * change", which is a different thing from "this request was malformed".
+     */
+    public static final String POLICY_FLOOR_CODE = "client.policy_floor_violation";
+
+    /** The code for an attempt to change something immutable. */
+    public static final String IMMUTABLE_CODE = "client.immutable_resource";
+
+    /** The code for a config payload that breaks a validation rule. */
+    public static final String INVALID_PAYLOAD_CODE = "client.invalid_config_payload";
+
+    /** The code for a resource that does not exist for this tenant. */
+    public static final String NOT_FOUND_CODE = "client.not_found";
+
+    /**
+     * A write that would disable a policy floor.
+     *
+     * <p><strong>THE DETAILS CARRY THE FIELD AND THE RULE, BOTH.</strong> The field is what
+     * the caller's form needs to mark; the rule is what the person needs to understand
+     * why the platform refused.
+     */
+    @ExceptionHandler(ClientExceptions.PolicyFloorViolation.class)
+    public ResponseEntity<ApiResponse<Void>> handlePolicyFloorViolation(
+            ClientExceptions.PolicyFloorViolation exception, HttpServletRequest request) {
+
+        log.info("Policy floor violation on {} {}: {}", request.getMethod(),
+                request.getRequestURI(), exception.violation());
+
+        return error(HttpStatus.UNPROCESSABLE_ENTITY, POLICY_FLOOR_CODE,
+                "The write would disable a policy floor.",
+                Map.of(
+                        "field", exception.field(),
+                        "violation", exception.violation()));
+    }
+
+    /**
+     * An attempt to edit or re-publish an immutable resource.
+     */
+    @ExceptionHandler(ClientExceptions.ImmutableResource.class)
+    public ResponseEntity<ApiResponse<Void>> handleImmutableResource(
+            ClientExceptions.ImmutableResource exception, HttpServletRequest request) {
+
+        log.info("Immutable-resource violation on {} {}: {}", request.getMethod(),
+                request.getRequestURI(), exception.getMessage());
+
+        return error(HttpStatus.UNPROCESSABLE_ENTITY, IMMUTABLE_CODE, exception.getMessage());
+    }
+
+    /**
+     * An invalid config payload.
+     *
+     * <p><strong>EVERY VIOLATION COMES BACK, NOT JUST THE FIRST.</strong> A config with
+     * four problems should take one round trip to fix, not four.
+     */
+    @ExceptionHandler(ClientExceptions.InvalidConfigPayload.class)
+    public ResponseEntity<ApiResponse<Void>> handleInvalidConfigPayload(
+            ClientExceptions.InvalidConfigPayload exception, HttpServletRequest request) {
+
+        log.info("Invalid config payload on {} {}: {}", request.getMethod(),
+                request.getRequestURI(), exception.getMessage());
+
+        return error(HttpStatus.UNPROCESSABLE_ENTITY, INVALID_PAYLOAD_CODE,
+                "The configuration payload is not valid.",
+                Map.of("violations", exception.violations()));
+    }
+
+    /**
+     * A resource that does not exist for this tenant.
+     */
+    @ExceptionHandler(ClientExceptions.NotFound.class)
+    public ResponseEntity<ApiResponse<Void>> handleNotFound(
+            ClientExceptions.NotFound exception, HttpServletRequest request) {
+
+        log.info("Not found on {} {}: {}", request.getMethod(), request.getRequestURI(),
+                exception.getMessage());
+
+        return error(HttpStatus.NOT_FOUND, NOT_FOUND_CODE, exception.getMessage());
+    }
+
+    /**
+     * A request that breaks a rule the platform enforces.
+     */
+    @ExceptionHandler(ClientExceptions.Unprocessable.class)
+    public ResponseEntity<ApiResponse<Void>> handleUnprocessable(
+            ClientExceptions.Unprocessable exception, HttpServletRequest request) {
+
+        log.info("Unprocessable request on {} {}: {}", request.getMethod(),
+                request.getRequestURI(), exception.getMessage());
+
+        Map<String, Object> details = new LinkedHashMap<>();
+        details.putAll(exception.getDetails());
+
+        return error(HttpStatus.UNPROCESSABLE_ENTITY, exception.getCode(),
+                exception.getMessage(), details);
+    }
+
+    /**
+     * Builds the error response in the platform's one envelope.
+     */
+    private ResponseEntity<ApiResponse<Void>> error(HttpStatus status, String code,
+            String message) {
+        return error(status, code, message, Map.of());
+    }
+
+    private ResponseEntity<ApiResponse<Void>> error(HttpStatus status, String code,
+            String message, Map<String, Object> details) {
+
+        ApiResponse<Void> body = ApiResponse.failure(
+                ApiError.of(code, message, details),
+                CorrelationIdHolder.getOrCreate());
+
+        return ResponseEntity.status(status).body(body);
+    }
+}
