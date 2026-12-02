@@ -1,0 +1,80 @@
+# The sandbox profile.
+#
+# `sandbox` is the ONLY profile that permits mock and OSS providers (MASTER.md §5 Rule 7).
+# The `prod` profile refuses to start with any of them — see com.ekyc.api.gateway.
+# ProdProfileProviderGuard (task 4.10).
+#
+# Every value here points at the Compose stack on localhost. Nothing here is a secret, and
+# nothing here is a production value.
+#
+# The URLs come from the ENVIRONMENT so the same file works on the host (localhost:5432) and
+# inside the Compose network (postgres:5432). The API container sets EKYC_DB_URL accordingly.
+
+spring:
+  config:
+    activate:
+      on-profile: sandbox
+
+  datasource:
+    url: ${EKYC_DB_URL:jdbc:postgresql://localhost:5432/ekyc}
+
+  kafka:
+    bootstrap-servers: ${EKYC_KAFKA_BOOTSTRAP:localhost:9092}
+
+  data:
+    redis:
+      host: ${EKYC_REDIS_HOST:localhost}
+      port: ${EKYC_REDIS_PORT:6379}
+
+# ---------------------------------------------------------------------------
+# Providers.
+#
+# Every external capability sits behind an interface with a mock and a real implementation.
+# In the sandbox the mock is used, and it says so in its own output — a mock result can never
+# be mistaken for a real one.
+#
+# The `provider.name` and `provider.modelVersion` travel on every result (MASTER.md §19). A
+# result that says MOCK is visibly not a production result.
+# ---------------------------------------------------------------------------
+ekyc:
+  providers:
+    ocr:
+      name: MOCK
+      model-version: "n/a"
+    liveness:
+      name: MOCK
+      model-version: "n/a"
+    face-match:
+      name: MOCK
+      model-version: "n/a"
+    screening:
+      name: MOCK
+      model-version: "n/a"
+    email:
+      name: MAILPIT
+    sms:
+      name: MOCK
+      model-version: "n/a"
+
+  # The encryption key and JWT secret come from the ENVIRONMENT. There is no default here and
+  # there must never be one: a checked-in default is a checked-in secret.
+  encryption:
+    master-key: ${EKYC_ENCRYPTION_MASTER_KEY}
+  jwt:
+    secret: ${EKYC_JWT_SECRET}
+
+  # Permissive CORS for local dev. The API IS a web application, so this one is real — the
+  # dashboard and the customer flow are served from a different origin during development.
+  cors:
+    allowed-origins: "*"
+
+  datasources:
+    url: ${EKYC_DB_URL:jdbc:postgresql://localhost:5432/ekyc}
+    password: ${EKYC_DB_PASSWORD:ekyc_local_dev}
+    owner-username: ${EKYC_DB_OWNER_USER:ek_admin}
+    owner-password: ${EKYC_DB_OWNER_PASSWORD:ek_admin}
+
+logging:
+  level:
+    root: INFO
+    com.ekyc: ${EKYC_LOG_LEVEL:INFO}

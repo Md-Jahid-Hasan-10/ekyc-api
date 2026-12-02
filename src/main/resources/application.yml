@@ -1,80 +1,64 @@
+# The base configuration. Profile-agnostic.
+#
+# This file holds the structure — the keys that are the SAME in every environment, and the
+# values that are safe to develop against. The environment-specific values live in
+# application-sandbox.yml and application-prod.yml.
+#
+# WHY THE SPLIT EXISTS
+#
+# Before task 4.1 there was ONE file, and a production deploy and a laptop run were configured
+# by it identically. That is how a sandbox default ends up pointing a production service at
+# localhost — and it is not visible in a code review, because the default looks reasonable.
+#
+# The rule the split enforces:
+#
+#   - the base file may carry a DEVELOPMENT default for a host, because that is where local
+#     work happens;
+#   - the prod file may NOT. Every host in application-prod.yml is a bare environment variable
+#     with no default at all.
+#
+# A default in the prod file is a secret in the repository, or a production service quietly
+# talking to localhost. Neither is acceptable, so neither is expressible.
+#
+# The three files mirror the worker's (ekyc-worker/src/main/resources/), and both deployables
+# read the SAME environment variable names — EKYC_DB_URL, EKYC_KAFKA_BOOTSTRAP,
+# EKYC_REDIS_HOST, and so on — so the compose override sets both sides the same way.
+#
+# ---------------------------------------------------------------------------
+# IMPORTANT: this file must keep EVERY datasource key.
+#
+# The integration tests (ApiContextIT, FlywayFactoryIT, SharedSchemaIT, TenantIsolationIT) are
+# @SpringBootTest with NO active profile. With no profile, only this file is loaded — the
+# profile files are not. Moving spring.datasource.* or ekyc.datasources.* into the sandbox
+# file alone would break all four with "Failed to determine suitable jdbc url".
+# ---------------------------------------------------------------------------
+
 spring:
   application:
     name: ekyc-api
 
-  # Postgres. There is ONE database and SEVERAL roles — the module boundary is
-  # enforced by Postgres roles and row-level security, not by separate servers.
-  #
-  # Each schema is reached through its OWN role. The API owns four schemas —
-  # auth, client, session, workflow — and owns `shared` as ekyc_shared_owner
-  # so its Flyway can run the outbox migrations (decision D39).
-  #
-  # There is deliberately NO single "EKYC_DB_USER" for the application. One user
-  # for the whole API would give it one identity across every schema, which is
-  # exactly the boundary the design exists to enforce. Task 3.1's FlywayFactory
-  # replaces this single datasource with one per schema; the values below are
-  # the names those datasources bind to.
-  #
-  # The variable naming is EKYC_DB_USER_<SCHEMA>, the same convention the
-  # worker uses, so the compose override can set both sides the same way.
-  datasource:
-    url: ${EKYC_DB_URL:jdbc:postgresql://localhost:5432/ekyc}
-    # The username Boot's auto-configured pool connects with. THIS MUST BE SET.
-    #
-    # Without it, Spring Boot leaves the username unset and the Postgres driver
-    # sends the OS username — so the API fails to boot with
-    # "password authentication failed for user \"bs01092\"" (or whatever the
-    # local OS user is called). That is a defect, not a misconfiguration: the
-    # value has to be here for the auto-configured pool to connect at all.
-    #
-    # It is the ADMINISTRATIVE role, because this pool is the one Hibernate's
-    # JPA uses and the JPA needs to see the schema it validates against. The
-    # per-schema pools the application code actually uses are below, each bound
-    # to its own restricted role.
-    username: ${EKYC_DB_ADMIN_USER:ek_admin}
-    password: ${EKYC_DB_PASSWORD:ekyc_local_dev}
-    # The administrative role. Used only to create schemas and run privileged
-    # setup — NOT the role the application connects as.
-    owner-username: ${EKYC_DB_OWNER_USER:ek_admin}
-    owner-password: ${EKYC_DB_OWNER_PASSWORD:ek_admin}
-    # One role per schema the API owns.
-    usernames:
-      auth: ${EKYC_DB_USER_AUTH:ekyc_auth_app}
-      client: ${EKYC_DB_USER_CLIENT:ekyc_client_app}
-      session: ${EKYC_DB_USER_SESSION:ekyc_session_app}
-      workflow: ${EKYC_DB_USER_WORKFLOW:ekyc_workflow_app}
-      # The API OWNS `shared` — it runs the migrations that create the outbox.
-      shared: ${EKYC_DB_USER_SHARED:ekyc_shared_owner}
-    hikari:
-      pool-name: ekyc-api-pool
-      maximum-pool-size: 10
-      minimum-idle: 2
-      connection-timeout: 30000
-
   # ---------------------------------------------------------------------------
-  # The per-schema datasources.
+  # Flyway: DISABLED here on purpose.
   #
-  # ONE DATABASE, FIVE ROLES. Every entry points at the same Postgres host and
-  # the same database; only the username differs. The username IS the boundary —
-  # the API's role for the `client` schema has no grant on `auth`, so a query
-  # there fails with "permission denied for schema". That failure is the
-  # architecture working.
+  # The migrations are per-schema — one Flyway instance per capability schema, each with its
+  # own locations, its own schema and its own DataSource. Spring Boot's autoconfiguration
+  # cannot express that: a single autoconfigured Flyway would use one datasource and one
+  # `locations` value for every schema.
   #
-  # `spring.datasource` above is NOT what the application connects with — it is
-  # the administrative shape Boot's auto-configured pool reads. The pools the
-  # application actually uses are built here, one per schema, each bound to that
-  # schema's own role. See com.ekyc.api.common.SchemaDataSourceConfig.
+  # The beans are explicit — see com.ekyc.api.common.FlywayFactory.
   #
-  # The two blocks must agree. `spring.datasource.username` is set to the
-  # administrative role on purpose: Boot's auto-configured pool is the one
-  # Hibernate's JPA uses, and it needs a real username. Leaving it unset makes
-  # Boot fall back to the OS username, and the API then fails to boot with
-  # "password authentication failed for user <os-user>".
+  # A reviewer should be able to see WHY it is off. If this ever becomes `true`, the naive
+  # multi-schema migration runs and schemas silently skip: the context starts, the health
+  # check answers UP, and some of the tables simply do not exist.
   # ---------------------------------------------------------------------------
+  flyway:
+    enabled: false
 
   jpa:
     hibernate:
-      # Flyway owns the schema. Hibernate must never write DDL.
+      # Flyway owns the schema. Hibernate must NEVER write DDL.
+      # `update` and `create` would let Hibernate diverge the schema from the migrations,
+      # and the RLS policies would be the first thing to go.
       ddl-auto: validate
     open-in-view: false
     properties:
@@ -84,9 +68,45 @@ spring:
           lob:
             non_contextual_creation: true
 
-  flyway:
-    enabled: false        # migrations are per-schema and applied by the schema owner, not the API
-    locations: classpath:db/migration
+  # ---------------------------------------------------------------------------
+  # Postgres. There is ONE database and SEVERAL roles — the module boundary is enforced by
+  # Postgres roles and row-level security, not by separate servers.
+  #
+  # THIS IS THE ADMINISTRATIVE POOL, NOT "the datasource".
+  #
+  # `spring.datasource` is what Boot's auto-configured pool binds — and that pool is the one
+  # Hibernate's JPA uses, which is why it needs to be able to see the schema it validates
+  # against. The pools the application code actually queries through are the five per-schema
+  # pools under `ekyc.datasources` below, each bound to its own restricted role.
+  #
+  # The naming is unfortunate but the two layers are separate and both are needed.
+  # ---------------------------------------------------------------------------
+  datasource:
+    url: ${EKYC_DB_URL:jdbc:postgresql://localhost:5432/ekyc}
+    # The username Boot's auto-configured pool connects with. THIS MUST BE SET.
+    #
+    # Without it, Spring Boot leaves the username unset and the Postgres driver sends the OS
+    # username — so the API fails to boot with
+    # "password authentication failed for user \"bs01092\"" (or whatever the local OS user is
+    # called). That is a defect, not a misconfiguration: the value has to be here for the
+    # auto-configured pool to connect at all. (Decision D42.)
+    #
+    # It is the ADMINISTRATIVE role, because this pool is the one Hibernate's JPA uses and the
+    # JPA needs to see the schema it validates against. The per-schema pools the application
+    # code actually uses are below, each bound to its own restricted role.
+    #
+    # The admin pool has its OWN password variable, and it is NOT the application password.
+    # The superuser's password comes from POSTGRES_PASSWORD (ek_admin in the compose stack);
+    # every application role gets ekyc_local_dev from init/01-schemas.sql. They are different
+    # credentials, and sharing one variable for both makes the API fail to boot with
+    # 'password authentication failed for user "ek_admin"'.
+    username: ${EKYC_DB_ADMIN_USER:ek_admin}
+    password: ${EKYC_DB_ADMIN_PASSWORD:ek_admin}
+    hikari:
+      pool-name: ekyc-api-pool
+      maximum-pool-size: 10
+      minimum-idle: 2
+      connection-timeout: 30000
 
   kafka:
     bootstrap-servers: ${EKYC_KAFKA_BOOTSTRAP:localhost:9092}
@@ -98,6 +118,9 @@ spring:
       key-serializer: org.apache.kafka.common.serialization.StringSerializer
       value-serializer: org.springframework.kafka.support.serializer.JsonSerializer
     properties:
+      # No Java type headers in the payload. They embed class names in the wire format, which
+      # couples it to the classpath and breaks a consumer built against a different contracts
+      # jar.
       spring.json.add.type.headers: false
 
   data:
@@ -109,11 +132,27 @@ server:
   port: ${EKYC_API_PORT:8080}
   shutdown: graceful
 
+# ---------------------------------------------------------------------------
+# Actuator.
+#
+# The API is the only deployable with an HTTP endpoint, so it is the only one Prometheus
+# scrapes (ekyc-platform-infra/prometheus/prometheus.yml targets `api:8080` at
+# /actuator/prometheus). The worker has no web stack and exposes health over JMX instead.
+#
+# The exposure list is EXACTLY health,info,prometheus,metrics — and it must stay exactly that
+# list. The compose override sets MANAGEMENT_ENDPOINTS_WEB_EXPOSURE_INCLUDE to the same value,
+# and the environment variable WINS over this file. If the two lists ever differ, this file
+# becomes a lie.
+#
+# `env`, `configprops`, `heapdump` and `threads` are NOT exposed, in any profile. They are
+# the endpoints that leak configuration, heap contents and thread stacks to anyone who can
+# reach the port.
+# ---------------------------------------------------------------------------
 management:
   endpoints:
     web:
       exposure:
-        include: health,info,metrics,prometheus
+        include: health,info,prometheus,metrics
   endpoint:
     health:
       probes:
@@ -128,22 +167,20 @@ logging:
 # ---------------------------------------------------------------------------
 # The per-schema datasources — task 3.1.
 #
-# ONE DATABASE, FIVE ROLES. Every entry points at the same Postgres host and
-# the same database; only the username differs. The username IS the boundary —
-# the API's role for the `client` schema has no grant on `auth`, so a query
-# there fails with "permission denied for schema". That failure is the
-# architecture working, not a bug.
+# ONE DATABASE, FIVE ROLES. Every entry points at the same Postgres host and the same
+# database; only the username differs. The username IS the boundary — the API's role for the
+# `client` schema has no grant on `auth`, so a query there fails with "permission denied for
+# schema". That failure is the architecture working, not a bug.
 #
 # Two pools per schema:
-#   - the APP pool, bound to the schema's restricted role. This is what
-#     application code uses.
-#   - the OWNER pool, bound to the role that owns the schema. This one runs
-#     the Flyway migrations and is never handed to application code — the app
-#     roles deliberately have no DDL rights, and the `shared` role must not be
-#     able to DROP TABLE shared.outbox (decision D39).
+#   - the APP pool, bound to the schema's restricted role. This is what application code uses.
+#   - the OWNER pool, bound to the role that owns the schema. This one runs the Flyway
+#     migrations and is never handed to application code — the app roles deliberately have no
+#     DDL rights, and the `shared` role must not be able to DROP TABLE shared.outbox
+#     (decision D39).
 #
-# The property prefix is `ekyc.datasources`, the same prefix the worker uses,
-# so the compose override sets both sides the same way.
+# The property prefix is `ekyc.datasources`, the same prefix the worker uses, so the compose
+# override sets both sides the same way.
 # ---------------------------------------------------------------------------
 ekyc:
   datasources:
@@ -155,30 +192,29 @@ ekyc:
     minimum-idle: 1
     connection-timeout-ms: 30000
     # The usernames default to the `ekyc_<schema>_app` convention that
-    # init/01-schemas.sql creates. They are listed explicitly here so the
-    # boundary is visible in one place and cannot drift silently.
+    # init/01-schemas.sql creates. They are listed explicitly here so the boundary is visible
+    # in one place and cannot drift silently.
     usernames:
       auth: ${EKYC_DB_USER_AUTH:ekyc_auth_app}
       client: ${EKYC_DB_USER_CLIENT:ekyc_client_app}
       session: ${EKYC_DB_USER_SESSION:ekyc_session_app}
       workflow: ${EKYC_DB_USER_WORKFLOW:ekyc_workflow_app}
-      # `shared` has TWO roles (decision D39). The API OWNS it and runs the
-      # outbox migrations against it, so the owner is ekyc_shared_owner — a
-      # dedicated non-superuser role, NOT ek_admin. Using ek_admin here would
-      # create the outbox table owned by the superuser and break the grant
-      # model the worker depends on.
+      # The API OWNS `shared` — it runs the outbox migrations against it, so the owner is
+      # ekyc_shared_owner — a dedicated non-superuser role, NOT ek_admin. Using ek_admin here
+      # would create the outbox table owned by the superuser and break the grant model the
+      # worker depends on.
       shared: ${EKYC_DB_USER_SHARED:ekyc_shared_owner}
-    # The owner of `shared`, used for DDL only. The other four schemas are
-    # owned by the administrative role, which is the default.
+    # The owner of `shared`, used for DDL only. The other four schemas are owned by the
+    # administrative role, which is the default.
     owner-usernames:
       shared: ${EKYC_DB_OWNER_SHARED:ekyc_shared_owner}
     # The owner PASSWORD, per schema.
     #
-    # The owner roles do not all share one password. `ek_admin` is the superuser and
-    # uses owner-password. `ekyc_shared_owner` is an ORDINARY role created by
-    # init/01-schemas.sql with the standard application password — it is not the
-    # superuser and does not share its password. Without this entry the shared owner
-    # pool would authenticate with the superuser's password and the connection would
-    # be rejected: "password authentication failed for user ekyc_shared_owner".
+    # The owner roles do not all share one password. `ek_admin` is the superuser and uses
+    # owner-password. `ekyc_shared_owner` is an ORDINARY role created by init/01-schemas.sql
+    # with the standard application password — it is not the superuser and does not share its
+    # password. Without this entry the shared owner pool would authenticate with the
+    # superuser's password and the connection would be rejected: "password authentication
+    # failed for user ekyc_shared_owner". (Decision D41.)
     owner-passwords:
       shared: ${EKYC_DB_OWNER_SHARED_PASSWORD:ekyc_local_dev}

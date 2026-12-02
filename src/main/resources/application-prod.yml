@@ -1,0 +1,126 @@
+# The production profile.
+#
+# Every host comes from an ENVIRONMENT VARIABLE. There is no hardcoded host and no default
+# value for anything sensitive — a default in this file is a secret in the repository, or a
+# production service quietly talking to localhost.
+#
+# The `prod` profile REFUSES TO START with any mock or OSS provider (MASTER.md §5 Rule 7,
+# task 4.10). That guard is a component in the code, not a setting in this file; the provider
+# names below are the REAL ones, and the guard fails the context if a mock is registered
+# instead.
+#
+# ---------------------------------------------------------------------------
+# WHY A MISSING ENVIRONMENT VARIABLE DOES NOT STOP THE API BY ITSELF
+#
+# It would be reasonable to expect that writing `${EKYC_DB_URL}` with no default would make
+# the application refuse to start when the variable is absent. It does not. Measured against
+# Boot 3.5.16:
+#
+#   - the context starts SUCCESSFULLY;
+#   - `@ConfigurationProperties` binds the LITERAL STRING "${EKYC_DB_URL}";
+#   - only `Environment.getProperty(...)` throws.
+#
+# So a production deploy with a missing EKYC_DB_URL would boot, report itself healthy, and
+# then fail deep inside Hikari with "malformed URL" — naming the symptom, not the cause. That
+# is the kind of failure that costs a deploy window to diagnose.
+#
+# com.ekyc.api.config.ProfileRequiredEnvValidator closes it: under the prod profile it
+# refuses to let an unresolved placeholder through, and the message names the VARIABLE that
+# is missing.
+# ---------------------------------------------------------------------------
+
+spring:
+  config:
+    activate:
+      on-profile: prod
+
+  datasource:
+    # No default. If the variable is missing the API must fail to start, which is the correct
+    # outcome: it must not fall back to a local database.
+    url: ${EKYC_DB_URL}
+    username: ${EKYC_DB_ADMIN_USER}
+    # The admin pool's password is NOT the application password — the superuser and the
+    # application roles are different credentials with different passwords. Sharing one
+    # variable for both makes the API fail to boot with
+    # 'password authentication failed for user "ek_admin"'.
+    password: ${EKYC_DB_ADMIN_PASSWORD}
+
+  kafka:
+    bootstrap-servers: ${EKYC_KAFKA_BOOTSTRAP}
+    consumer:
+      group-id: ${EKYC_KAFKA_GROUP}
+    producer:
+      key-serializer: org.apache.kafka.common.serialization.StringSerializer
+      value-serializer: org.springframework.kafka.support.serializer.JsonSerializer
+    properties:
+      # TLS is not optional in production. SASL/PLAIN over an unencrypted connection would put
+      # every tenant's event on the wire in plaintext.
+      security.protocol: SASL_SSL
+      sasl.mechanism: ${EKYC_KAFKA_SASL_MECHANISM:PLAIN}
+      sasl.jaas.config: ${EKYC_KAFKA_SASL_JAAS_CONFIG}
+      ssl.truststore.location: ${EKYC_KAFKA_TRUSTSTORE_LOCATION}
+      ssl.truststore.password: ${EKYC_KAFKA_TRUSTSTORE_PASSWORD}
+
+  data:
+    redis:
+      host: ${EKYC_REDIS_HOST}
+      port: ${EKYC_REDIS_PORT:6379}
+      password: ${EKYC_REDIS_PASSWORD}
+      ssl:
+        enabled: true
+
+server:
+  # No stack traces leaked to clients. A stack trace in an error response leaks table names,
+  # column names and query fragments to anyone who can reach the endpoint. The stack trace
+  # still goes to the LOG, where it belongs — it just does not go to the caller.
+  error:
+    include-stacktrace: never
+    include-message: never
+    include-binding-errors: never
+
+ekyc:
+  datasources:
+    # No default. If the variable is missing the API fails to start, which is the correct
+    # outcome: it must not fall back to a local database.
+    url: ${EKYC_DB_URL}
+    password: ${EKYC_DB_PASSWORD}
+    owner-username: ${EKYC_DB_OWNER_USER}
+    owner-password: ${EKYC_DB_OWNER_PASSWORD}
+    maximum-pool-size: ${EKYC_DB_POOL_SIZE:5}
+
+  providers:
+    # The REAL providers. The guard asserts none of these is a mock and that no OSS provider
+    # is registered under the prod profile.
+    ocr:
+      name: ${EKYC_OCR_PROVIDER}
+      model-version: ${EKYC_OCR_MODEL_VERSION}
+    liveness:
+      name: ${EKYC_LIVENESS_PROVIDER}
+      model-version: ${EKYC_LIVENESS_MODEL_VERSION}
+    face-match:
+      name: ${EKYC_FACE_PROVIDER}
+      model-version: ${EKYC_FACE_MODEL_VERSION}
+    screening:
+      name: ${EKYC_SCREENING_PROVIDER}
+      model-version: ${EKYC_SCREENING_MODEL_VERSION}
+    email:
+      name: ${EKYC_EMAIL_PROVIDER}
+    sms:
+      name: ${EKYC_SMS_PROVIDER}
+
+  encryption:
+    master-key: ${EKYC_ENCRYPTION_MASTER_KEY}
+  jwt:
+    secret: ${EKYC_JWT_SECRET}
+
+  # Restrictive CORS. The origins are the bank's dashboard and the customer flow, and nothing
+  # else. "*" is a sandbox value and must never reach production.
+  cors:
+    allowed-origins: ${EKYC_CORS_ALLOWED_ORIGINS}
+
+logging:
+  level:
+    root: INFO
+    com.ekyc: ${EKYC_LOG_LEVEL:INFO}
+  pattern:
+    console: "%d{yyyy-MM-dd'T'HH:mm:ss.SSSXXX} %-5level [%X{correlationId:-}] %logger{36} - %msg%n"
