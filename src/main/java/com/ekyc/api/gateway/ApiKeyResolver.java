@@ -1,5 +1,6 @@
 package com.ekyc.api.gateway;
 
+import com.ekyc.api.common.CorrelationIdHolder;
 import com.ekyc.contracts.envelope.Environment;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
@@ -92,14 +93,18 @@ public class ApiKeyResolver {
 
     private final GatewayProperties properties;
 
+    private final SecurityEventRecorder recorder;
+
     public ApiKeyResolver(
             @org.springframework.beans.factory.annotation.Qualifier("clientJdbcTemplate")
             JdbcTemplate clientJdbcTemplate,
             StringRedisTemplate redisTemplate,
-            GatewayProperties properties) {
+            GatewayProperties properties,
+            SecurityEventRecorder recorder) {
         this.clientJdbcTemplate = clientJdbcTemplate;
         this.redisTemplate = redisTemplate;
         this.properties = properties;
+        this.recorder = recorder;
     }
 
     /**
@@ -128,12 +133,58 @@ public class ApiKeyResolver {
     }
 
     /**
-     * Resolves a plaintext API key to a tenant.
+     * Resolves a plaintext API key to a tenant, WITHOUT recording a refusal.
+     *
+     * <p><strong>WHY RESOLVING AND AUDITING ARE TWO DIFFERENT THINGS.</strong>
+     *
+     * <p>Two components resolve the same credential on the same request, and they are
+     * asking different questions:
+     *
+     * <ul>
+     *   <li>The {@code RateLimitFilter} asks "WHICH TENANT is this, so I can charge the
+     *       request to the right quota?" — and it asks it BEFORE authentication, because the
+     *       authentication has not happened yet.</li>
+     *   <li>The {@code ApiKeyAuthenticationFilter} asks "MAY this request proceed?" — and
+     *       its answer of no is a REFUSAL: the request gets a 401 and stops.</li>
+     * </ul>
+     *
+     * <p>Only the second one is a refusal. The first one's "no" means "I cannot charge
+     * this to a tenant", and the request still goes on to be refused properly by the
+     * authentication filter. Recording the rate limiter's non-answer as a security event
+     * would write TWO rows for one refusal — and the first would be a WORSE row than no row
+     * at all, because the rate limiter does not know the path it was asked about.
+     *
+     * <p><strong>THE MEASURED PROOF, on the live stack.</strong> A PRODUCTION key presented
+     * to the SANDBOX service produced:
+     *
+     * <pre>
+     *   ENVIRONMENT_MISMATCH | key_prefix=ekyc_live_bo | path=                        &lt;-- the rate limiter
+     *   ENVIRONMENT_MISMATCH | key_prefix=ekyc_live_bo | path=/api/v1/client/config-versions
+     * </pre>
+     *
+     * Two rows, one request, and the first one blank where the second one was complete. An
+     * operator reading that trail would have to guess which row was the real refusal — and
+     * the answer is "both, and only one of them knows what was attempted".
+     *
+     * <p>So this method is audit-free by design, and {@link #resolveAndAudit} is the one
+     * that records.
      *
      * @param plaintextKey the key as presented by the caller
      * @return the resolution, or empty if the key does not resolve to a usable tenant
      */
     public java.util.Optional<ResolvedKey> resolve(String plaintextKey) {
+        return resolve(plaintextKey, null);
+    }
+
+    /**
+     * Resolves a plaintext API key to a tenant, WITHOUT recording a refusal.
+     *
+     * @param plaintextKey  the key as presented by the caller
+     * @param attemptedPath the path the caller asked for, or null when the caller did not
+     *                      say — recorded only when a refusal is also recorded
+     * @return the resolution, or empty if the key does not resolve to a usable tenant
+     */
+    public java.util.Optional<ResolvedKey> resolve(String plaintextKey, String attemptedPath) {
         if (plaintextKey == null || plaintextKey.isBlank()) {
             return java.util.Optional.empty();
         }
@@ -158,6 +209,54 @@ public class ApiKeyResolver {
         // refusal would hold a revoked key's refusal alive for five minutes after the
         // revocation was lifted.
         java.util.Optional<ResolvedKey> validated = validate(row);
+        validated.ifPresent(resolved -> writeToCache(hash, resolved));
+
+        return validated;
+    }
+
+    /**
+     * Resolves a plaintext API key to a tenant, AND RECORDS THE REFUSAL IF THERE IS ONE.
+     *
+     * <p><strong>EVERY REFUSAL IS RECORDED, AND THAT IS WHAT MAKES SCENARIO #2
+     * OBSERVABLE.</strong> A sandbox key presented to a production service is either a
+     * misconfiguration or an attempt, and the two are indistinguishable from the outside.
+     * The operator's only way to tell them apart is to see that it happened — so the
+     * refusal is written to {@code shared.security_events}, with no tenant, because a
+     * cross-environment refusal has no tenant by definition.
+     *
+     * <p>This is the method the AUTHENTICATION filter uses, because it is the component
+     * that actually refuses. The rate limiter uses the audit-free {@link #resolve}.
+     *
+     * @param plaintextKey   the key as presented by the caller
+     * @param attemptedPath  the path the caller asked for
+     * @return the resolution, or empty if the key does not resolve to a usable tenant
+     */
+    public java.util.Optional<ResolvedKey> resolveAndAudit(String plaintextKey,
+            String attemptedPath) {
+
+        if (plaintextKey == null || plaintextKey.isBlank()) {
+            recorder.record(SecurityEventRecorder.EventType.KEY_MALFORMED, null, null, null,
+                    null, CorrelationIdHolder.getOrCreate(), attemptedPath);
+            return java.util.Optional.empty();
+        }
+
+        String hash = hashKey(plaintextKey);
+
+        // The cache is consulted first. A hit is still re-validated below — the cache holds
+        // the row's values, not the decision to trust them.
+        ResolvedKey cached = readFromCache(hash);
+        if (cached != null) {
+            return validateAndAudit(cached, attemptedPath);
+        }
+
+        ResolvedKey row = readFromDatabase(hash);
+        if (row == null) {
+            recorder.record(SecurityEventRecorder.EventType.KEY_UNKNOWN, null, null, null,
+                    null, CorrelationIdHolder.getOrCreate(), attemptedPath);
+            return java.util.Optional.empty();
+        }
+
+        java.util.Optional<ResolvedKey> validated = validateAndAudit(row, attemptedPath);
         validated.ifPresent(resolved -> writeToCache(hash, resolved));
 
         return validated;
@@ -370,6 +469,161 @@ public class ApiKeyResolver {
         }
 
         return java.util.Optional.of(key);
+    }
+
+    /**
+     * Decides whether a resolved key may be used RIGHT NOW, AND RECORDS THE REFUSAL.
+     *
+     * <p>This is {@link #validate} plus the audit write. The two are separated so that a
+     * component which is merely ASKING whether a credential resolves — the rate limiter —
+     * does not write a refusal it did not make. See {@link #resolve} for the measured
+     * proof of why that distinction matters.
+     *
+     * @param key           the resolved key
+     * @param attemptedPath the path the caller asked for
+     * @return the resolution, or empty if the key may not be used
+     */
+    private java.util.Optional<ResolvedKey> validateAndAudit(ResolvedKey key,
+            String attemptedPath) {
+
+        Environment running = properties.getEnvironment();
+
+        if (key.environment() != running) {
+            log.info("API key {} was issued for {} but this service serves {}",
+                    key.id(), key.environment(), running);
+            // THE REFUSAL IS RECORDED, AND THE KEY'S PREFIX IS RECORDED WITH IT.
+            //
+            // The prefix is the human-facing label — "which of these six keys is the
+            // sandbox one?" — so the operator reading the table can tell which key
+            // wandered, without the table holding anything credential-shaped.
+            recordRefusal(SecurityEventRecorder.EventType.ENVIRONMENT_MISMATCH, key,
+                    attemptedPath);
+            return java.util.Optional.empty();
+        }
+
+        if ("REVOKED".equals(key.status())) {
+            log.info("API key {} was revoked", key.id());
+            recordRefusal(SecurityEventRecorder.EventType.KEY_REVOKED, key, attemptedPath);
+            return java.util.Optional.empty();
+        }
+
+        if ("EXPIRED".equals(key.status()) && key.graceExpiresAt() == null) {
+            log.info("API key {} is expired", key.id());
+            recordRefusal(SecurityEventRecorder.EventType.KEY_EXPIRED, key, attemptedPath);
+            return java.util.Optional.empty();
+        }
+
+        java.time.Instant now = java.time.Instant.now();
+
+        if (key.expiresAt() != null && key.expiresAt().isBefore(now)) {
+            log.info("API key {} expired at {}", key.id(), key.expiresAt());
+            recordRefusal(SecurityEventRecorder.EventType.KEY_EXPIRED, key, attemptedPath);
+            return java.util.Optional.empty();
+        }
+
+        if (key.graceExpiresAt() != null && key.graceExpiresAt().isBefore(now)) {
+            log.info("API key {} is past its rotation grace window, which ended at {}",
+                    key.id(), key.graceExpiresAt());
+            recordRefusal(SecurityEventRecorder.EventType.KEY_GRACE_WINDOW_CLOSED, key,
+                    attemptedPath);
+            return java.util.Optional.empty();
+        }
+
+        return java.util.Optional.of(key);
+    }
+
+    /**
+     * Records one refusal of a RESOLVED key.
+     *
+     * <p><strong>THE PREFIX IS READ FROM THE DATABASE, NOT FROM THE KEY MATERIAL.</strong>
+     * The resolver holds the hash, not the plaintext — it never sees the key the caller
+     * presented in a form it could take a prefix from. So the prefix comes from a second
+     * read of the same row.
+     *
+     * <p><strong>AND A FAILURE TO READ IT DOES NOT PREVENT THE REFUSAL.</strong> The
+     * recorder swallows its own failures, and the prefix is a convenience for the
+     * operator, not the fact. The event type, the key's id, the two environments and the
+     * correlation id are the facts, and every one of them is already in hand.
+     *
+     * @param eventType     the kind of refusal
+     * @param key           the key that was refused
+     * @param attemptedPath the path the caller asked for
+     */
+    private void recordRefusal(SecurityEventRecorder.EventType eventType, ResolvedKey key,
+            String attemptedPath) {
+        recorder.record(eventType, key.id(), readPrefix(key.id(), key.clientId()),
+                key.environment(), key.clientId(), CorrelationIdHolder.getOrCreate(),
+                attemptedPath);
+    }
+
+    /**
+     * Reads a key's human-facing prefix.
+     *
+     * <p><strong>WHY THIS READS THE PREFIX OUT OF THE CACHE-FREE PATH AND NOT OUT OF
+     * THE ROW.</strong> The obvious way to get the prefix is to add it to the
+     * {@code resolve_api_key} function's return — but that function is a
+     * SECURITY DEFINER function whose whole purpose is to return the minimum the
+     * filter needs, and it deliberately does NOT return {@code key_hash} so it cannot be
+     * used as an oracle for "which hashes exist". Widening it for the operator's benefit
+     * would widen the one pre-tenant-scoped door in the schema.
+     *
+     * <p><strong>SO THE PREFIX COMES FROM A SECOND READ — AND THAT READ NEEDS THE
+     * TENANT.</strong> {@code client.api_keys} is behind
+     * {@code client_id = current_setting('app.client_id')}, so a query with no tenant set
+     * matches NO ROWS. The refusal happens BEFORE the tenant is established, so the second
+     * read would return nothing and the prefix would be null.
+     *
+     * <p>That is not a hypothetical: it is what the first run of
+     * {@code SandboxProductionBoundaryIT} measured — every audit row had
+     * {@code keyPrefix=null}, because the read was tenant-scoped and the tenant was not
+     * set yet.
+     *
+     * <p><strong>THE FIX IS TO READ THE PREFIX WITH THE KEY'S OWN TENANT STATED.</strong>
+     * The key's {@code client_id} is in hand — it came out of the lookup — so the read
+     * can state the tenant it is asking about. The read is still tenant-scoped; it is just
+     * scoped to the tenant that OWNS the row, which is the only tenant whose row it may
+     * read.
+     *
+     * @param keyId   the key
+     * @param clientId the tenant the key belongs to
+     * @return the prefix, or null when it cannot be read
+     */
+    private String readPrefix(UUID keyId, UUID clientId) {
+        if (clientId == null) {
+            return null;
+        }
+        try {
+            // THE READ RUNS IN ITS OWN TRANSACTION, WITH THE TENANT STATED.
+            //
+            // `client.api_keys` is behind `client_id = current_setting('app.client_id')`,
+            // and the setting is transaction-scoped (`is_local=true`), so it has to be
+            // stated INSIDE a transaction or it evaporates. The tenant being stated is the
+            // key's OWN tenant — the only tenant whose row this read may see.
+            //
+            // The transaction manager is built from the template's own DataSource, so the
+            // setting and the read share one connection BY CONSTRUCTION (decision D73).
+            java.util.List<String> prefixes = new org.springframework.transaction.support
+                    .TransactionTemplate(new org.springframework.jdbc.datasource
+                            .DataSourceTransactionManager(
+                                    clientJdbcTemplate.getDataSource()))
+                    .execute(status -> {
+                        clientJdbcTemplate.queryForObject(
+                                "SELECT set_config(?, ?, true)", String.class,
+                                com.ekyc.api.common.TenantJdbc.CLIENT_ID_SETTING,
+                                clientId.toString());
+                        return clientJdbcTemplate.query(
+                                "SELECT key_prefix FROM client.api_keys WHERE id = ?",
+                                (resultSet, rowNum) -> resultSet.getString("key_prefix"),
+                                keyId);
+                    });
+            return prefixes == null || prefixes.isEmpty() ? null : prefixes.get(0);
+        } catch (RuntimeException exception) {
+            // The prefix is a convenience. The refusal is the fact, and it is already
+            // being recorded without it.
+            log.warn("The prefix for API key {} could not be read: {}",
+                    keyId, exception.getMessage());
+            return null;
+        }
     }
 
     private static java.time.Instant toInstant(java.sql.Timestamp timestamp) {

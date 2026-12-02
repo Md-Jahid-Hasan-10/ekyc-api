@@ -4,6 +4,8 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.lenient;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 import com.ekyc.contracts.envelope.Environment;
@@ -54,6 +56,9 @@ class ApiKeyResolverTest {
     @Mock
     private StringRedisTemplate redisTemplate;
 
+    @Mock
+    private SecurityEventRecorder recorder;
+
     private GatewayProperties properties;
 
     @BeforeEach
@@ -66,7 +71,7 @@ class ApiKeyResolverTest {
      * The resolver under test.
      */
     private ApiKeyResolver resolver() {
-        return new ApiKeyResolver(clientJdbcTemplate, redisTemplate, properties);
+        return new ApiKeyResolver(clientJdbcTemplate, redisTemplate, properties, recorder);
     }
 
     /**
@@ -225,5 +230,130 @@ class ApiKeyResolverTest {
         assertThat(ApiKeyResolver.ResolvedKey.fromCacheValue("not-a-cache-value")).isNull();
         assertThat(ApiKeyResolver.ResolvedKey.fromCacheValue("a|b|c")).isNull();
         assertThat(ApiKeyResolver.ResolvedKey.fromCacheValue("x|y|zzz|ACTIVE||")).isNull();
+    }
+
+    @Test
+    @DisplayName("a key issued for another environment is AUDITED as an environment mismatch")
+    void aKeyIssuedForAnotherEnvironmentIsAudited() throws Exception {
+        // Scenario #2's second half: the rejected attempt is audited. The audit is what
+        // makes a misconfiguration distinguishable from an attempt — from the outside the
+        // two look identical, and the operator's only way to tell them apart is to see
+        // that it happened.
+        givenKeyRow(Environment.PRODUCTION, "ACTIVE", null, null);
+
+        resolver().resolveAndAudit(PLAINTEXT_KEY, "/api/v1/client/config-versions");
+
+        verify(recorder).record(
+                org.mockito.ArgumentMatchers.eq(SecurityEventRecorder.EventType.ENVIRONMENT_MISMATCH),
+                org.mockito.ArgumentMatchers.eq(KEY_ID),
+                org.mockito.ArgumentMatchers.any(),
+                org.mockito.ArgumentMatchers.eq(Environment.PRODUCTION),
+                org.mockito.ArgumentMatchers.eq(CLIENT_ID),
+                org.mockito.ArgumentMatchers.anyString(),
+                org.mockito.ArgumentMatchers.eq("/api/v1/client/config-versions"));
+    }
+
+    @Test
+    @DisplayName("each refusal is audited under its own event type")
+    void eachRefusalIsAuditedUnderItsOwnEventType() throws Exception {
+        // Four refusals, four event types. The CALLER cannot tell them apart — one 401 for
+        // all of them — but the OPERATOR must, because "is this key revoked or did I
+        // mistype it?" is the difference between a two-minute fix and an afternoon.
+        givenKeyRow(Environment.SANDBOX, "REVOKED", null, null);
+        resolver().resolveAndAudit(PLAINTEXT_KEY, "/api/v1/sessions");
+        verify(recorder).record(
+                org.mockito.ArgumentMatchers.eq(SecurityEventRecorder.EventType.KEY_REVOKED),
+                org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.any(),
+                org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.any(),
+                org.mockito.ArgumentMatchers.anyString(), org.mockito.ArgumentMatchers.any());
+
+        givenKeyRow(Environment.SANDBOX, "ACTIVE",
+                java.time.Instant.now().minusSeconds(60), null);
+        resolver().resolveAndAudit(PLAINTEXT_KEY, "/api/v1/sessions");
+        verify(recorder).record(
+                org.mockito.ArgumentMatchers.eq(SecurityEventRecorder.EventType.KEY_EXPIRED),
+                org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.any(),
+                org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.any(),
+                org.mockito.ArgumentMatchers.anyString(), org.mockito.ArgumentMatchers.any());
+
+        givenKeyRow(Environment.SANDBOX, "ACTIVE", null,
+                java.time.Instant.now().minusSeconds(60));
+        resolver().resolveAndAudit(PLAINTEXT_KEY, "/api/v1/sessions");
+        verify(recorder).record(
+                org.mockito.ArgumentMatchers.eq(
+                        SecurityEventRecorder.EventType.KEY_GRACE_WINDOW_CLOSED),
+                org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.any(),
+                org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.any(),
+                org.mockito.ArgumentMatchers.anyString(), org.mockito.ArgumentMatchers.any());
+    }
+
+    @Test
+    @DisplayName("resolving WITHOUT auditing records NOTHING — a component that merely asks "
+            + "whether a credential resolves has not refused anything")
+    void resolvingWithoutAuditingRecordsNothing() throws Exception {
+        // THE MEASURED DEFECT. The live stack produced TWO rows for one refused request:
+        //
+        //   ENVIRONMENT_MISMATCH | path=                          <-- the rate limiter
+        //   ENVIRONMENT_MISMATCH | path=/api/v1/client/config-versions
+        //
+        // The rate limiter resolves the credential BEFORE authentication, to know which
+        // tenant to charge the quota to. Its "no" is not a refusal — the request goes on to
+        // be refused properly by the authentication filter — and it does not know the path.
+        //
+        // So the plain resolve() must be audit-free, and only the component that actually
+        // refuses may write a row.
+        givenKeyRow(Environment.PRODUCTION, "ACTIVE", null, null);
+
+        assertThat(resolver().resolve(PLAINTEXT_KEY)).isEmpty();
+
+        verifyNoInteractions(recorder);
+    }
+
+    @Test
+    @DisplayName("a key that does not exist is audited as unknown, with no key id")
+    void aKeyThatDoesNotExistIsAuditedAsUnknown() {
+        // A key that does not exist has NO id, and a header that carried nothing has no
+        // prefix. Recording a made-up id for those would put a false reference in a table
+        // operators query.
+        givenNoKeyRow();
+
+        resolver().resolveAndAudit("no-such-key", "/api/v1/sessions");
+
+        verify(recorder).record(
+                org.mockito.ArgumentMatchers.eq(SecurityEventRecorder.EventType.KEY_UNKNOWN),
+                org.mockito.ArgumentMatchers.isNull(),
+                org.mockito.ArgumentMatchers.isNull(),
+                org.mockito.ArgumentMatchers.isNull(),
+                org.mockito.ArgumentMatchers.isNull(),
+                org.mockito.ArgumentMatchers.anyString(),
+                org.mockito.ArgumentMatchers.eq("/api/v1/sessions"));
+    }
+
+    @Test
+    @DisplayName("a blank key is audited as malformed, without touching the database")
+    void aBlankKeyIsAuditedAsMalformed() {
+        resolver().resolveAndAudit("   ", "/api/v1/sessions");
+
+        verifyNoInteractions(clientJdbcTemplate);
+        verify(recorder).record(
+                org.mockito.ArgumentMatchers.eq(SecurityEventRecorder.EventType.KEY_MALFORMED),
+                org.mockito.ArgumentMatchers.isNull(),
+                org.mockito.ArgumentMatchers.isNull(),
+                org.mockito.ArgumentMatchers.isNull(),
+                org.mockito.ArgumentMatchers.isNull(),
+                org.mockito.ArgumentMatchers.anyString(),
+                org.mockito.ArgumentMatchers.eq("/api/v1/sessions"));
+    }
+
+    @Test
+    @DisplayName("a key that resolves is NOT audited — the trail records refusals, not successes")
+    void aKeyThatResolvesIsNotAudited() throws Exception {
+        // The table is called security_events and it holds the refusals. A successful
+        // resolution is not a security event, and recording it would drown the refusals.
+        givenKeyRow(Environment.SANDBOX, "ACTIVE", null, null);
+
+        assertThat(resolver().resolve(PLAINTEXT_KEY)).isPresent();
+
+        verifyNoInteractions(recorder);
     }
 }

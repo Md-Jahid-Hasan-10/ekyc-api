@@ -168,7 +168,20 @@ public class ApiKeyAuthenticationFilter extends OncePerRequestFilter {
 
         String presentedKey = request.getHeader(properties.getApiKeyHeader());
 
-        Optional<ApiKeyResolver.ResolvedKey> resolved = resolver.resolve(presentedKey);
+        // THE PATH GOES WITH THE RESOLUTION, SO THE REFUSAL RECORDS WHAT WAS ATTEMPTED.
+        //
+        // "A sandbox key was refused" is a fact an operator can act on. "A sandbox key
+        // was refused ON /api/v1/client/config-versions" is a fact they can act on
+        // faster — it says where the key was being used, which is what separates a
+        // misconfigured deployment from a probe.
+        //
+        // THIS IS THE METHOD THAT AUDITS, because this filter is the component that
+        // actually REFUSES. The rate limiter resolves the same credential earlier in the
+        // chain, but it is only asking which tenant to charge the quota to — its "no" is
+        // not a refusal, and recording it would write two rows for one refusal, the first
+        // of them with a blank path.
+        Optional<ApiKeyResolver.ResolvedKey> resolved =
+                resolver.resolveAndAudit(presentedKey, path);
 
         if (resolved.isEmpty()) {
             // The reason is NOT in the response. The caller learns only that the
