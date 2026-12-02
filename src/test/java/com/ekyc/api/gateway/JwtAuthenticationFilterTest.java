@@ -1,0 +1,459 @@
+package com.ekyc.api.gateway;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.lenient;
+import static org.mockito.Mockito.when;
+
+import com.ekyc.api.common.TenantContextInterceptor.TenantIdentity;
+import com.ekyc.contracts.envelope.Environment;
+import io.jsonwebtoken.Jwts;
+import io.jsonwebtoken.security.Keys;
+import jakarta.servlet.FilterChain;
+import java.nio.charset.StandardCharsets;
+import java.util.Date;
+import java.util.List;
+import java.util.Optional;
+import java.util.UUID;
+import javax.crypto.SecretKey;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.DisplayName;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.ExtendWith;
+import org.mockito.Mock;
+import org.mockito.junit.jupiter.MockitoExtension;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.mock.web.MockHttpServletRequest;
+import org.springframework.mock.web.MockHttpServletResponse;
+import org.springframework.security.core.context.SecurityContextHolder;
+
+/**
+ * Proves the JWT filter accepts the right credential on the right route and refuses
+ * everything else.
+ *
+ * <p><strong>WHY THE TWO CREDENTIAL TYPES ARE NOT INTERCHANGEABLE IS THE POINT OF THIS
+ * TEST.</strong> A staff JWT says "this is a bank employee"; a session token says "this is
+ * the customer, mid-journey". If either were accepted on the other's routes, the tenant
+ * context would be wrong — which means the RLS policy would evaluate against the wrong
+ * tenant.
+ *
+ * <p><strong>WHY EVERY FAILURE IS ONE 401.</strong> A caller who can distinguish "expired"
+ * from "wrong signature" from "revoked user" from "session already complete" can enumerate.
+ * The reason goes to the log; the caller gets one answer.
+ */
+@ExtendWith(MockitoExtension.class)
+class JwtAuthenticationFilterTest {
+
+    private static final String SECRET = "dev-jwt-secret-at-least-32-bytes-long";
+
+    private static final String ISSUER = "ekyc-api";
+
+    private static final UUID CLIENT_ID = UUID.fromString("11111111-1111-1111-1111-111111111111");
+
+    private static final UUID USER_ID = UUID.fromString("22222222-2222-2222-2222-222222222222");
+
+    private static final UUID SESSION_ID = UUID.fromString("44444444-4444-4444-4444-444444444444");
+
+    @Mock
+    private JdbcTemplate authJdbcTemplate;
+
+    @Mock
+    private JdbcTemplate sessionJdbcTemplate;
+
+    @Mock
+    private SessionTokenResolver sessionTokenResolver;
+
+    @Mock
+    private FilterChain chain;
+
+    private JwtProperties jwtProperties;
+
+    private GatewayProperties gatewayProperties;
+
+    @BeforeEach
+    void setUp() {
+        jwtProperties = new JwtProperties();
+        jwtProperties.setSecret(SECRET);
+        jwtProperties.setIssuer(ISSUER);
+        gatewayProperties = new GatewayProperties();
+        gatewayProperties.setEnvironment(Environment.SANDBOX);
+    }
+
+    @AfterEach
+    void clearTheThread() {
+        SecurityContextHolder.clearContext();
+    }
+
+    /**
+     * The filter under test.
+     */
+    private JwtAuthenticationFilter filter() {
+        return new JwtAuthenticationFilter(jwtProperties, gatewayProperties, authJdbcTemplate,
+                sessionJdbcTemplate, sessionTokenResolver);
+    }
+
+    /**
+     * Mints a staff JWT.
+     */
+    private String staffToken(UUID subject, int tokenVersion) {
+        long now = System.currentTimeMillis();
+        return Jwts.builder()
+                .subject(subject.toString())
+                .claim("email", "staff@example.test")
+                .claim("roles", List.of("MAKER"))
+                .claim("clientId", CLIENT_ID.toString())
+                .claim("tokenVersion", tokenVersion)
+                .issuer(ISSUER)
+                .issuedAt(new Date(now))
+                .expiration(new Date(now + 900_000))
+                .signWith(key())
+                .compact();
+    }
+
+    /**
+     * The signing key.
+     */
+    private SecretKey key() {
+        return Keys.hmacShaKeyFor(SECRET.getBytes(StandardCharsets.UTF_8));
+    }
+
+    /**
+     * Makes the stored-user lookup return an ACTIVE user on version 0.
+     *
+     * <p>The stub returns a REAL {@code StoredUser}, built through the filter's own
+     * row mapper against a mocked {@code ResultSet}. The record is private to the filter,
+     * so it cannot be constructed from here — and reaching past the mapper would test a
+     * shape the production code never uses.
+     */
+    private void givenActiveStoredUser() {
+        givenStoredUser("ACTIVE", 0);
+    }
+
+    /**
+     * Makes the stored-user lookup return a user with the given status and version.
+     */
+    private void givenStoredUser(String status, int tokenVersion) {
+        lenient().when(authJdbcTemplate.query(anyString(),
+                        any(org.springframework.jdbc.core.RowMapper.class), any(Object[].class)))
+                .thenAnswer(invocation -> {
+                    org.springframework.jdbc.core.RowMapper<?> mapper = invocation.getArgument(1);
+                    java.sql.ResultSet resultSet = mockResultSet(status, tokenVersion);
+                    return List.of(mapper.mapRow(resultSet, 0));
+                });
+    }
+
+    /**
+     * A result set holding one user row.
+     */
+    private java.sql.ResultSet mockResultSet(String status, int tokenVersion) throws Exception {
+        java.sql.ResultSet resultSet = org.mockito.Mockito.mock(java.sql.ResultSet.class);
+        when(resultSet.getObject("id", UUID.class)).thenReturn(USER_ID);
+        when(resultSet.getObject("client_id", UUID.class)).thenReturn(CLIENT_ID);
+        when(resultSet.getString("status")).thenReturn(status);
+        when(resultSet.getInt("token_version")).thenReturn(tokenVersion);
+        return resultSet;
+    }
+
+    /**
+     * A request to the given path.
+     */
+    private MockHttpServletRequest request(String path) {
+        return new MockHttpServletRequest("GET", path);
+    }
+
+    @Test
+    @DisplayName("a valid staff JWT on the dashboard authenticates the tenant")
+    void aValidStaffJwtAuthenticatesTheTenant() throws Exception {
+        givenActiveStoredUser();
+
+        MockHttpServletRequest request = request("/dashboard/v1/sessions");
+        request.addHeader("Authorization", "Bearer " + staffToken(USER_ID, 0));
+        MockHttpServletResponse response = new MockHttpServletResponse();
+
+        filter().doFilter(request, response, chain);
+
+        assertThat(response.getStatus()).isEqualTo(200);
+    }
+
+    @Test
+    @DisplayName("no credential on the dashboard is a 401")
+    void noCredentialOnTheDashboardIsAFourOhOne() throws Exception {
+        MockHttpServletResponse response = new MockHttpServletResponse();
+
+        filter().doFilter(request("/dashboard/v1/sessions"), response, chain);
+
+        assertThat(response.getStatus()).isEqualTo(401);
+        assertThat(response.getContentAsString()).contains("auth.invalid_credentials");
+    }
+
+    @Test
+    @DisplayName("an expired JWT is a 401")
+    void anExpiredJwtIsAFourOhOne() throws Exception {
+        givenActiveStoredUser();
+
+        long now = System.currentTimeMillis();
+        String expired = Jwts.builder()
+                .subject(USER_ID.toString())
+                .claim("clientId", CLIENT_ID.toString())
+                .claim("tokenVersion", 0)
+                .issuer(ISSUER)
+                .issuedAt(new Date(now - 3_600_000))
+                .expiration(new Date(now - 1_800_000))
+                .signWith(key())
+                .compact();
+
+        MockHttpServletRequest request = request("/dashboard/v1/sessions");
+        request.addHeader("Authorization", "Bearer " + expired);
+        MockHttpServletResponse response = new MockHttpServletResponse();
+
+        filter().doFilter(request, response, chain);
+
+        assertThat(response.getStatus()).isEqualTo(401);
+    }
+
+    @Test
+    @DisplayName("a JWT signed with the wrong secret is a 401")
+    void aJwtSignedWithTheWrongSecretIsAFourOhOne() throws Exception {
+        givenActiveStoredUser();
+
+        long now = System.currentTimeMillis();
+        String wrongSecret = Jwts.builder()
+                .subject(USER_ID.toString())
+                .claim("clientId", CLIENT_ID.toString())
+                .claim("tokenVersion", 0)
+                .issuer(ISSUER)
+                .issuedAt(new Date(now))
+                .expiration(new Date(now + 900_000))
+                .signWith(Keys.hmacShaKeyFor(
+                        "a-completely-different-secret-key-32b".getBytes(StandardCharsets.UTF_8)))
+                .compact();
+
+        MockHttpServletRequest request = request("/dashboard/v1/sessions");
+        request.addHeader("Authorization", "Bearer " + wrongSecret);
+        MockHttpServletResponse response = new MockHttpServletResponse();
+
+        filter().doFilter(request, response, chain);
+
+        assertThat(response.getStatus()).isEqualTo(401);
+    }
+
+    @Test
+    @DisplayName("a JWT from the wrong issuer is a 401")
+    void aJwtFromTheWrongIssuerIsAFourOhOne() throws Exception {
+        givenActiveStoredUser();
+
+        long now = System.currentTimeMillis();
+        String wrongIssuer = Jwts.builder()
+                .subject(USER_ID.toString())
+                .claim("clientId", CLIENT_ID.toString())
+                .claim("tokenVersion", 0)
+                .issuer("someone-else")
+                .issuedAt(new Date(now))
+                .expiration(new Date(now + 900_000))
+                .signWith(key())
+                .compact();
+
+        MockHttpServletRequest request = request("/dashboard/v1/sessions");
+        request.addHeader("Authorization", "Bearer " + wrongIssuer);
+        MockHttpServletResponse response = new MockHttpServletResponse();
+
+        filter().doFilter(request, response, chain);
+
+        assertThat(response.getStatus()).isEqualTo(401);
+    }
+
+    @Test
+    @DisplayName("an alg:none JWT is a 401 — the classic bypass")
+    void anAlgNoneJwtIsAFourOhOne() throws Exception {
+        givenActiveStoredUser();
+
+        // The classic JWT bypass: a token with no signature, claiming to be valid.
+        String algNone = "eyJhbGciOiJub25lIn0."
+                + "eyJzdWIiOiIyMjIyMjIyMi0yMjIyLTIyMjItMjIyMi0yMjIyMjIyMjIyMiIsImVtYWlsIjoic3RhZmZAZXhhbXBsZS50ZXN0Iiwicm9sZXMiOlsiTUFLRVIiXSwiY2xpZW50SWQiOiIxMTExMTExMTEtMTExMS0xMTExLTExMTEtMTExMTExMTExMTExIiwidG9rZW5WZXJzaW9uIjowfQ."
+                + "c2ln";
+
+        MockHttpServletRequest request = request("/dashboard/v1/sessions");
+        request.addHeader("Authorization", "Bearer " + algNone);
+        MockHttpServletResponse response = new MockHttpServletResponse();
+
+        filter().doFilter(request, response, chain);
+
+        assertThat(response.getStatus()).isEqualTo(401);
+    }
+
+    @Test
+    @DisplayName("a stale tokenVersion is a 401 — a password change kills outstanding tokens")
+    void aStaleTokenVersionIsAFourOhOne() throws Exception {
+        givenActiveStoredUser();
+
+        // The stored user's version is 0; the token claims 7.
+        MockHttpServletRequest request = request("/dashboard/v1/sessions");
+        request.addHeader("Authorization", "Bearer " + staffToken(USER_ID, 7));
+        MockHttpServletResponse response = new MockHttpServletResponse();
+
+        filter().doFilter(request, response, chain);
+
+        assertThat(response.getStatus()).isEqualTo(401);
+    }
+
+    @Test
+    @DisplayName("a DEACTIVATED user's JWT is a 401")
+    void aDeactivatedUsersJwtIsAFourOhOne() throws Exception {
+        givenStoredUser("DEACTIVATED", 0);
+
+        MockHttpServletRequest request = request("/dashboard/v1/sessions");
+        request.addHeader("Authorization", "Bearer " + staffToken(USER_ID, 0));
+        MockHttpServletResponse response = new MockHttpServletResponse();
+
+        filter().doFilter(request, response, chain);
+
+        assertThat(response.getStatus()).isEqualTo(401);
+    }
+
+    @Test
+    @DisplayName("no configured secret refuses every staff token — fail closed")
+    void noConfiguredSecretRefusesEveryStaffToken() throws Exception {
+        jwtProperties.setSecret(null);
+
+        MockHttpServletRequest request = request("/dashboard/v1/sessions");
+        request.addHeader("Authorization", "Bearer " + staffToken(USER_ID, 0));
+        MockHttpServletResponse response = new MockHttpServletResponse();
+
+        filter().doFilter(request, response, chain);
+
+        assertThat(response.getStatus()).isEqualTo(401);
+    }
+
+    @Test
+    @DisplayName("a session token on the dashboard is a 401 — the credentials are not interchangeable")
+    void aSessionTokenOnTheDashboardIsAFourOhOne() throws Exception {
+        lenient().when(sessionTokenResolver.resolve(anyString()))
+                .thenReturn(Optional.of(new SessionTokenResolver.ResolvedSession(
+                        SESSION_ID, CLIENT_ID, "IN_PROGRESS", null)));
+
+        MockHttpServletRequest request = request("/dashboard/v1/sessions");
+        request.addHeader("X-Session-Token", "live-session-token");
+        MockHttpServletResponse response = new MockHttpServletResponse();
+
+        filter().doFilter(request, response, chain);
+
+        assertThat(response.getStatus()).isEqualTo(401);
+    }
+
+    @Test
+    @DisplayName("a staff JWT on the verify route is a 401 — the credentials are not interchangeable")
+    void aStaffJwtOnTheVerifyRouteIsAFourOhOne() throws Exception {
+        givenActiveStoredUser();
+
+        MockHttpServletRequest request = request("/verify/v1/resume");
+        request.addHeader("Authorization", "Bearer " + staffToken(USER_ID, 0));
+        MockHttpServletResponse response = new MockHttpServletResponse();
+
+        filter().doFilter(request, response, chain);
+
+        assertThat(response.getStatus()).isEqualTo(401);
+    }
+
+    @Test
+    @DisplayName("a live session token on the verify route authenticates")
+    void aLiveSessionTokenOnTheVerifyRouteAuthenticates() throws Exception {
+        lenient().when(sessionTokenResolver.resolve(anyString()))
+                .thenReturn(Optional.of(new SessionTokenResolver.ResolvedSession(
+                        SESSION_ID, CLIENT_ID, "IN_PROGRESS", null)));
+
+        MockHttpServletRequest request = request("/verify/v1/resume");
+        request.addHeader("X-Session-Token", "live-session-token");
+        MockHttpServletResponse response = new MockHttpServletResponse();
+
+        filter().doFilter(request, response, chain);
+
+        assertThat(response.getStatus()).isEqualTo(200);
+    }
+
+    @Test
+    @DisplayName("a COMPLETED session's token is a 401 — the token dies with the session")
+    void aCompletedSessionsTokenIsAFourOhOne() throws Exception {
+        // This is scenario #5. A customer who finishes their journey must have their token
+        // stop working IMMEDIATELY, not when it expires.
+        lenient().when(sessionTokenResolver.resolve(anyString()))
+                .thenReturn(Optional.of(new SessionTokenResolver.ResolvedSession(
+                        SESSION_ID, CLIENT_ID, "ACCEPTED", null)));
+
+        MockHttpServletRequest request = request("/verify/v1/resume");
+        request.addHeader("X-Session-Token", "done-session-token");
+        MockHttpServletResponse response = new MockHttpServletResponse();
+
+        filter().doFilter(request, response, chain);
+
+        assertThat(response.getStatus()).isEqualTo(401);
+    }
+
+    @Test
+    @DisplayName("an ABANDONED session's token is a 401")
+    void anAbandonedSessionsTokenIsAFourOhOne() throws Exception {
+        lenient().when(sessionTokenResolver.resolve(anyString()))
+                .thenReturn(Optional.of(new SessionTokenResolver.ResolvedSession(
+                        SESSION_ID, CLIENT_ID, "ABANDONED", null)));
+
+        MockHttpServletRequest request = request("/verify/v1/resume");
+        request.addHeader("X-Session-Token", "abandoned-session-token");
+        MockHttpServletResponse response = new MockHttpServletResponse();
+
+        filter().doFilter(request, response, chain);
+
+        assertThat(response.getStatus()).isEqualTo(401);
+    }
+
+    @Test
+    @DisplayName("an unknown session token is a 401")
+    void anUnknownSessionTokenIsAFourOhOne() throws Exception {
+        lenient().when(sessionTokenResolver.resolve(anyString())).thenReturn(Optional.empty());
+
+        MockHttpServletRequest request = request("/verify/v1/resume");
+        request.addHeader("X-Session-Token", "no-such-token");
+        MockHttpServletResponse response = new MockHttpServletResponse();
+
+        filter().doFilter(request, response, chain);
+
+        assertThat(response.getStatus()).isEqualTo(401);
+    }
+
+    @Test
+    @DisplayName("every failure produces the SAME 401 body — nothing distinguishes them")
+    void everyFailureProducesTheSameBody() throws Exception {
+        lenient().when(sessionTokenResolver.resolve(anyString())).thenReturn(Optional.empty());
+
+        MockHttpServletRequest expired = request("/verify/v1/resume");
+        expired.addHeader("X-Session-Token", "anything");
+        MockHttpServletResponse expiredResponse = new MockHttpServletResponse();
+        filter().doFilter(expired, expiredResponse, chain);
+
+        MockHttpServletRequest none = request("/verify/v1/resume");
+        MockHttpServletResponse noneResponse = new MockHttpServletResponse();
+        filter().doFilter(none, noneResponse, chain);
+
+        // Same status, same code, same message. Only the requestId differs.
+        assertThat(expiredResponse.getStatus()).isEqualTo(noneResponse.getStatus());
+        assertThat(stripRequestId(expiredResponse.getContentAsString()))
+                .isEqualTo(stripRequestId(noneResponse.getContentAsString()));
+    }
+
+    /**
+     * Removes the requestId from a body, so two bodies can be compared for equality.
+     */
+    private String stripRequestId(String body) {
+        return body.replaceAll("\"requestId\":\"[^\"]*\"", "\"requestId\":\"X\"");
+    }
+
+    @Test
+    @DisplayName("a route outside the two token routes is not touched by this filter")
+    void aRouteOutsideTheTwoTokenRoutesIsNotTouched() throws Exception {
+        MockHttpServletResponse response = new MockHttpServletResponse();
+
+        filter().doFilter(request("/api/v1/thing"), response, chain);
+
+        assertThat(response.getStatus()).isEqualTo(200);
+    }
+}

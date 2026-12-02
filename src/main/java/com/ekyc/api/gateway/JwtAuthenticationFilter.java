@@ -1,0 +1,455 @@
+package com.ekyc.api.gateway;
+
+import com.ekyc.api.common.TenantContextInterceptor.TenantIdentity;
+import com.ekyc.contracts.envelope.Environment;
+import io.jsonwebtoken.Claims;
+import io.jsonwebtoken.JwtException;
+import io.jsonwebtoken.Jwts;
+import io.jsonwebtoken.security.Keys;
+import jakarta.servlet.FilterChain;
+import jakarta.servlet.ServletException;
+import jakarta.servlet.http.HttpServletRequest;
+import jakarta.servlet.http.HttpServletResponse;
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.security.Key;
+import java.util.List;
+import java.util.Optional;
+import java.util.UUID;
+import javax.crypto.SecretKey;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
+import org.springframework.security.core.context.SecurityContextHolder;
+import org.springframework.web.filter.OncePerRequestFilter;
+
+/**
+ * Authenticates two kinds of token, and keeps them apart.
+ *
+ * <p><strong>THERE ARE TWO CREDENTIAL TYPES, AND THEY ARE NOT INTERCHANGEABLE.</strong>
+ *
+ * <ol>
+ *   <li><strong>The staff JWT</strong> — issued by the auth module (task 4.12). Carries
+ *       {@code sub}, {@code email}, {@code roles}, {@code clientId} and {@code tokenVersion}.
+ *       Used for {@code /dashboard/v1/**}. It is a JWT: signed, self-describing, expiring.</li>
+ *   <li><strong>The customer session token</strong> — issued at session creation (task 8.1).
+ *       Bound to a session. Used for {@code /verify/v1/**}. It is an OPAQUE random value, not a
+ *       JWT — the session row IS its authority, and it dies when the session does.</li>
+ * </ol>
+ *
+ * <p><strong>WHY THEY MUST NOT BE INTERCHANGEABLE.</strong> They authenticate DIFFERENT THINGS.
+ * A staff JWT says "this is a bank employee, acting with the bank's authority". A session
+ * token says "this is the customer, mid-journey". If either were accepted on the other's
+ * routes, a customer could reach the dashboard and a bank employee could be bound to a
+ * customer's session — and the tenant context would be wrong in both cases, which means the
+ * RLS policy would evaluate against the wrong tenant.
+ *
+ * <p>So a staff JWT presented to {@code /verify/v1/**} is rejected, and a session token
+ * presented to {@code /dashboard/v1/**} is rejected. The rejection is not "the token is
+ * invalid" — it is "this token is the wrong KIND of token", and the two produce the same
+ * 401 either way, because the caller learns nothing about which check failed.
+ *
+ * <p><strong>WHY THE SESSION TOKEN IS NOT A JWT.</strong> A JWT's authority is its signature
+ * and its expiry — it says nothing about the state of the thing it names. A session token's
+ * authority is the session's STATE. A customer who completes their journey must have their
+ * token stop working IMMEDIATELY, not in fifteen minutes. An opaque token whose session row
+ * is checked on every use gives exactly that: the session's status is the authority, and the
+ * row is read fresh each time.
+ *
+ * <p><strong>WHY THE TOKEN VERSION IS CHECKED.</strong> Because a password change or a
+ * deactivation must invalidate every outstanding token <em>immediately</em>, not when they
+ * happen to expire. The JWT's signature is valid for its whole life; the token version is
+ * what makes it stop being valid when the user behind it changes. The comparison is against
+ * the STORED user — a claim checked against nothing checks nothing.
+ *
+ * <p><strong>WHY EVERY FAILURE IS THE SAME 401.</strong> As with the API key filter: a caller
+ * who can distinguish "expired" from "wrong signature" from "revoked user" from "session
+ * already complete" can enumerate. The reason goes to the log; the caller gets one answer.
+ */
+public class JwtAuthenticationFilter extends OncePerRequestFilter {
+
+    private static final Logger log = LoggerFactory.getLogger(JwtAuthenticationFilter.class);
+
+    /**
+     * The claim carrying the user's identifier.
+     */
+    public static final String CLAIM_SUBJECT = "sub";
+
+    /**
+     * The claim carrying the user's email.
+     */
+    public static final String CLAIM_EMAIL = "email";
+
+    /**
+     * The claim carrying the user's roles.
+     */
+    public static final String CLAIM_ROLES = "roles";
+
+    /**
+     * The claim carrying the tenant.
+     */
+    public static final String CLAIM_CLIENT_ID = "clientId";
+
+    /**
+     * The claim carrying the user's token version.
+     */
+    public static final String CLAIM_TOKEN_VERSION = "tokenVersion";
+
+    /**
+     * The header the customer session token arrives in.
+     *
+     * <p>A DIFFERENT header from the staff JWT's {@code Authorization}. The two are different
+     * kinds of credential, and putting them in different headers makes the kind obvious from
+     * the request alone — which is what lets the filter refuse the wrong one with a clear
+     * reason instead of parsing and hoping.
+     */
+    public static final String SESSION_TOKEN_HEADER = "X-Session-Token";
+
+    private final JwtProperties jwtProperties;
+
+    private final GatewayProperties gatewayProperties;
+
+    private final JdbcTemplate authJdbcTemplate;
+
+    private final JdbcTemplate sessionJdbcTemplate;
+
+    private final SessionTokenResolver sessionTokenResolver;
+
+    public JwtAuthenticationFilter(JwtProperties jwtProperties, GatewayProperties gatewayProperties,
+            @org.springframework.beans.factory.annotation.Qualifier("authJdbcTemplate")
+            JdbcTemplate authJdbcTemplate,
+            @org.springframework.beans.factory.annotation.Qualifier("sessionJdbcTemplate")
+            JdbcTemplate sessionJdbcTemplate,
+            SessionTokenResolver sessionTokenResolver) {
+        this.jwtProperties = jwtProperties;
+        this.gatewayProperties = gatewayProperties;
+        this.authJdbcTemplate = authJdbcTemplate;
+        this.sessionJdbcTemplate = sessionJdbcTemplate;
+        this.sessionTokenResolver = sessionTokenResolver;
+    }
+
+    @Override
+    protected void doFilterInternal(HttpServletRequest request, HttpServletResponse response,
+            FilterChain filterChain) throws ServletException, IOException {
+
+        String path = request.getRequestURI();
+        boolean isDashboard = path != null && path.startsWith("/dashboard/v1/");
+        boolean isVerify = path != null && path.startsWith("/verify/v1/");
+
+        if (isDashboard) {
+            authenticateStaff(request, response, filterChain);
+            return;
+        }
+
+        if (isVerify) {
+            authenticateCustomer(request, response, filterChain);
+            return;
+        }
+
+        filterChain.doFilter(request, response);
+    }
+
+    // -------------------------------------------------------------------------
+    //  Staff JWT — /dashboard/v1/**
+    // -------------------------------------------------------------------------
+
+    /**
+     * Authenticates a staff JWT.
+     */
+    private void authenticateStaff(HttpServletRequest request, HttpServletResponse response,
+            FilterChain filterChain) throws ServletException, IOException {
+
+        String presented = request.getHeader(jwtProperties.getBearerHeader());
+
+        if (presented == null || !presented.startsWith(jwtProperties.getBearerPrefix())) {
+            // No staff credential. On the dashboard this is a 401; the session token is
+            // deliberately NOT accepted here — a customer token on a staff route is the
+            // interchangeability this filter exists to prevent.
+            writeUnauthorized(response);
+            return;
+        }
+
+        String token = presented.substring(jwtProperties.getBearerPrefix().length()).trim();
+
+        Optional<Claims> claims = parseAndVerify(token);
+        if (claims.isEmpty()) {
+            writeUnauthorized(response);
+            return;
+        }
+
+        Claims jwt = claims.get();
+
+        UUID clientId = readUuid(jwt, CLAIM_CLIENT_ID);
+        Integer tokenVersion = readInteger(jwt, CLAIM_TOKEN_VERSION);
+        String subject = jwt.getSubject();
+
+        if (clientId == null || tokenVersion == null || subject == null) {
+            log.info("Staff JWT is missing a required claim");
+            writeUnauthorized(response);
+            return;
+        }
+
+        UUID userId;
+        try {
+            userId = UUID.fromString(subject);
+        } catch (IllegalArgumentException exception) {
+            log.info("Staff JWT has a malformed subject");
+            writeUnauthorized(response);
+            return;
+        }
+
+        Optional<StoredUser> stored = readStoredUser(userId, clientId);
+        if (stored.isEmpty()) {
+            log.info("Staff JWT names a user that does not exist");
+            writeUnauthorized(response);
+            return;
+        }
+
+        StoredUser user = stored.get();
+
+        if (!"ACTIVE".equals(user.status())) {
+            log.info("Staff JWT names a DEACTIVATED user");
+            writeUnauthorized(response);
+            return;
+        }
+
+        // THE TOKEN VERSION CHECK. The signature said the token was issued for version N;
+        // the stored user says the current version is M. If they differ, the password
+        // changed or the user was deactivated after the token was minted, and every
+        // outstanding token for that user must stop working now.
+        if (user.tokenVersion() != tokenVersion) {
+            log.info("Staff JWT token version {} does not match the stored version {}",
+                    tokenVersion, user.tokenVersion());
+            writeUnauthorized(response);
+            return;
+        }
+
+        Environment environment = gatewayProperties.getEnvironment();
+        if (user.environment() != null && user.environment() != environment) {
+            log.info("Staff JWT was issued for {} but this service serves {}",
+                    user.environment(), environment);
+            writeUnauthorized(response);
+            return;
+        }
+
+        TenantIdentity identity = new TenantIdentity(clientId, environment);
+
+        UsernamePasswordAuthenticationToken authentication =
+                new UsernamePasswordAuthenticationToken(identity, null, List.of());
+        authentication.setDetails(userId);
+        SecurityContextHolder.getContext().setAuthentication(authentication);
+
+        try {
+            filterChain.doFilter(request, response);
+        } finally {
+            SecurityContextHolder.clearContext();
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    //  Customer session token — /verify/v1/**
+    // -------------------------------------------------------------------------
+
+    /**
+     * Authenticates a customer session token.
+     */
+    private void authenticateCustomer(HttpServletRequest request, HttpServletResponse response,
+            FilterChain filterChain) throws ServletException, IOException {
+
+        String presented = request.getHeader(SESSION_TOKEN_HEADER);
+
+        if (presented == null || presented.isBlank()) {
+            // A staff JWT is deliberately NOT accepted here. The two are not
+            // interchangeable, and a bank employee's JWT is not a customer's session.
+            writeUnauthorized(response);
+            return;
+        }
+
+        Optional<SessionTokenResolver.ResolvedSession> resolved =
+                sessionTokenResolver.resolve(presented);
+
+        if (resolved.isEmpty()) {
+            writeUnauthorized(response);
+            return;
+        }
+
+        SessionTokenResolver.ResolvedSession session = resolved.get();
+
+        // THE SESSION STATUS IS THE AUTHORITY. A session that has completed, been
+        // abandoned or expired has a dead token — immediately, not at the token's own
+        // expiry. This is scenario #5.
+        if (!"IN_PROGRESS".equals(session.status())) {
+            log.info("Session token presented for a session whose status is {}",
+                    session.status());
+            writeUnauthorized(response);
+            return;
+        }
+
+        Environment environment = gatewayProperties.getEnvironment();
+        if (session.environment() != null && session.environment() != environment) {
+            log.info("Session token was issued for {} but this service serves {}",
+                    session.environment(), environment);
+            writeUnauthorized(response);
+            return;
+        }
+
+        TenantIdentity identity = new TenantIdentity(session.clientId(), environment);
+
+        UsernamePasswordAuthenticationToken authentication =
+                new UsernamePasswordAuthenticationToken(identity, null, List.of());
+        authentication.setDetails(session.sessionId());
+        SecurityContextHolder.getContext().setAuthentication(authentication);
+
+        try {
+            filterChain.doFilter(request, response);
+        } finally {
+            SecurityContextHolder.clearContext();
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    //  Helpers
+    // -------------------------------------------------------------------------
+
+    /**
+     * Parses and verifies a staff JWT.
+     *
+     * <p><strong>THE SIGNATURE, THE EXPIRY AND THE ISSUER ARE ALL VERIFIED, AND jjwt DOES
+     * IT.</strong> That is the reason for using a library rather than a hand-rolled parser: a
+     * hand-rolled one has to get all three right at once, and a mistake in any one of them is
+     * a security defect that no test of the happy path will catch.
+     *
+     * <p>jjwt also refuses a token whose {@code alg} header is {@code none} — the classic JWT
+     * bypass — and refuses a token whose algorithm does not match the key's.
+     *
+     * @return the claims, or empty if the token is not acceptable
+     */
+    private Optional<Claims> parseAndVerify(String token) {
+        if (!jwtProperties.hasSecret()) {
+            // Fail CLOSED. Without a signing key nothing can be verified, and a filter
+            // that allows unverifiable tokens is a filter that allows everything.
+            log.error("No JWT signing secret is configured; refusing every staff token");
+            return Optional.empty();
+        }
+
+        try {
+            SecretKey key = Keys.hmacShaKeyFor(jwtProperties.getSecret()
+                    .getBytes(StandardCharsets.UTF_8));
+
+            Claims claims = Jwts.parser()
+                    .verifyWith(key)
+                    .requireIssuer(jwtProperties.getIssuer())
+                    .build()
+                    .parseSignedClaims(token)
+                    .getPayload();
+
+            return Optional.of(claims);
+        } catch (JwtException | IllegalArgumentException exception) {
+            log.info("Staff JWT rejected: {}", exception.getMessage());
+            return Optional.empty();
+        }
+    }
+
+    /**
+     * Reads the stored user — the record the token version is checked against.
+     *
+     * <p><strong>THE LOOKUP IS A CALL TO THE SECURITY DEFINER FUNCTION, NOT A QUERY ON
+     * THE TABLE.</strong> The lookup runs BEFORE the tenant is established — the staff JWT
+     * is what names the tenant on the dashboard route, and there is no API key there to
+     * set {@code app.client_id} — so the table's RLS policy matches no rows and every
+     * staff login is refused as "names a user that does not exist".
+     *
+     * <p>This is the same measured failure as the API key lookup, and the reasoning for
+     * SECURITY DEFINER rather than a BYPASSRLS role is in {@code client/V2__create_api_keys.sql}.
+     *
+     * <p>The lookup is by id AND client_id, so a token claiming a tenant the user does not
+     * belong to finds nothing.
+     */
+    private Optional<StoredUser> readStoredUser(UUID userId, UUID clientId) {
+        String sql = """
+                SELECT id, client_id, status, token_version
+                FROM auth.resolve_staff_user(?, ?)
+                """;
+
+        List<StoredUser> rows = authJdbcTemplate.query(sql,
+                (resultSet, rowNum) -> new StoredUser(
+                        resultSet.getObject("id", UUID.class),
+                        resultSet.getObject("client_id", UUID.class),
+                        resultSet.getString("status"),
+                        resultSet.getInt("token_version")),
+                userId, clientId);
+
+        return rows.isEmpty() ? Optional.empty() : Optional.of(rows.get(0));
+    }
+
+    private static UUID readUuid(Claims claims, String name) {
+        Object value = claims.get(name);
+        if (value == null) {
+            return null;
+        }
+        try {
+            return UUID.fromString(String.valueOf(value));
+        } catch (IllegalArgumentException exception) {
+            return null;
+        }
+    }
+
+    private static Integer readInteger(Claims claims, String name) {
+        Object value = claims.get(name);
+        if (value == null) {
+            return null;
+        }
+        if (value instanceof Number number) {
+            return number.intValue();
+        }
+        try {
+            return Integer.valueOf(String.valueOf(value));
+        } catch (NumberFormatException exception) {
+            return null;
+        }
+    }
+
+    /**
+     * Writes the 401.
+     *
+     * <p>The same envelope, the same code and the same message as every other refusal. The
+     * reason is in the log.
+     */
+    private void writeUnauthorized(HttpServletResponse response) throws IOException {
+        if (response.isCommitted()) {
+            return;
+        }
+
+        response.setStatus(HttpServletResponse.SC_UNAUTHORIZED);
+        response.setContentType("application/json");
+        response.setCharacterEncoding("UTF-8");
+
+        String body = """
+                {"data":null,"error":{"code":"auth.invalid_credentials",\
+                "message":"The credentials presented are not valid.","details":{}},"requestId":%s}
+                """.formatted(com.ekyc.api.common.CorrelationIdHolder.getOrCreate());
+
+        response.getWriter().write(body);
+    }
+
+    /**
+     * The stored user, as the token check needs it.
+     *
+     * @param id           the user's identifier
+     * @param clientId     the tenant the user belongs to
+     * @param status       ACTIVE or DEACTIVATED
+     * @param tokenVersion the user's current token version
+     */
+    private record StoredUser(UUID id, UUID clientId, String status, int tokenVersion,
+            Environment environment) {
+
+        /**
+         * The four-argument constructor used by the row mapper; the environment is not
+         * carried on this table and is filled in by the caller.
+         */
+        private StoredUser(UUID id, UUID clientId, String status, int tokenVersion) {
+            this(id, clientId, status, tokenVersion, null);
+        }
+    }
+}
