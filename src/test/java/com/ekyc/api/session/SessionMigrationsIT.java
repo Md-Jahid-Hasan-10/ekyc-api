@@ -347,6 +347,32 @@ class SessionMigrationsIT {
     }
 
     @Test
+    @DisplayName("the attempt counter exists, defaults to zero, and cannot go negative")
+    void theAttemptCounterExistsDefaultsToZeroAndCannotGoNegative() throws SQLException {
+        Tenants tenants = tenants();
+        seed(tenants.a(), tenants.b());
+
+        // THE COUNTER IS WHAT THE RETRY BUDGET IS ENFORCED AGAINST, AND IT MUST EXIST ON
+        // EVERY ROW. A session created before the migration ran would have no counter, and
+        // the budget check would read NULL and let every attempt through.
+        Integer defaulted = queryAsAppRole(
+                "SELECT attempts FROM session.session_steps WHERE client_id = '"
+                        + tenants.a() + "' LIMIT 1");
+        assertThat(defaulted).isZero();
+
+        // AND IT CANNOT GO NEGATIVE. A negative counter would satisfy every budget check
+        // by a wide margin — `attempts < max` is true for -1 — so a single bad write would
+        // hand the customer an unbounded number of attempts.
+        assertThatThrownBy(() -> executeAsAppRole(
+                "UPDATE session.session_steps SET attempts = -1 WHERE client_id = '"
+                        + tenants.a() + "'"))
+                .isInstanceOf(SQLException.class)
+                .satisfies(e -> assertThat(e.getMessage())
+                        .as("the failure must be the CHECK constraint, not a permissions error")
+                        .contains("attempts"));
+    }
+
+    @Test
     @DisplayName("a step TYPE appears at most once in a session")
     void aStepTypeAppearsAtMostOnce() throws SQLException {
         Tenants tenants = tenants();

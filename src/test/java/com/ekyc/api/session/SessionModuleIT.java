@@ -478,10 +478,26 @@ class SessionModuleIT {
 
         try (Connection connection = ownerConnection();
                 Statement statement = connection.createStatement()) {
+            UUID versionId = UUID.randomUUID();
             statement.executeUpdate(
                     "INSERT INTO client.config_versions (id, client_id, version, status, payload, "
-                            + "published_at) VALUES (gen_random_uuid(), '" + tenant + "', 1, "
+                            + "published_at) VALUES ('" + versionId + "', '" + tenant + "', 1, "
                             + "'PUBLISHED', '{}'::jsonb, now())");
+
+            // THE MODULE ROWS ARE PART OF THE FIXTURE, NOT AN OPTIONAL EXTRA.
+            //
+            // A published configuration version with no module rows is a journey with no
+            // steps, and the platform refuses to start one — a session with no step rows
+            // has no plan, so "what is next?" has no answer and every step would be
+            // refused as "not in this session".
+            //
+            // The publish-time validation refuses an empty module set (PHONE_OTP is
+            // mandatory), so a version like this cannot be published through the API. The
+            // fixture has to carry the same shape a real published version has.
+            statement.executeUpdate(
+                    "INSERT INTO client.module_config (client_id, config_version_id, step_type, "
+                            + "enabled, required, position, depends_on) VALUES ('" + tenant
+                            + "', '" + versionId + "', 'PHONE_OTP', true, true, 0, '[]'::jsonb)");
         }
         return tenant;
     }

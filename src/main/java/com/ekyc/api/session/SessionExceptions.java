@@ -104,6 +104,38 @@ public final class SessionExceptions {
     }
 
     /**
+     * The published configuration version has no modules.
+     *
+     * <p><strong>THIS IS A DIFFERENT FAILURE FROM "NO PUBLISHED CONFIG VERSION", AND THE
+     * DISTINCTION IS THE WHOLE POINT OF HAVING TWO CLASSES.</strong>
+     *
+     * <p>A tenant with no published version has nothing to pin a session to — that is
+     * {@link NoPublishedConfigVersion}. A tenant WITH a published version whose module set
+     * is empty has published a journey with no steps, which cannot be started and cannot be
+     * completed.
+     *
+     * <p><strong>THE TWO MUST NOT SHARE A MESSAGE, BECAUSE THEY NEED DIFFERENT FIXES.</strong>
+     * "You have no published configuration version" sends the bank to the publish button.
+     * "Your published configuration version has no steps in it" sends them to the
+     * configuration editor, to add the steps. One message for both would send half the
+     * callers to the wrong screen and leave them there.
+     *
+     * <p>The publish-time validation refuses an empty module set already — PHONE_OTP is
+     * mandatory — so this is a second line of defence against a version that reached the
+     * database by some other route.
+     */
+    public static class PublishedConfigHasNoModules extends SessionException {
+
+        private static final long serialVersionUID = 1L;
+
+        public PublishedConfigHasNoModules() {
+            super("The published configuration version has no steps in it. A journey needs at "
+                    + "least the phone step, and a session cannot start without one. Add the "
+                    + "steps to the configuration and publish it again.");
+        }
+    }
+
+    /**
      * A request that breaks a rule the platform enforces.
      *
      * <p>A thin wrapper over the gateway's own {@link UnprocessableEntityException}, so the

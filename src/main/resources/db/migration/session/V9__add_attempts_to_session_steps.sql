@@ -1,0 +1,93 @@
+-- =====================================================================
+--  db/migration/session/V9__add_attempts_to_session_steps.sql
+--
+--  THE ATTEMPT COUNTER ON A STEP — task 8.2.
+--
+--  -------------------------------------------------------------------
+--  WHY THIS COLUMN IS NEEDED NOW AND WAS NOT IN 8.14's SHAPE
+--
+--  Task 8.2's fourth gate is RETRYABILITY: "if the step previously
+--  failed and is not retryable, refuse. Otherwise honour the retry
+--  limit."
+--
+--  That gate needs to know HOW MANY TIMES the step has been attempted.
+--  The step row carried no counter, so the count would have to be a
+--  COUNT over `step_results` — and a COUNT is exactly the thing that
+--  races.
+--
+--  -------------------------------------------------------------------
+--  WHY THE COUNT IS NOT GOOD ENOUGH, AND WHY THE COUNTER IS
+--
+--  The obvious implementation is:
+--
+--      SELECT count(*) FROM session.step_results
+--      WHERE session_id = ? AND step_type = ?
+--
+--  Two concurrent attempts at the same step both count 2 and both
+--  proceed as attempt 3 — and then the retry budget is 3, so a FOURTH
+--  attempt is admitted too. The window is between the count and the
+--  insert, and the window is exactly where a race lives.
+--
+--  A COUNTER ON THE STEP ROW CLOSES IT, because the increment is part
+--  of the same UPDATE that records the attempt's outcome:
+--
+--      UPDATE session.session_steps
+--      SET attempts = attempts + 1, status = ?, ...
+--      WHERE id = ? AND attempts < ?
+--
+--  The `attempts < ?` is the budget. Two concurrent attempts both
+--  read attempts = 2; one wins the row lock and takes it to 3; the
+--  other blocks, then re-reads 3, matches no row, and is refused. The
+--  budget is enforced by the DATABASE, and the service's check is
+--  there to produce a good error message.
+--
+--  This is the same shape as `otp_attempts`, which enforces the OTP
+--  retry budget with a UNIQUE constraint on (session, purpose,
+--  attempt) rather than with a COUNT. One mechanism, two places.
+--
+--  -------------------------------------------------------------------
+--  WHY IT IS A COLUMN AND NOT A SEQUENCE
+--
+--  A per-session sequence would have to be shared across sessions,
+--  and "the next attempt number" is a property of ONE step of ONE
+--  session. The counter lives on the row it counts.
+--
+--  -------------------------------------------------------------------
+--  WHY IT DEFAULTS TO ZERO AND NOT ONE
+--
+--  Zero means "never attempted". The counter is incremented as part
+--  of the attempt, so the value BEFORE the first attempt is zero and
+--  the value AFTER it is one. A default of one would mean a step
+--  that was never touched claimed an attempt, and the budget would
+--  be off by one for every step in every session.
+--
+--  -------------------------------------------------------------------
+--  WHY THIS IS A V9 AND NOT AN AMENDED V3
+--
+--  Decision D88: an applied migration is immutable. V3 was applied
+--  to the running development database, and changing its file changes
+--  its checksum, which makes the next `migrate()` fail with
+--  "Migration checksum mismatch for migration version 3". The shape
+--  grows forward.
+-- =====================================================================
+
+ALTER TABLE session.session_steps
+    ADD COLUMN attempts integer NOT NULL DEFAULT 0 CHECK (attempts >= 0);
+
+-- The step's retry budget.
+--
+-- WHY IT IS NOT A COLUMN. It is a property of the STEP TYPE — a
+-- FACE_MATCH attempt is worth more than a BRANCH_DETAILS attempt —
+-- and the step type's properties live in the registry (task 8.2),
+-- not in the schema. A column here would be a second copy of the
+-- registry's answer, and two copies of one fact is one copy too many.
+--
+-- The registry's answer is a POLICY, and a policy that is stored
+-- per-step is a policy that can drift from the registry it came
+-- from.
+--
+-- WHY THE COUNT IS NOT ENFORCED BY A CONSTRAINT. The budget is a
+-- number the registry knows, and the registry is code. The database
+-- cannot enforce a limit it does not know. What the database DOES
+-- enforce is `attempts >= 0` — the counter cannot go negative, so a
+-- bug in the increment cannot manufacture extra attempts.

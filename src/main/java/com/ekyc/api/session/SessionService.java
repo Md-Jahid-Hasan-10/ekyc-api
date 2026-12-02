@@ -97,6 +97,25 @@ public class SessionService {
             """;
 
     /**
+     * The lookup for a configuration version's module rows.
+     *
+     * <p><strong>THE RELATIONAL VIEW IS READ, NOT THE JSONB PAYLOAD.</strong> The
+     * {@code module_config} rows are the platform's own understanding of the
+     * configuration, and they are what the publish-time checks wrote. Reading the payload
+     * instead would mean parsing the tenant's blob with a second implementation of the
+     * rules — and the two would drift.
+     *
+     * <p>This runs on the CLIENT pool, for the same reason the published-version lookup
+     * does.
+     */
+    private static final String CONFIG_MODULES_SQL = """
+            SELECT step_type, enabled, required, position, depends_on::text
+            FROM client.module_config
+            WHERE config_version_id = ? AND client_id = ?
+            ORDER BY position
+            """;
+
+    /**
      * The insert of a new session.
      *
      * <p><strong>THE INSERT IS NOT A RETURNING CLAUSE.</strong> It returns the id, and the
@@ -236,6 +255,17 @@ public class SessionService {
 
         UUID configVersionId = publishedConfigVersionId(clientId);
 
+        // THE PINNED STEP ORDER IS READ FROM THE CONFIGURATION, ON THE CLIENT POOL.
+        //
+        // This is the second cross-pool read of the creation, and it has the same
+        // constraint as the first: the tenant must be applied to the connection the
+        // CLIENT pool hands out, so the client scope is used and not the session scope.
+        //
+        // The read happens BEFORE the session exists, because the step rows need the
+        // session's id — and reading it first means a configuration with no modules is
+        // discovered before a session row has been written, rather than after.
+        List<PinnedStep> pinnedSteps = pinnedSteps(clientId, configVersionId);
+
         String sessionToken = generateSecret(TOKEN_BYTES);
         String handoffCode = generateSecret(HANDOFF_CODE_BYTES);
 
@@ -256,35 +286,68 @@ public class SessionService {
         final byte[] finalCiphertext = emailCiphertext;
         final String finalEmailHash = emailHash;
         final String finalEmailMasked = emailMasked;
+        final List<PinnedStep> finalPinnedSteps = pinnedSteps;
 
-        UUID sessionId = tenantScope.inScope(clientId, () -> sessionJdbcTemplate.queryForObject(
-                INSERT_SESSION_SQL,
-                UUID.class,
-                clientId,
-                request.customerReference(),
-                STATUS_IN_PROGRESS,
-                FieldEncryptionService.hash(sessionToken),
-                configVersionId,
-                FieldEncryptionService.hash(handoffCode),
-                Timestamp.from(handoffExpiresAt),
-                Timestamp.from(expiresAt),
-                Timestamp.from(now),
-                Timestamp.from(now),
-                finalCiphertext,
-                finalEmailHash,
-                finalEmailMasked));
+        // THE SESSION AND ITS PINNED STEPS ARE WRITTEN IN ONE TRANSACTION.
+        //
+        // A session with no step rows is a journey with no plan — "what is next?" would
+        // have no answer, and the step engine would refuse every step as "not in this
+        // session". Writing them together means a session row cannot exist without its
+        // steps, and a half-written journey cannot survive a failure halfway through.
+        UUID sessionId = tenantScope.inScope(clientId, () -> {
+            UUID id = sessionJdbcTemplate.queryForObject(
+                    INSERT_SESSION_SQL,
+                    UUID.class,
+                    clientId,
+                    request.customerReference(),
+                    STATUS_IN_PROGRESS,
+                    FieldEncryptionService.hash(sessionToken),
+                    configVersionId,
+                    FieldEncryptionService.hash(handoffCode),
+                    Timestamp.from(handoffExpiresAt),
+                    Timestamp.from(expiresAt),
+                    Timestamp.from(now),
+                    Timestamp.from(now),
+                    finalCiphertext,
+                    finalEmailHash,
+                    finalEmailMasked);
 
-        if (sessionId == null) {
-            // The INSERT has a RETURNING clause, so a null id means the insert did not
-            // happen. That cannot happen without an exception — but if it ever does, a
-            // session that does not exist must not be reported as one that does.
-            throw new IllegalStateException(
-                    "The session was not created. The insert returned no id.");
-        }
+            if (id == null) {
+                // The INSERT has a RETURNING clause, so a null id means the insert did not
+                // happen. That cannot happen without an exception — but if it ever does, a
+                // session that does not exist must not be reported as one that does.
+                throw new IllegalStateException(
+                        "The session was not created. The insert returned no id.");
+            }
 
-        log.info("Session {} created for tenant {} — status {}, config version {}, handoff "
-                        + "expires at {}",
-                sessionId, clientId, STATUS_IN_PROGRESS, configVersionId, handoffExpiresAt);
+            // THE STEP ROWS ARE COPIED FROM THE CONFIGURATION.
+            //
+            // The copy is the PINNED order (task 8.14's reason for the table existing at
+            // all): the customer is judged by the configuration they started under, not by
+            // whatever the bank publishes while they are halfway through.
+            for (PinnedStep step : finalPinnedSteps) {
+                sessionJdbcTemplate.update("""
+                        INSERT INTO session.session_steps
+                            (client_id, session_id, step_type, position, required, enabled,
+                             status, depends_on, attempts)
+                        VALUES (?, ?, ?, ?, ?, ?, 'PENDING', ?::jsonb, 0)
+                        """,
+                        clientId,
+                        id,
+                        step.stepType().name(),
+                        step.position(),
+                        step.required(),
+                        step.enabled(),
+                        step.dependsOnJson());
+            }
+
+            return id;
+        });
+
+        log.info("Session {} created for tenant {} — status {}, config version {}, {} pinned "
+                        + "steps, handoff expires at {}",
+                sessionId, clientId, STATUS_IN_PROGRESS, configVersionId,
+                pinnedSteps.size(), handoffExpiresAt);
 
         return new SessionResponses.CreatedSession(
                 sessionId,
@@ -513,6 +576,66 @@ public class SessionService {
             throw new SessionExceptions.NoPublishedConfigVersion();
         }
         return versions.get(0);
+    }
+
+    /**
+     * Reads a configuration version's module rows — the journey this session will follow.
+     *
+     * <p><strong>THE CONFIGURATION'S OWN ORDER IS COPIED, AND THE REGISTRY'S PREREQUISITES
+     * ARE NOT.</strong> The tenant's configuration says which steps run and in what
+     * position. The platform's registry says what each step depends on. Both are copied
+     * into the session's rows, because the session's rows are what the step engine reads
+     * — and the registry's prerequisites are what it ENFORCES.
+     *
+     * <p>So the pinned rows carry the configuration's position and enabled/required flags,
+     * and the configuration's own dependency list — which the publish-time check has
+     * already validated against the registry.
+     *
+     * <p><strong>AN EMPTY CONFIGURATION IS A REFUSAL, NOT AN EMPTY JOURNEY.</strong> A
+     * configuration with no modules would produce a session whose journey cannot start,
+     * and every step would be refused as "not in this session" — a confusing refusal for
+     * a customer and a meaningless one for the bank. The publish-time validation already
+     * refuses an empty module set (PHONE_OTP is mandatory), so this is a second line of
+     * defence rather than the first.
+     *
+     * @param clientId        the tenant
+     * @param configVersionId the configuration version
+     * @return the pinned steps, in the configuration's order
+     */
+    private List<PinnedStep> pinnedSteps(UUID clientId, UUID configVersionId) {
+        List<PinnedStep> steps = clientTenantScope.inScope(clientId, () ->
+                clientJdbcTemplate.query(
+                        CONFIG_MODULES_SQL,
+                        (resultSet, rowNum) -> new PinnedStep(
+                                com.ekyc.contracts.domain.StepType.valueOf(
+                                        resultSet.getString("step_type")),
+                                resultSet.getInt("position"),
+                                resultSet.getBoolean("required"),
+                                resultSet.getBoolean("enabled"),
+                                resultSet.getString("depends_on")),
+                        configVersionId, clientId));
+
+        if (steps.isEmpty()) {
+            throw new SessionExceptions.PublishedConfigHasNoModules();
+        }
+        return steps;
+    }
+
+    /**
+     * One step of a session's pinned plan.
+     *
+     * @param stepType      which step
+     * @param position      its position in the pinned order
+     * @param required      whether the journey cannot complete without it
+     * @param enabled       whether it runs at all
+     * @param dependsOnJson the step's dependencies, as the stored JSON
+     */
+    private record PinnedStep(
+            com.ekyc.contracts.domain.StepType stepType,
+            int position,
+            boolean required,
+            boolean enabled,
+            String dependsOnJson) {
     }
 
     /**

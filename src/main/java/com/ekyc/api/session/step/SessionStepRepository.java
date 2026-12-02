@@ -1,0 +1,321 @@
+package com.ekyc.api.session.step;
+
+import com.ekyc.contracts.domain.StepType;
+import java.sql.Timestamp;
+import java.time.Instant;
+import java.util.List;
+import java.util.Optional;
+import java.util.UUID;
+import org.springframework.beans.factory.annotation.Qualifier;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.core.RowMapper;
+import org.springframework.stereotype.Component;
+
+/**
+ * Reads and writes {@code session.session_steps} and {@code session.step_results}.
+ *
+ * <p><strong>THE REPOSITORY IS TENANT-SCOPED BY ITS CALLER, NOT BY ITSELF.</strong> Every
+ * query here runs inside a {@link com.ekyc.api.session.SessionTenantScope}, which applies
+ * the tenant to the session pool's connection. The queries do not carry
+ * {@code client_id = ?} in their WHERE clauses — not because the tenant is unimportant, but
+ * because the RLS policy is what enforces it, and stating it in the query as well would be
+ * a second, weaker copy of the same rule.
+ *
+ * <p><strong>AND THAT IS A D73-CLASS TRAP, WHICH IS WHY IT IS WRITTEN DOWN HERE.</strong> A
+ * query in this class that ran OUTSIDE the scope would match zero rows rather than error —
+ * the forced policy has a {@code USING} clause and no {@code WITH CHECK}, so an update
+ * outside the tenant's scope silently matches nothing. Every public method here therefore
+ * documents that it must be called inside the scope, and the engine that calls them holds
+ * one scope open for the whole attempt.
+ */
+@Component
+public class SessionStepRepository {
+
+    /**
+     * The session's steps, in their pinned order.
+     */
+    private static final String SELECT_STEPS_SQL = """
+            SELECT step_type, position, required, enabled, status, depends_on::text,
+                   attempts, started_at, completed_at
+            FROM session.session_steps
+            WHERE session_id = ?
+            ORDER BY position
+            """;
+
+    /**
+     * One step of one session.
+     */
+    private static final String SELECT_STEP_SQL = """
+            SELECT step_type, position, required, enabled, status, depends_on::text,
+                   attempts, started_at, completed_at
+            FROM session.session_steps
+            WHERE session_id = ? AND step_type = ?
+            """;
+
+    /**
+     * The steps that have reached a completed status.
+     */
+    private static final String SELECT_PASSED_SQL = """
+            SELECT step_type
+            FROM session.session_steps
+            WHERE session_id = ? AND status = 'SUCCESS'
+            """;
+
+    /**
+     * The insert of a pinned step.
+     */
+    private static final String INSERT_STEP_SQL = """
+            INSERT INTO session.session_steps
+                (client_id, session_id, step_type, position, required, enabled,
+                 status, depends_on, attempts)
+            VALUES (?, ?, ?, ?, ?, ?, 'PENDING', ?::jsonb, 0)
+            """;
+
+    /**
+     * The update that records an attempt.
+     *
+     * <p><strong>THE {@code attempts < ?} IN THE WHERE CLAUSE IS THE RETRY BUDGET.</strong>
+     * The increment and the budget check are in the SAME statement, so two concurrent
+     * attempts at the same step cannot both be admitted: one wins the row lock and takes
+     * the counter past the budget, and the other blocks, re-reads the new value, and
+     * matches no row.
+     *
+     * <p>A COUNT over {@code step_results} would have the same problem as the OTP
+     * attempt counter had: the window between the count and the insert. The counter on the
+     * row closes it, and it closes it in the DATABASE rather than in the service.
+     *
+     * <p><strong>THE STATUS IS WRITTEN IN THE SAME STATEMENT.</strong> There is no window
+     * in which the attempt count has gone up but the status has not, or the other way
+     * round.
+     */
+    private static final String RECORD_ATTEMPT_SQL = """
+            UPDATE session.session_steps
+            SET attempts = attempts + 1,
+                status = ?,
+                started_at = COALESCE(started_at, ?),
+                completed_at = CASE WHEN ? IN ('SUCCESS', 'FAILED', 'SKIPPED', 'NOT_APPLICABLE')
+                                    THEN ? ELSE completed_at END
+            WHERE session_id = ? AND step_type = ? AND attempts < ?
+            RETURNING attempts, status
+            """;
+
+    /**
+     * The insert of a step result — one attempt's evidence.
+     */
+    private static final String INSERT_RESULT_SQL = """
+            INSERT INTO session.step_results
+                (client_id, session_id, step_type, status, result, provider_name,
+                 model_version, reason_code, reason_detail)
+            VALUES (?, ?, ?, ?, ?::jsonb, ?, ?, ?, ?)
+            """;
+
+    private final JdbcTemplate sessionJdbcTemplate;
+
+    public SessionStepRepository(
+            @Qualifier("sessionJdbcTemplate") JdbcTemplate sessionJdbcTemplate) {
+        this.sessionJdbcTemplate = sessionJdbcTemplate;
+    }
+
+    /**
+     * The session's steps, in their pinned order.
+     *
+     * <p>MUST run inside the tenant scope.
+     *
+     * @param sessionId the session
+     * @return the steps, ordered by position
+     */
+    public List<SessionStep> steps(UUID sessionId) {
+        return sessionJdbcTemplate.query(SELECT_STEPS_SQL, this::mapStep, sessionId);
+    }
+
+    /**
+     * One step of one session.
+     *
+     * <p>MUST run inside the tenant scope.
+     *
+     * @param sessionId the session
+     * @param stepType  which step
+     * @return the step, or empty if this session has no such step
+     */
+    public Optional<SessionStep> step(UUID sessionId, StepType stepType) {
+        return sessionJdbcTemplate.query(SELECT_STEP_SQL, this::mapStep,
+                sessionId, stepType.name()).stream().findFirst();
+    }
+
+    /**
+     * The steps that have PASSED.
+     *
+     * <p>MUST run inside the tenant scope.
+     *
+     * <p><strong>ONLY {@code SUCCESS} COUNTS.</strong> A skipped prerequisite has not
+     * passed, so a step that depends on it cannot run. See
+     * {@link StepStatus#isPassed()}.
+     *
+     * @param sessionId the session
+     * @return the step types that have passed
+     */
+    public List<StepType> passedSteps(UUID sessionId) {
+        // THE ROW MAPPER IS PASSED EXPLICITLY AS A {@code RowMapper} VARIABLE, NOT AS AN
+        // INLINE LAMBDA.
+        //
+        // An inline two-argument lambda is ambiguous between {@code RowMapper} and
+        // {@code RowCallbackHandler}, and Spring resolves it in favour of the latter —
+        // whose overload takes NO arguments array. The consequence is that the session id
+        // is silently dropped and the statement is sent with an unbound placeholder, which
+        // Postgres rejects with "syntax error at or near AND" — an error that names the
+        // SQL and not the cause.
+        //
+        // Naming the type removes the ambiguity. The argument is then bound, and the
+        // query reads the session's own steps.
+        RowMapper<StepType> mapper =
+                (resultSet, rowNum) -> StepType.valueOf(resultSet.getString("step_type"));
+        return sessionJdbcTemplate.query(SELECT_PASSED_SQL, mapper, sessionId);
+    }
+
+    /**
+     * Inserts a pinned step.
+     *
+     * <p>MUST run inside the tenant scope.
+     *
+     * @param clientId     the tenant
+     * @param sessionId    the session
+     * @param stepType     which step
+     * @param position     the position in the pinned order
+     * @param required     whether the journey cannot complete without it
+     * @param enabled      whether it runs at all
+     * @param dependsOn    the steps that must have passed first
+     */
+    public void insert(UUID clientId, UUID sessionId, StepType stepType, int position,
+            boolean required, boolean enabled, List<StepType> dependsOn) {
+        sessionJdbcTemplate.update(INSERT_STEP_SQL,
+                clientId, sessionId, stepType.name(), position, required, enabled,
+                toJsonArray(dependsOn));
+    }
+
+    /**
+     * Records an attempt at a step.
+     *
+     * <p>MUST run inside the tenant scope.
+     *
+     * @param sessionId   the session
+     * @param stepType    which step
+     * @param status      the outcome of this attempt
+     * @param maxAttempts the step's attempt budget
+     * @param now         the attempt's timestamp
+     * @return the step's new attempt count and status, or empty if the budget was exhausted
+     */
+    public Optional<AttemptOutcome> recordAttempt(UUID sessionId, StepType stepType,
+            StepStatus status, int maxAttempts, Instant now) {
+        Timestamp timestamp = Timestamp.from(now);
+        return sessionJdbcTemplate.query(RECORD_ATTEMPT_SQL,
+                (resultSet, rowNum) -> new AttemptOutcome(
+                        resultSet.getInt("attempts"),
+                        StepStatus.fromStored(resultSet.getString("status"))),
+                status.name(), timestamp, status.name(), timestamp,
+                sessionId, stepType.name(), maxAttempts)
+                .stream().findFirst();
+    }
+
+    /**
+     * Records a step result — one attempt's evidence.
+     *
+     * <p>MUST run inside the tenant scope.
+     *
+     * <p><strong>THE PROVIDER AND MODEL VERSION ARE WRITTEN ON EVERY RESULT, AND THE
+     * RESULT'S STATUS MUST MATCH THE STEP'S.</strong> A result without a provider cannot
+     * be distinguished from an OSS result, and the platform's whole claim about the
+     * sandbox is that an OSS result can never be mistaken for a real one. So the provider
+     * is written on every row — including for a step that used no provider at all, where
+     * it is the platform's own name.
+     *
+     * @param clientId      the tenant
+     * @param sessionId     the session
+     * @param stepType      which step
+     * @param status        the outcome
+     * @param result        the result payload, as JSON
+     * @param providerName  which provider produced it
+     * @param modelVersion  which model version of that provider
+     * @param reasonCode    the reason code, or null on success
+     * @param reasonDetail  the human-readable detail, or null
+     */
+    public void insertResult(UUID clientId, UUID sessionId, StepType stepType,
+            StepStatus status, String result, String providerName, String modelVersion,
+            String reasonCode, String reasonDetail) {
+        sessionJdbcTemplate.update(INSERT_RESULT_SQL,
+                clientId, sessionId, stepType.name(), status.name(),
+                result == null ? "{}" : result,
+                providerName, modelVersion, reasonCode, reasonDetail);
+    }
+
+    /**
+     * Maps one row.
+     */
+    private SessionStep mapStep(java.sql.ResultSet resultSet, int rowNum)
+            throws java.sql.SQLException {
+        return new SessionStep(
+                null,
+                StepType.valueOf(resultSet.getString("step_type")),
+                resultSet.getInt("position"),
+                resultSet.getBoolean("required"),
+                resultSet.getBoolean("enabled"),
+                StepStatus.fromStored(resultSet.getString("status")),
+                parseDependsOn(resultSet.getString("depends_on")),
+                resultSet.getInt("attempts"),
+                resultSet.getTimestamp("started_at") == null
+                        ? null : resultSet.getTimestamp("started_at").toInstant(),
+                resultSet.getTimestamp("completed_at") == null
+                        ? null : resultSet.getTimestamp("completed_at").toInstant());
+    }
+
+    /**
+     * The outcome of an attempt.
+     *
+     * @param attempts the step's attempt count after the attempt
+     * @param status   the step's status after the attempt
+     */
+    public record AttemptOutcome(int attempts, StepStatus status) {
+    }
+
+    /**
+     * Serialises a step-type list for the jsonb column.
+     *
+     * <p>The dependency list is stored as jsonb, and it belongs to ONE row, is always read
+     * as a whole, and is never queried across rows — which is what makes jsonb the right
+     * shape for it and a join table the wrong one.
+     *
+     * @param values the step types
+     * @return the JSON text
+     */
+    static String toJsonArray(List<StepType> values) {
+        try {
+            return new com.fasterxml.jackson.databind.ObjectMapper()
+                    .writeValueAsString(values.stream().map(Enum::name).toList());
+        } catch (com.fasterxml.jackson.core.JsonProcessingException exception) {
+            throw new IllegalStateException(
+                    "The dependency list could not be serialised. It came from the registry, "
+                            + "so this is a defect, not bad input.", exception);
+        }
+    }
+
+    /**
+     * Parses a step-type list back from the jsonb column.
+     *
+     * @param json the JSON text
+     * @return the step types
+     */
+    static List<StepType> parseDependsOn(String json) {
+        if (json == null || json.isBlank()) {
+            return List.of();
+        }
+        try {
+            List<String> names = new com.fasterxml.jackson.databind.ObjectMapper()
+                    .readValue(json, new com.fasterxml.jackson.core.type.TypeReference<>() {
+                    });
+            return names.stream().map(StepType::valueOf).toList();
+        } catch (com.fasterxml.jackson.core.JsonProcessingException exception) {
+            throw new IllegalStateException(
+                    "The stored dependency list could not be parsed. It was written by this "
+                            + "service, so this is a defect, not bad data.", exception);
+        }
+    }
+}
