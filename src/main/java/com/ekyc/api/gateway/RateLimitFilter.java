@@ -328,11 +328,11 @@ public class RateLimitFilter extends OncePerRequestFilter {
         response.setCharacterEncoding("UTF-8");
         response.setHeader("Retry-After", Long.toString(retryAfterSeconds));
 
-        String body = """
-                {"data":null,"error":{"code":"rate_limit.exceeded",\
-                "message":"Too many requests. Please retry later.",\
-                "details":{"retryAfterSeconds":%d}},"requestId":%s}
-                """.formatted(retryAfterSeconds, com.ekyc.api.common.CorrelationIdHolder.getOrCreate());
+        String body = com.ekyc.api.common.ErrorEnvelopeWriter.errorBodyWithNumber(
+                "rate_limit.exceeded",
+                "Too many requests. Please retry later.",
+                "retryAfterSeconds",
+                retryAfterSeconds);
 
         response.getWriter().write(body);
     }

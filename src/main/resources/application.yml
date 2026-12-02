@@ -360,3 +360,41 @@ ekyc:
     access-token-ttl: ${EKYC_JWT_ACCESS_TTL:15m}
     bearer-header: Authorization
     bearer-prefix: "Bearer "
+
+  # ---------------------------------------------------------------------------
+  # The auth module — task 4.12.
+  #
+  # WHY THE TOKEN LIFETIMES ARE HERE AND NOT UNDER `ekyc.jwt`.
+  #
+  # `ekyc.jwt` configures how the platform VERIFIES a token — it belongs to the
+  # gateway. `ekyc.auth` configures how the platform ISSUES one — it belongs to the
+  # auth module. They are different questions, and the same TTL in two places would
+  # be a number that could drift.
+  #
+  # WHY `expose-reset-token` IS FALSE HERE.
+  #
+  # A forgot-password endpoint that returns the reset token to the caller is not a
+  # password reset — it is a password SETTER for anybody who knows an email address.
+  # The default is false, so the safe value is the one that happens if nobody thinks
+  # about it. The SANDBOX profile turns it on, because the sandbox has no mail server
+  # and the flow would otherwise be untestable; the PROD profile states it explicitly
+  # as false.
+  # ---------------------------------------------------------------------------
+  auth:
+    # Seven days. Long enough that a user does not sign in every day; short enough that
+    # a stolen refresh token has a bounded life.
+    refresh-token-ttl: ${EKYC_AUTH_REFRESH_TTL:7d}
+    # MINUTES, not days. A reset token is an opportunity, and the shorter the window
+    # the less a token found in a mailbox or a log is worth.
+    password-reset-token-ttl: ${EKYC_AUTH_RESET_TTL:30m}
+    # Days, not weeks. An invitation is a welcome, not a standing offer.
+    invitation-ttl: ${EKYC_AUTH_INVITATION_TTL:7d}
+    # The number of consecutive failed logins that locks an account.
+    max-failed-logins: ${EKYC_AUTH_MAX_FAILED_LOGINS:5}
+    # The lockout expires on its own — no sweep job, no operator action.
+    lockout-duration: ${EKYC_AUTH_LOCKOUT_DURATION:15m}
+    # Twelve characters. Length is the property that actually matters: a twelve-character
+    # passphrase survives the substitution attack that a symbol rule exists to frustrate.
+    minimum-password-length: ${EKYC_AUTH_MIN_PASSWORD_LENGTH:12}
+    # FALSE. See the header.
+    expose-reset-token: ${EKYC_AUTH_EXPOSE_RESET_TOKEN:false}

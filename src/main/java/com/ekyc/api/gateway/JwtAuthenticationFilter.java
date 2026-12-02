@@ -5,13 +5,11 @@ import com.ekyc.contracts.envelope.Environment;
 import io.jsonwebtoken.Claims;
 import io.jsonwebtoken.JwtException;
 import io.jsonwebtoken.Jwts;
-import io.jsonwebtoken.security.Keys;
 import jakarta.servlet.FilterChain;
 import jakarta.servlet.ServletException;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
 import java.io.IOException;
-import java.nio.charset.StandardCharsets;
 import java.security.Key;
 import java.util.List;
 import java.util.Optional;
@@ -334,8 +332,16 @@ public class JwtAuthenticationFilter extends OncePerRequestFilter {
         }
 
         try {
-            SecretKey key = Keys.hmacShaKeyFor(jwtProperties.getSecret()
-                    .getBytes(StandardCharsets.UTF_8));
+            // THE ALGORITHM IS PINNED TO HS256.
+            //
+            // `Keys.hmacShaKeyFor(byte[])` picks the algorithm from the secret's LENGTH —
+            // 256 bits gives HS256, 384 gives HS384, 512 gives HS512. So the algorithm
+            // would depend on the length of a string nobody thinks of as an algorithm
+            // selector, and a longer secret would silently upgrade it.
+            //
+            // The issuer service (com.ekyc.api.auth.JwtService) pins HS256 the same way,
+            // so the two agree: the key is bound to the algorithm, not chosen by it.
+            SecretKey key = JwtSigningKey.forSecret(jwtProperties.getSecret());
 
             Claims claims = Jwts.parser()
                     .verifyWith(key)
@@ -425,10 +431,9 @@ public class JwtAuthenticationFilter extends OncePerRequestFilter {
         response.setContentType("application/json");
         response.setCharacterEncoding("UTF-8");
 
-        String body = """
-                {"data":null,"error":{"code":"auth.invalid_credentials",\
-                "message":"The credentials presented are not valid.","details":{}},"requestId":%s}
-                """.formatted(com.ekyc.api.common.CorrelationIdHolder.getOrCreate());
+        String body = com.ekyc.api.common.ErrorEnvelopeWriter.errorBody(
+                "auth.invalid_credentials",
+                "The credentials presented are not valid.");
 
         response.getWriter().write(body);
     }

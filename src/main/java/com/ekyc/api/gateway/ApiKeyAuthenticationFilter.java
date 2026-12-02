@@ -8,6 +8,7 @@ import jakarta.servlet.ServletException;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
 import java.io.IOException;
+import java.util.List;
 import java.util.Optional;
 import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
 import org.springframework.security.core.context.SecurityContextHolder;
@@ -98,6 +99,44 @@ public class ApiKeyAuthenticationFilter extends OncePerRequestFilter {
      */
     static final String API_PATH_PREFIX = "/api/v1/";
 
+    /**
+     * The paths under {@link #API_PATH_PREFIX} that do NOT need an API key.
+     *
+     * <p><strong>THE AUTH ENDPOINTS ARE THE ONE PLACE ON THE API WHERE THE CALLER HAS NO
+     * CREDENTIAL YET.</strong> The login endpoint is how you GET a credential, so demanding
+     * one to reach it is a deadlock: the bank would have to hold a machine credential to
+     * obtain a human one.
+     *
+     * <p>The exemption is an EXACT PREFIX LIST, not a wildcard, and it is deliberately
+     * narrow:
+     *
+     * <ul>
+     *   <li>{@code /api/v1/auth/login} — the credential-issuing endpoint</li>
+     *   <li>{@code /api/v1/auth/refresh} — exchanges a refresh token for an access token, so
+     *       it carries its own credential</li>
+     *   <li>{@code /api/v1/auth/logout} — revokes a refresh token, which is its credential</li>
+     *   <li>{@code /api/v1/auth/forgot-password} — has to be reachable by a user who cannot
+     *       sign in</li>
+     *   <li>{@code /api/v1/auth/reset-password} — carries the reset token</li>
+     *   <li>{@code /api/v1/auth/accept-invite} — carries the invitation token</li>
+     * </ul>
+     *
+     * <p><strong>NOTHING ELSE UNDER {@code /api/v1/} IS EXEMPT.</strong> Every other path
+     * under the prefix still demands an API key, so the change-password endpoint on the
+     * DASHBOARD route — which is authenticated by the staff JWT — is unaffected, and no
+     * bank-facing endpoint loses its key.
+     *
+     * <p>A test asserts both halves of this: that every exempted path is one of the six
+     * above, and that a path like {@code /api/v1/sessions} is still refused without a key.
+     */
+    static final List<String> EXEMPT_PATH_PREFIXES = List.of(
+            "/api/v1/auth/login",
+            "/api/v1/auth/refresh",
+            "/api/v1/auth/logout",
+            "/api/v1/auth/forgot-password",
+            "/api/v1/auth/reset-password",
+            "/api/v1/auth/accept-invite");
+
     private final ApiKeyResolver resolver;
 
     private final GatewayProperties properties;
@@ -115,6 +154,13 @@ public class ApiKeyAuthenticationFilter extends OncePerRequestFilter {
         // chain now, so it sees every request, and only the bank's API uses an API key.
         String path = request.getRequestURI();
         if (path == null || !path.startsWith(API_PATH_PREFIX)) {
+            filterChain.doFilter(request, response);
+            return;
+        }
+
+        // The credential-issuing endpoints. The caller has no credential YET — that is what
+        // these endpoints are for. See EXEMPT_PATH_PREFIXES for the full reasoning.
+        if (isExempt(path)) {
             filterChain.doFilter(request, response);
             return;
         }
@@ -151,6 +197,36 @@ public class ApiKeyAuthenticationFilter extends OncePerRequestFilter {
     }
 
     /**
+     * Whether a path is exempt from the API key.
+     *
+     * <p><strong>THE MATCH IS A PREFIX, AND THE PREFIXES ARE LONG ENOUGH TO BE
+     * SPECIFIC.</strong> Each entry names a complete endpoint path, so the match is
+     * effectively exact — but it is a prefix match so that a future sub-route under one of
+     * them (say {@code /api/v1/auth/login/step-two}) inherits the exemption rather than
+     * silently demanding a key from a flow that cannot have one.
+     *
+     * <p>The prefixes end in a complete segment, so {@code /api/v1/auth/login-something}
+     * does NOT match {@code /api/v1/auth/login}... except that it does, because this is a
+     * string prefix. That is why the list is a list of exact endpoints and the test
+     * asserts it stays that way — a future edit that adds {@code /api/v1/auth/} to the list
+     * would exempt the whole auth namespace, and the test would fail.
+     *
+     * @param path the request path
+     * @return true if the path needs no API key
+     */
+    static boolean isExempt(String path) {
+        if (path == null) {
+            return false;
+        }
+        for (String prefix : EXEMPT_PATH_PREFIXES) {
+            if (path.startsWith(prefix)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
      * Writes the 401.
      *
      * <p>The body is the standard envelope — the same shape every other failure returns —
@@ -166,10 +242,9 @@ public class ApiKeyAuthenticationFilter extends OncePerRequestFilter {
         response.setContentType("application/json");
         response.setCharacterEncoding("UTF-8");
 
-        String body = """
-                {"data":null,"error":{"code":"auth.invalid_credentials",\
-                "message":"The credentials presented are not valid.","details":{}},"requestId":%s}
-                """.formatted(com.ekyc.api.common.CorrelationIdHolder.getOrCreate());
+        String body = com.ekyc.api.common.ErrorEnvelopeWriter.errorBody(
+                "auth.invalid_credentials",
+                "The credentials presented are not valid.");
 
         response.getWriter().write(body);
     }

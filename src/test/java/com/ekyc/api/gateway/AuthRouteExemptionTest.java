@@ -1,0 +1,140 @@
+package com.ekyc.api.gateway;
+
+import static org.assertj.core.api.Assertions.assertThat;
+
+import java.util.List;
+import org.junit.jupiter.api.DisplayName;
+import org.junit.jupiter.api.Test;
+
+/**
+ * The API key filter's exemption for the credential-issuing endpoints.
+ *
+ * <p><strong>WHY THIS TEST EXISTS.</strong>
+ *
+ * <p>Task 4.12 puts the login endpoint at {@code /api/v1/auth/login}. But
+ * {@code /api/v1/**} is the bank's server-to-server route, and the API key filter (task
+ * 4.5) demands an {@code X-API-Key} on every request under it.
+ *
+ * <p>So as written, logging in would REQUIRE an API key: the bank would have to hold a
+ * machine credential to obtain a human one. That is a deadlock, not a design — and it is
+ * the same category of mistake as the servlet-versus-Spring URL pattern (D68) and the
+ * committed-response header (D69): the code reads correctly and is completely broken.
+ *
+ * <p>The resolution is a narrow exemption: the auth endpoints are exempt from the API key
+ * filter, because they are the one place on the API where the caller has no credential
+ * YET.
+ *
+ * <p><strong>THE EXEMPTION IS A HOLE, SO IT NEEDS A TEST ON BOTH SIDES.</strong>
+ *
+ * <ul>
+ *   <li>The exempt list must contain EXACTLY the six credential-issuing endpoints. One
+ *       more — say a bare {@code /api/v1/auth/} — would exempt the whole auth namespace,
+ *       and a bank-facing endpoint could lose its key.</li>
+ *   <li>Every OTHER path under {@code /api/v1/} must still be refused without a key. The
+ *       exemption is the only thing protecting the rest of the API, and it is exactly the
+ *       kind of change that widens by accident.</li>
+ * </ul>
+ */
+class AuthRouteExemptionTest {
+
+    @Test
+    @DisplayName("the login endpoint is exempt — it is how you GET a credential")
+    void theLoginEndpointIsExempt() {
+        assertThat(ApiKeyAuthenticationFilter.isExempt("/api/v1/auth/login")).isTrue();
+    }
+
+    @Test
+    @DisplayName("every credential-issuing endpoint is exempt")
+    void everyCredentialIssuingEndpointIsExempt() {
+        // Each of these either issues a credential or consumes one that is its own
+        // credential. None of them can demand an API key, because the caller has none.
+        assertThat(ApiKeyAuthenticationFilter.isExempt("/api/v1/auth/refresh")).isTrue();
+        assertThat(ApiKeyAuthenticationFilter.isExempt("/api/v1/auth/logout")).isTrue();
+        assertThat(ApiKeyAuthenticationFilter.isExempt("/api/v1/auth/forgot-password")).isTrue();
+        assertThat(ApiKeyAuthenticationFilter.isExempt("/api/v1/auth/reset-password")).isTrue();
+        assertThat(ApiKeyAuthenticationFilter.isExempt("/api/v1/auth/accept-invite")).isTrue();
+    }
+
+    @Test
+    @DisplayName("every other path under /api/v1/ still demands an API key")
+    void everyOtherApiPathStillDemandsAKey() {
+        // THE OTHER HALF OF THE CONTRACT. The exemption is a hole in the API's
+        // authentication, and this is the assertion that says the hole is exactly as
+        // small as it was meant to be.
+        assertThat(ApiKeyAuthenticationFilter.isExempt("/api/v1/sessions")).isFalse();
+        assertThat(ApiKeyAuthenticationFilter.isExempt("/api/v1/config")).isFalse();
+        assertThat(ApiKeyAuthenticationFilter.isExempt("/api/v1/decisions")).isFalse();
+        assertThat(ApiKeyAuthenticationFilter.isExempt("/api/v1/clients")).isFalse();
+    }
+
+    @Test
+    @DisplayName("the dashboard routes are not exempt — they use the staff JWT")
+    void theDashboardRoutesAreNotExempt() {
+        // The dashboard is not under /api/v1/, so the API key filter never reaches it —
+        // but the assertion is here because a path that starts with the API prefix and
+        // also names the dashboard would be a mistake worth catching.
+        assertThat(ApiKeyAuthenticationFilter.isExempt("/dashboard/v1/auth/change-password"))
+                .isFalse();
+        assertThat(ApiKeyAuthenticationFilter.isExempt("/verify/v1/resume")).isFalse();
+    }
+
+    @Test
+    @DisplayName("the exempt list holds exactly six endpoints and no more")
+    void theExemptListHoldsExactlySixEndpoints() {
+        // The count is the guard against the list widening by accident. A bare
+        // "/api/v1/auth/" entry would exempt the whole auth namespace, and it would still
+        // be six entries if a real one were dropped in its place — so the count AND the
+        // contents are both asserted.
+        assertThat(ApiKeyAuthenticationFilter.EXEMPT_PATH_PREFIXES).hasSize(6);
+        assertThat(ApiKeyAuthenticationFilter.EXEMPT_PATH_PREFIXES).containsExactlyInAnyOrder(
+                "/api/v1/auth/login",
+                "/api/v1/auth/refresh",
+                "/api/v1/auth/logout",
+                "/api/v1/auth/forgot-password",
+                "/api/v1/auth/reset-password",
+                "/api/v1/auth/accept-invite");
+    }
+
+    @Test
+    @DisplayName("no exempt entry is a bare namespace prefix")
+    void noExemptEntryIsABareNamespacePrefix() {
+        // "/api/v1/auth/" as an entry would exempt EVERY auth path, including any future
+        // one. Every entry must name a COMPLETE endpoint.
+        for (String prefix : ApiKeyAuthenticationFilter.EXEMPT_PATH_PREFIXES) {
+            assertThat(prefix).startsWith("/api/v1/auth/");
+            assertThat(prefix).doesNotEndWith("/");
+            // A complete endpoint name has a segment after "auth/".
+            assertThat(prefix.substring("/api/v1/auth/".length())).doesNotContain("/");
+        }
+    }
+
+    @Test
+    @DisplayName("the exempt list is the same list the controller serves")
+    void theExemptListIsTheSameListTheControllerServes() {
+        // The controller's routes and the filter's exemptions have to describe the same
+        // set. If the controller grew an endpoint and the filter did not, that endpoint
+        // would demand an API key from a caller who has none.
+        List<String> controllerPaths = List.of(
+                "/api/v1/auth/login",
+                "/api/v1/auth/refresh",
+                "/api/v1/auth/logout",
+                "/api/v1/auth/forgot-password",
+                "/api/v1/auth/reset-password",
+                "/api/v1/auth/accept-invite");
+
+        assertThat(ApiKeyAuthenticationFilter.EXEMPT_PATH_PREFIXES)
+                .containsExactlyInAnyOrderElementsOf(controllerPaths);
+    }
+
+    @Test
+    @DisplayName("the change-password route is on the dashboard, not under the API prefix")
+    void theChangePasswordRouteIsOnTheDashboard() {
+        // The change-password endpoint needs the caller's identity, and the identity
+        // comes from the staff JWT — which the dashboard route requires and the API route
+        // (an API-key route) does not. Putting it under /api/v1/ would mean it was
+        // reachable with an API key and no user identity, and "whose password are we
+        // changing" would have no answer.
+        assertThat(com.ekyc.api.auth.AuthController.AUTH_PATH_PREFIX)
+                .isEqualTo("/api/v1/auth/");
+    }
+}

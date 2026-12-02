@@ -113,6 +113,24 @@ ekyc:
   jwt:
     secret: ${EKYC_JWT_SECRET}
 
+  # ---------------------------------------------------------------------------
+  # The auth module — task 4.12.
+  #
+  # WHY `expose-reset-token` IS STATED AS FALSE HERE, EXPLICITLY.
+  #
+  # The base file already defaults it to false. Stating it again here is deliberate: the
+  # sandbox profile sets it to TRUE, and this file is the one an operator reads when
+  # they are wondering why production is behaving differently from the sandbox. A value
+  # that is only FALSE by default is one environment variable away from being TRUE.
+  #
+  # In production the reset token goes to the user by email and is never disclosed to the
+  # caller. A forgot-password endpoint that returns the reset token is not a password
+  # reset — it is a password SETTER for anybody who knows an email address, and that is
+  # the single most catastrophic thing this module could do.
+  # ---------------------------------------------------------------------------
+  auth:
+    expose-reset-token: false
+
   # Restrictive CORS. The origins are the bank's dashboard and the customer flow, and nothing
   # else. "*" is a sandbox value and must never reach production.
   cors:

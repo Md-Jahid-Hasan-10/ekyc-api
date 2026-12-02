@@ -31,6 +31,7 @@
         <testcontainers.version>1.21.3</testcontainers.version>
         <contracts.version>0.1.0</contracts.version>
         <jjwt.version>0.12.6</jjwt.version>
+        <bouncycastle.version>1.85.2</bouncycastle.version>
     </properties>
 
     <dependencies>
@@ -108,6 +109,39 @@
             <artifactId>jjwt-jackson</artifactId>
             <version>${jjwt.version}</version>
             <scope>runtime</scope>
+        </dependency>
+
+        <!--
+            BouncyCastle — the Argon2id implementation.
+
+            Task 4.12 requires Argon2id for password hashing, and Spring Security's
+            `Argon2PasswordEncoder` is the encoder to use. But the encoder DELEGATES to
+            BouncyCastle:
+
+                import org.bouncycastle.crypto.generators.Argon2BytesGenerator;
+
+            and BouncyCastle is NOT a dependency of spring-security-crypto. It was
+            MEASURED: compiling against `Argon2PasswordEncoder.java` with only
+            spring-security-crypto on the classpath fails with
+
+                error: package org.bouncycastle.crypto.generators does not exist
+
+            so without this dependency the encoder compiles but throws
+            NoClassDefFoundError at the FIRST login — not at startup. That is the shape of
+            defect this project keeps finding: a green build, a dead feature.
+
+            The JDK has no Argon2 implementation of its own, and BouncyCastle is what
+            Spring Security's own encoder uses, so this is the standard provider rather
+            than an exotic choice.
+
+            VERIFIED working with 1.85.2:
+                $argon2id$v=19$m=16384,t=2,p=1$...
+                encode 264ms, verify 31ms
+        -->
+        <dependency>
+            <groupId>org.bouncycastle</groupId>
+            <artifactId>bcprov-jdk18on</artifactId>
+            <version>${bouncycastle.version}</version>
         </dependency>
 
         <dependency>

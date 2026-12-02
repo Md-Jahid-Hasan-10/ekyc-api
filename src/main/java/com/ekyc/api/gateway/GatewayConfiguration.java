@@ -124,7 +124,8 @@ import org.springframework.web.servlet.config.annotation.WebMvcConfigurer;
  */
 @Configuration
 @EnableWebSecurity
-@EnableConfigurationProperties({GatewayProperties.class, JwtProperties.class})
+@EnableConfigurationProperties({GatewayProperties.class, JwtProperties.class,
+        com.ekyc.api.auth.AuthProperties.class})
 public class GatewayConfiguration implements WebMvcConfigurer {
 
     /**
@@ -417,6 +418,23 @@ public class GatewayConfiguration implements WebMvcConfigurer {
                 jwtAuthenticationFilter(),
                 org.springframework.security.web.authentication.AnonymousAuthenticationFilter.class);
 
+        // ---------------------------------------------------------------------------
+        //  The forced-password-change filter.
+        //
+        //  It runs AFTER the JWT filter, so a request with a bad token gets the JWT
+        //  filter's 401 rather than this one's 403 — the right answer, because the token
+        //  is the thing that is wrong.
+        //
+        //  It is a separate filter rather than part of the JWT filter because the two
+        //  answer DIFFERENT questions: "is this token valid?" (401 when it is not) and
+        //  "is this account ready?" (403 when it is not). A user who must change their
+        //  password holds a perfectly valid token, and refusing it as invalid would
+        //  send the dashboard into a "sign in again" loop it cannot escape.
+        // ---------------------------------------------------------------------------
+        http.addFilterAfter(
+                forcedPasswordChangeFilter(),
+                org.springframework.security.web.authentication.AnonymousAuthenticationFilter.class);
+
         return http.build();
     }
 
@@ -436,10 +454,8 @@ public class GatewayConfiguration implements WebMvcConfigurer {
         response.setStatus(status);
         response.setContentType("application/json");
         response.setCharacterEncoding("UTF-8");
-        response.getWriter().write("""
-                {"data":null,"error":{"code":"%s","message":"%s","details":{}},"requestId":%s}
-                """.formatted(code, message,
-                com.ekyc.api.common.CorrelationIdHolder.getOrCreate()));
+        response.getWriter().write(
+                com.ekyc.api.common.ErrorEnvelopeWriter.errorBody(code, message));
     }
 
     // -------------------------------------------------------------------------
@@ -529,6 +545,17 @@ public class GatewayConfiguration implements WebMvcConfigurer {
     private JwtAuthenticationFilter jwtAuthenticationFilter() {
         return new JwtAuthenticationFilter(jwtProperties, gatewayProperties,
                 authJdbcTemplate, sessionJdbcTemplate, sessionTokenResolver);
+    }
+
+    /**
+     * The forced-password-change filter.
+     *
+     * <p>Registered inside the Spring Security chain, AFTER the JWT filter. See
+     * {@link #gatewaySecurityFilterChain} for why it is a separate filter and not part of
+     * the JWT filter.
+     */
+    private com.ekyc.api.auth.ForcedPasswordChangeFilter forcedPasswordChangeFilter() {
+        return new com.ekyc.api.auth.ForcedPasswordChangeFilter(jwtProperties);
     }
 
     /**

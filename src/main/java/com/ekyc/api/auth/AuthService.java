@@ -1,0 +1,718 @@
+package com.ekyc.api.auth;
+
+import com.ekyc.api.auth.model.AuthRequests;
+import com.ekyc.api.auth.model.LoginRequest;
+import com.ekyc.api.auth.model.LoginResponse;
+import com.ekyc.api.auth.model.RefreshToken;
+import com.ekyc.api.auth.model.TokenResponse;
+import com.ekyc.api.auth.model.User;
+import com.ekyc.api.auth.model.UserRole;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.security.SecureRandom;
+import java.time.Instant;
+import java.util.Base64;
+import java.util.HexFormat;
+import java.util.List;
+import java.util.Optional;
+import java.util.UUID;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
+
+/**
+ * The auth module's business logic — login, refresh, logout, and password changes.
+ *
+ * <p><strong>THE LOOKUP GOES THROUGH A SECURITY DEFINER FUNCTION, NOT A QUERY ON THE
+ * TABLE.</strong> This is the fourth occurrence of the same contradiction in the platform
+ * (see {@code auth/V2__create_staff_user_lookup.sql} for the pattern written down):
+ *
+ * <pre>
+ *   client.resolve_api_key(p_key_hash)              -- the key resolves TO the tenant
+ *   session.resolve_session_token(p_token_hash)      -- the token resolves TO the session
+ *   auth.resolve_staff_user(p_user_id, p_client_id)  -- the JWT's claim resolves TO the user
+ *   auth.resolve_login_user(p_client_id, p_email)    -- the login request resolves TO the user
+ * </pre>
+ *
+ * <p>In all four, the lookup must PRECEDE the tenant scope, because the thing being looked
+ * up is what CARRIES the tenant. The RLS policy on {@code auth.users} matches on
+ * {@code app.client_id}, and at login time no tenant has been set — the login is what
+ * ESTABLISHES it. So the policy matches no rows, and every login fails as "no such user"
+ * against a user that exists.
+ *
+ * <p><strong>THE TENANT IS A CREDENTIAL INPUT.</strong> {@code auth.users} is
+ * {@code UNIQUE (client_id, email)} — the same address may exist at two tenants. The login
+ * request therefore carries the {@code clientId}, and the lookup function takes both
+ * arguments. Without it, the platform would have to search every tenant for the address,
+ * which is a cross-tenant authentication bug.
+ *
+ * <p><strong>THE TENANT-SCOPED WRITES RUN IN THE REQUEST'S OWN TRANSACTION.</strong> The
+ * writes that follow the lookup — the failed-login counter, the lockout, the token version
+ * bump — are tenant-scoped, so they go through the RLS policy, so the tenant has to be set.
+ * The {@link com.ekyc.api.common.TenantContextInterceptor} does that, but only for a request
+ * that arrived with a tenant on it — and a login has none, because there is no credential
+ * yet. So the service sets it itself, inside its own transaction.
+ */
+@Service
+public class AuthService {
+
+    private static final Logger log = LoggerFactory.getLogger(AuthService.class);
+
+    /**
+     * The login lookup.
+     *
+     * <p>A call to the SECURITY DEFINER function. See the class javadoc for why this is not
+     * a query on the table.
+     */
+    private static final String LOGIN_LOOKUP_SQL = """
+            SELECT id, client_id, email, password_hash, must_change_password,
+                   status, failed_login_count, locked_until, token_version
+            FROM auth.resolve_login_user(?, ?)
+            """;
+
+    /**
+     * The refresh-token lookup, by the token's hash.
+     *
+     * <p>A call to the SECURITY DEFINER function. See the class javadoc for why this
+     * cannot be a plain query on the table: the token row IS what carries the tenant, so
+     * a tenant-scoped lookup would be looking for the tenant in the thing it is trying to
+     * find.
+     */
+    private static final String REFRESH_LOOKUP_SQL = """
+            SELECT id, client_id, user_id, token_hash, expires_at, revoked_at, created_at
+            FROM auth.resolve_refresh_token(?)
+            """;
+
+    private final JdbcTemplate authJdbcTemplate;
+
+    private final PasswordService passwordService;
+
+    private final JwtService jwtService;
+
+    private final AuthProperties properties;
+
+    private final AuthTenantScope tenantScope;
+
+    private final SecureRandom random = new SecureRandom();
+
+    public AuthService(
+            @org.springframework.beans.factory.annotation.Qualifier("authJdbcTemplate")
+            JdbcTemplate authJdbcTemplate,
+            PasswordService passwordService,
+            JwtService jwtService,
+            AuthProperties properties,
+            AuthTenantScope tenantScope) {
+        this.authJdbcTemplate = authJdbcTemplate;
+        this.passwordService = passwordService;
+        this.jwtService = jwtService;
+        this.properties = properties;
+        this.tenantScope = tenantScope;
+    }
+
+    // -------------------------------------------------------------------------
+    //  Login
+    // -------------------------------------------------------------------------
+
+    /**
+     * Authenticates a user and issues the token pair.
+     *
+     * <p><strong>THE ORDER OF THE CHECKS IS THE SECURITY PROPERTY.</strong>
+     *
+     * <ol>
+     *   <li><strong>The user exists.</strong> If not, fail — but on a DUMMY hash, so the
+     *       response time is indistinguishable from a wrong password.</li>
+     *   <li><strong>The account is not deactivated.</strong> A deactivated user's outstanding
+     *       tokens stop working (the JWT filter checks the status), and a deactivated user
+     *       must not be able to log in and get new ones.</li>
+     *   <li><strong>The account is not locked.</strong> Checked BEFORE the password, so a
+     *       locked account does not get a free password oracle — otherwise the endpoint
+     *       would accept 5 guesses per 15-minute window against every account, and the
+     *       attacker's cost per guess would be an Argon2id hash.</li>
+     *   <li><strong>The password is correct.</strong> And this is the only check whose
+     *       failure is visible in a counter.</li>
+     * </ol>
+     *
+     * @param request the login request
+     * @return the token pair
+     */
+    @Transactional
+    public LoginResponse login(LoginRequest request) {
+        Instant now = Instant.now();
+
+        Optional<User> found = readUserForLogin(request.clientId(), request.email());
+
+        if (found.isEmpty()) {
+            // The password service verifies against a DUMMY hash when the stored hash is
+            // null, so this path costs the same as a wrong password and the response time
+            // is not an enumeration oracle.
+            passwordService.verify(request.password(), null);
+            log.info("Login attempt for an address that does not exist at a tenant");
+            throw new AuthExceptions.InvalidCredentials();
+        }
+
+        User user = found.get();
+
+        if (!"ACTIVE".equals(user.status())) {
+            log.info("Login attempt for a DEACTIVATED user {}", user.id());
+            throw new AuthExceptions.InvalidCredentials();
+        }
+
+        // The lockout is checked BEFORE the password is verified, so a locked account is
+        // not a password oracle.
+        if (user.isLockedAt(now)) {
+            log.info("Login attempt for a LOCKED user {}", user.id());
+            throw new AuthExceptions.InvalidCredentials();
+        }
+
+        // THE TENANT-SCOPED HALF OF THE LOGIN.
+        //
+        // Everything from here on writes to or reads from tenant-scoped tables, and every
+        // one of those tables has the canonical RLS policy with a WITH CHECK clause. So the
+        // tenant has to be established on the connection BEFORE the first write — and the
+        // write that fails without it is the refresh-token INSERT.
+        //
+        // The lookup above did not need it: that goes through a SECURITY DEFINER function
+        // precisely so it can run before the tenant exists, because the thing it looks up
+        // is what carries the tenant.
+        return tenantScope.inScope(user.clientId(), () -> {
+            if (!passwordService.verify(request.password(), user.passwordHash())) {
+                // THE COUNTER MUST SURVIVE THE FAILURE.
+                //
+                // A failed login is recorded and then the request FAILS. If the increment
+                // were inside the same transaction as the failure, the transaction would
+                // roll back and the increment would be discarded — so the counter would
+                // stay at zero after every failed attempt and the account would NEVER
+                // LOCK.
+                //
+                // That is not a theoretical concern: it is the measured behaviour before
+                // this was written. The lockout is the platform's answer to credential
+                // stuffing, and it was silently not working.
+                //
+                // So the counter is written in its own committing scope, and only then is
+                // the failure raised.
+                tenantScope.inScopeCommitting(user.clientId(), () -> {
+                    recordFailedLogin(user, now);
+                    return null;
+                });
+
+                // The log says WHICH check failed. The caller does not.
+                log.info("Login attempt for user {} with a wrong password", user.id());
+                throw new AuthExceptions.InvalidCredentials();
+            }
+
+            // A successful login clears the counters. A user who mistyped their password
+            // three times and then got it right should not be one mistake away from a
+            // lockout.
+            clearFailedLogins(user.id());
+
+            List<String> roles = readRoles(user.clientId(), user.id());
+
+            String accessToken = jwtService.issueAccessToken(user.id(), user.email(), roles,
+                    user.clientId(), user.tokenVersion(), user.mustChangePassword(), now);
+            String refreshToken = issueRefreshToken(user.clientId(), user.id(), now);
+
+            recordSuccessfulLogin(user.id(), now);
+
+            return new LoginResponse(accessToken, refreshToken, user.mustChangePassword(),
+                    jwtService.accessTokenTtlSeconds(), roles);
+        });
+    }
+
+    // -------------------------------------------------------------------------
+    //  Refresh
+    // -------------------------------------------------------------------------
+
+    /**
+     * Exchanges a refresh token for a new pair.
+     *
+     * <p><strong>THE REFRESH TOKEN IS ROTATED, AND THE OLD ONE IS REVOKED IN THE SAME
+     * TRANSACTION.</strong> That is the theft-detection property: a stolen token used twice
+     * finds a row that is already revoked, and the whole family goes with it.
+     *
+     * <p><strong>THE TOKEN VERSION IS CHECKED HERE, AND IT MUST BE.</strong> A refresh token
+     * lives for seven days and an access token for fifteen minutes. If the refresh path did
+     * not check the version, a password change would leave the user holding a working
+     * refresh token for a week — and the very next refresh would mint a fresh access token
+     * at the NEW version, so the token-version mechanism would protect nothing at all.
+     *
+     * @param request the refresh request
+     * @return the new pair
+     */
+    @Transactional
+    public TokenResponse refresh(AuthRequests.Refresh request) {
+        Instant now = Instant.now();
+
+        String hash = hashToken(request.refreshToken());
+
+        List<RefreshToken> rows = authJdbcTemplate.query(REFRESH_LOOKUP_SQL,
+                (resultSet, rowNum) -> new RefreshToken(
+                        resultSet.getObject("id", UUID.class),
+                        resultSet.getObject("client_id", UUID.class),
+                        resultSet.getObject("user_id", UUID.class),
+                        resultSet.getString("token_hash"),
+                        toInstant(resultSet.getTimestamp("expires_at")),
+                        toInstant(resultSet.getTimestamp("revoked_at")),
+                        toInstant(resultSet.getTimestamp("created_at"))),
+                hash);
+
+        if (rows.isEmpty()) {
+            log.info("Refresh with an unknown token");
+            throw new AuthExceptions.InvalidCredentials();
+        }
+
+        RefreshToken token = rows.get(0);
+
+        if (!token.isUsableAt(now)) {
+            // A REVOKED token that is presented again is the theft signal. The whole family
+            // goes, because one of them is in someone else's hands.
+            if (token.revokedAt() != null) {
+                // THE FAMILY SWEEP MUST SURVIVE THE FAILURE.
+                //
+                // Two things are wrong if it does not, and both were measured:
+                //
+                //   1. The sweep is a WRITE to a tenant-scoped table, so it needs the
+                //      tenant — and at this point the tenant is known (it came from the
+                //      token row), so it goes through the scope like every other write.
+                //   2. The sweep must COMMIT even though the request then FAILS. The
+                //      request fails with InvalidCredentials, and a sweep rolled back with
+                //      it would leave the attacker's copy of the token usable — which is
+                //      the exact thing the sweep exists to prevent.
+                //
+                // Before this was written, the presented token was refused (so the test
+                // "a revoked token is refused" passed) but the NEW token still worked
+                // (so the family sweep did nothing). The theft-detection property was
+                // half-present: the signal was detected and then discarded.
+                tenantScope.inScopeCommitting(token.clientId(), () -> {
+                    revokeTokenFamily(token.userId(), token.clientId(), now);
+                    return null;
+                });
+
+                log.info("Refresh with a REVOKED token for user {}; the family was revoked",
+                        token.userId());
+            } else {
+                log.info("Refresh with an EXPIRED token for user {}", token.userId());
+            }
+            throw new AuthExceptions.InvalidCredentials();
+        }
+
+        // The stored user, so the token version can be checked. This lookup goes through
+        // the SECURITY DEFINER function for the same reason the login lookup does.
+        Optional<User> found = readUserById(token.userId(), token.clientId());
+        if (found.isEmpty()) {
+            log.info("Refresh for a user that does not exist {}", token.userId());
+            throw new AuthExceptions.InvalidCredentials();
+        }
+
+        User user = found.get();
+
+        if (!"ACTIVE".equals(user.status())) {
+            log.info("Refresh for a DEACTIVATED user {}", user.id());
+            throw new AuthExceptions.InvalidCredentials();
+        }
+
+        // THE TOKEN VERSION, and where the "password changed" signal comes from.
+        //
+        // The `auth.refresh_tokens` table has NO token_version column, and it does not
+        // need one: `changePassword` revokes EVERY outstanding refresh token for the user
+        // in the same transaction that bumps the version. So a refresh token that is still
+        // usable is, by construction, one issued AFTER the last password change — and the
+        // `revoked_at` sweep is what says so.
+        //
+        // The token version is still read here, because it is what the NEW access token is
+        // minted at. Minting at a stale version would produce a token the JWT filter
+        // refuses immediately — the filter compares the claim against the stored user.
+        //
+        // So the two mechanisms are complementary, not redundant:
+        //   * the ACCESS token's version claim  -- checked by the JWT filter, on every
+        //     request, and it is what makes a password change take effect IMMEDIATELY for
+        //     tokens already in a browser.
+        //   * the REFRESH token's revocation   -- checked here, and it is what makes a
+        //     password change take effect for the seven-day session.
+
+        // THE TENANT SCOPE, AND WHY IT OPENS HERE.
+        //
+        // The lookup above went through a SECURITY DEFINER function, so it ran without a
+        // tenant — which is the whole point of the function, because the token row IS what
+        // carries the tenant. Now that the row has been read, the tenant is known, and
+        // everything from here on is ordinary tenant-scoped work: the rotation, the role
+        // read, and the new token's INSERT.
+        //
+        // Without this scope the INSERT fails with "new row violates row-level security
+        // policy", because the policy's WITH CHECK clause refuses a row whose client_id
+        // does not match the session's tenant — and the session's tenant is unset.
+        return tenantScope.inScope(token.clientId(), () -> {
+            // Rotate. The presented token is revoked and a new one issued, in this
+            // transaction, so a crash between the two cannot leave both live.
+            revokeToken(token.id(), now);
+
+            List<String> roles = readRoles(user.clientId(), user.id());
+            String accessToken = jwtService.issueAccessToken(user.id(), user.email(), roles,
+                    user.clientId(), user.tokenVersion(), user.mustChangePassword(), now);
+            String refreshed = issueRefreshToken(user.clientId(), user.id(), now);
+
+            return new TokenResponse(accessToken, refreshed, jwtService.accessTokenTtlSeconds(),
+                    roles);
+        });
+    }
+
+    // -------------------------------------------------------------------------
+    //  Logout
+    // -------------------------------------------------------------------------
+
+    /**
+     * Revokes a refresh token.
+     *
+     * <p><strong>LOGOUT IS IDEMPOTENT AND NEVER FAILS.</strong> Logging out twice succeeds
+     * twice, and logging out with a token nobody has succeeds as well. A logout that
+     * returned an error would be telling the caller whether the token existed — and a
+     * client that retries a failed logout would be left holding a live token it believes
+     * it destroyed.
+     *
+     * @param request the logout request
+     */
+    @Transactional
+    public void logout(AuthRequests.Logout request) {
+        Instant now = Instant.now();
+        String hash = hashToken(request.refreshToken());
+
+        // The logout is a WRITE to a tenant-scoped table, so it needs the tenant — and the
+        // tenant comes from the token row. So the row is resolved first, and the write
+        // happens inside the scope.
+        //
+        // BUT THE LOGOUT MUST NEVER FAIL, EVEN FOR A TOKEN NOBODY HAS. That is the whole
+        // contract: a logout that returned an error would tell the caller whether the token
+        // existed, and a client that retried a failed logout would be left holding a live
+        // token it believes it destroyed.
+        //
+        // So when the token is unknown, the method returns without touching anything. There
+        // is no tenant to scope to and no row to revoke, and the caller cannot tell the
+        // difference — which is the point.
+        List<RefreshToken> rows = authJdbcTemplate.query(REFRESH_LOOKUP_SQL,
+                (resultSet, rowNum) -> new RefreshToken(
+                        resultSet.getObject("id", UUID.class),
+                        resultSet.getObject("client_id", UUID.class),
+                        resultSet.getObject("user_id", UUID.class),
+                        resultSet.getString("token_hash"),
+                        toInstant(resultSet.getTimestamp("expires_at")),
+                        toInstant(resultSet.getTimestamp("revoked_at")),
+                        toInstant(resultSet.getTimestamp("created_at"))),
+                hash);
+
+        if (rows.isEmpty()) {
+            log.info("Logout processed for a token nobody has");
+            return;
+        }
+
+        RefreshToken token = rows.get(0);
+
+        tenantScope.inScope(token.clientId(), () -> {
+            authJdbcTemplate.update("""
+                    UPDATE auth.refresh_tokens
+                    SET revoked_at = ?
+                    WHERE token_hash = ? AND revoked_at IS NULL
+                    """, java.sql.Timestamp.from(now), hash);
+            return null;
+        });
+
+        log.info("Logout processed");
+    }
+
+    // -------------------------------------------------------------------------
+    //  Change password
+    // -------------------------------------------------------------------------
+
+    /**
+     * Changes a user's password.
+     *
+     * <p><strong>THE TOKEN VERSION IS INCREMENTED, AND THAT IS THE WHOLE POINT.</strong> The
+     * JWT filter (task 4.6) checks the token's {@code tokenVersion} claim against the stored
+     * user. Bumping the stored version invalidates every outstanding access token
+     * immediately — not when they expire, but now.
+     *
+     * <p>Every outstanding REFRESH token is revoked at the same time, for the same reason.
+     * A refresh token is a seven-day credential, and leaving it alive would leave the
+     * attacker's way back in open.
+     *
+     * @param userId      the user changing their password
+     * @param clientId    the tenant
+     * @param request     the change request
+     */
+    @Transactional
+    public void changePassword(UUID userId, UUID clientId, AuthRequests.ChangePassword request) {
+        Instant now = Instant.now();
+
+        Optional<User> found = readUserById(userId, clientId);
+        if (found.isEmpty()) {
+            throw new AuthExceptions.InvalidCredentials();
+        }
+
+        User user = found.get();
+
+        // The CURRENT password is required. The endpoint is already authenticated by the
+        // access token, but requiring the current password as well means a stolen access
+        // token is not enough to take the account over permanently.
+        if (!passwordService.verify(request.currentPassword(), user.passwordHash())) {
+            log.info("Password change for user {} with a wrong current password", userId);
+            throw new AuthExceptions.InvalidCredentials();
+        }
+
+        String violation = passwordService.policyViolation(request.newPassword());
+        if (violation != null) {
+            throw new AuthExceptions.WeakPassword(violation);
+        }
+
+        String newHash = passwordService.hash(request.newPassword());
+
+        // THE TENANT SCOPE. Both writes below are to tenant-scoped tables with a WITH
+        // CHECK clause, so without the tenant the UPDATE on auth.users would fail with
+        // "new row violates row-level security policy" — the same failure the refresh
+        // token's INSERT hit on the login path.
+        //
+        // The tenant is a PARAMETER here, not something discovered: the caller already
+        // holds an access token whose clientId claim is the tenant, and the endpoint
+        // rejects a mismatch before it gets here.
+        tenantScope.inScope(clientId, () -> {
+            // The version bump and the flag clear happen in ONE statement, so a password
+            // change can never leave the user with a new password and the old "must
+            // change" flag.
+            authJdbcTemplate.update("""
+                    UPDATE auth.users
+                    SET password_hash = ?,
+                        must_change_password = false,
+                        token_version = token_version + 1,
+                        updated_at = ?
+                    WHERE id = ? AND client_id = ?
+                    """, newHash, java.sql.Timestamp.from(now), userId, clientId);
+
+            revokeTokenFamily(userId, clientId, now);
+            return null;
+        });
+
+        log.info("Password changed for user {}; every outstanding token was invalidated",
+                userId);
+    }
+
+    // -------------------------------------------------------------------------
+    //  Helpers
+    // -------------------------------------------------------------------------
+
+    /**
+     * Reads the user for a login attempt.
+     *
+     * @param clientId the tenant
+     * @param email    the address
+     * @return the user, or empty
+     */
+    private Optional<User> readUserForLogin(UUID clientId, String email) {
+        List<User> rows = authJdbcTemplate.query(LOGIN_LOOKUP_SQL,
+                (resultSet, rowNum) -> new User(
+                        resultSet.getObject("id", UUID.class),
+                        resultSet.getObject("client_id", UUID.class),
+                        resultSet.getString("email"),
+                        resultSet.getString("password_hash"),
+                        resultSet.getBoolean("must_change_password"),
+                        resultSet.getString("status"),
+                        resultSet.getInt("failed_login_count"),
+                        toInstant(resultSet.getTimestamp("locked_until")),
+                        resultSet.getInt("token_version"),
+                        null),
+                clientId, email);
+
+        return rows.isEmpty() ? Optional.empty() : Optional.of(rows.get(0));
+    }
+
+    /**
+     * Reads a user by id, at a tenant.
+     *
+     * <p>Used by the refresh and change-password paths, where the tenant is already known.
+     * It goes through a SECURITY DEFINER function for the same reason the login lookup
+     * does — the function returns exactly the columns these paths need, and it is the one
+     * place that knows how to read a user without a tenant setting.
+     *
+     * @param userId   the user
+     * @param clientId the tenant
+     * @return the user, or empty
+     */
+    private Optional<User> readUserById(UUID userId, UUID clientId) {
+        List<User> rows = authJdbcTemplate.query("""
+                SELECT id, client_id, email, password_hash, must_change_password,
+                       status, failed_login_count, locked_until, token_version
+                FROM auth.resolve_user_by_id(?, ?)
+                """,
+                (resultSet, rowNum) -> new User(
+                        resultSet.getObject("id", UUID.class),
+                        resultSet.getObject("client_id", UUID.class),
+                        resultSet.getString("email"),
+                        resultSet.getString("password_hash"),
+                        resultSet.getBoolean("must_change_password"),
+                        resultSet.getString("status"),
+                        resultSet.getInt("failed_login_count"),
+                        toInstant(resultSet.getTimestamp("locked_until")),
+                        resultSet.getInt("token_version"),
+                        null),
+                userId, clientId);
+
+        return rows.isEmpty() ? Optional.empty() : Optional.of(rows.get(0));
+    }
+
+    /**
+     * Reads the user's roles.
+     *
+     * <p>The roles are on the access token, so the dashboard can render its navigation
+     * without a second round trip. They are NOT an authorisation input on the login path —
+     * authorisation is checked against the stored roles on the request that needs them.
+     *
+     * @param clientId the tenant
+     * @param userId   the user
+     * @return the role codes
+     */
+    private List<String> readRoles(UUID clientId, UUID userId) {
+        List<String> roles = authJdbcTemplate.query("""
+                SELECT role FROM auth.user_roles WHERE client_id = ? AND user_id = ?
+                """,
+                (resultSet, rowNum) -> resultSet.getString("role"),
+                clientId, userId);
+
+        return roles.isEmpty() ? List.of() : roles;
+    }
+
+    /**
+     * Records a failed login, and locks the account when the threshold is reached.
+     *
+     * <p><strong>THE LOCKOUT IS TIME-BASED, AND THE ROW CARRIES THE MOMENT.</strong> The
+     * lock expires on its own: a lock that had to be cleared by a sweep job would still be
+     * in force for as long as the job was not running, and a lock that needed an operator
+     * would turn a mistyped password into a support ticket.
+     */
+    private void recordFailedLogin(User user, Instant now) {
+        int attempts = user.failedLoginCount() + 1;
+
+        if (attempts >= properties.getMaxFailedLogins()) {
+            Instant lockedUntil = now.plus(properties.getLockoutDuration());
+            authJdbcTemplate.update("""
+                    UPDATE auth.users
+                    SET failed_login_count = ?, locked_until = ?, updated_at = ?
+                    WHERE id = ? AND client_id = ?
+                    """, attempts, java.sql.Timestamp.from(lockedUntil),
+                    java.sql.Timestamp.from(now), user.id(), user.clientId());
+            log.info("User {} locked until {} after {} failed logins",
+                    user.id(), lockedUntil, attempts);
+            return;
+        }
+
+        authJdbcTemplate.update("""
+                UPDATE auth.users
+                SET failed_login_count = ?, updated_at = ?
+                WHERE id = ? AND client_id = ?
+                """, attempts, java.sql.Timestamp.from(now), user.id(), user.clientId());
+    }
+
+    /**
+     * Clears the failed-login counters after a successful login.
+     */
+    private void clearFailedLogins(UUID userId) {
+        authJdbcTemplate.update("""
+                UPDATE auth.users
+                SET failed_login_count = 0, locked_until = NULL, updated_at = ?
+                WHERE id = ?
+                """, java.sql.Timestamp.from(Instant.now()), userId);
+    }
+
+    /**
+     * Records the successful login.
+     */
+    private void recordSuccessfulLogin(UUID userId, Instant now) {
+        authJdbcTemplate.update("""
+                UPDATE auth.users SET last_login_at = ? WHERE id = ?
+                """, java.sql.Timestamp.from(now), userId);
+    }
+
+    /**
+     * Issues a refresh token and stores its hash.
+     *
+     * @param clientId the tenant
+     * @param userId   the user
+     * @param now      the moment of issue
+     * @return the PLAINTEXT token — the only time it exists outside the caller's hands
+     */
+    private String issueRefreshToken(UUID clientId, UUID userId, Instant now) {
+        String plaintext = generateToken();
+        authJdbcTemplate.update("""
+                INSERT INTO auth.refresh_tokens
+                    (client_id, user_id, token_hash, expires_at, created_at)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                clientId, userId, hashToken(plaintext),
+                java.sql.Timestamp.from(now.plus(properties.getRefreshTokenTtl())),
+                java.sql.Timestamp.from(now));
+
+        return plaintext;
+    }
+
+    /**
+     * Revokes one refresh token.
+     */
+    private void revokeToken(UUID tokenId, Instant now) {
+        authJdbcTemplate.update("""
+                UPDATE auth.refresh_tokens SET revoked_at = ?
+                WHERE id = ? AND revoked_at IS NULL
+                """, java.sql.Timestamp.from(now), tokenId);
+    }
+
+    /**
+     * Revokes every outstanding refresh token for a user.
+     *
+     * <p>Called on a password change and on a detected token reuse.
+     */
+    private void revokeTokenFamily(UUID userId, UUID clientId, Instant now) {
+        authJdbcTemplate.update("""
+                UPDATE auth.refresh_tokens SET revoked_at = ?
+                WHERE user_id = ? AND client_id = ? AND revoked_at IS NULL
+                """, java.sql.Timestamp.from(now), userId, clientId);
+    }
+
+    /**
+     * Generates a high-entropy random token.
+     *
+     * <p>256 bits from {@link SecureRandom}, URL-safe Base64. The randomness matters: this
+     * token IS the credential, so its security is entirely the entropy of its generation.
+     *
+     * @return the plaintext token
+     */
+    static String generateToken() {
+        byte[] bytes = new byte[32];
+        new SecureRandom().nextBytes(bytes);
+        return Base64.getUrlEncoder().withoutPadding().encodeToString(bytes);
+    }
+
+    /**
+     * The SHA-256 of a token, hex-encoded.
+     *
+     * <p><strong>THE SAME ENCODING AS THE API KEY HASH.</strong> The API key resolver
+     * already hashes keys this way, and the two must agree — a key hashed one way and
+     * looked up another way does not exist.
+     *
+     * @param token the plaintext token
+     * @return the lowercase hex SHA-256
+     */
+    static String hashToken(String token) {
+        try {
+            MessageDigest digest = MessageDigest.getInstance("SHA-256");
+            byte[] hash = digest.digest(token.getBytes(StandardCharsets.UTF_8));
+            return HexFormat.of().formatHex(hash);
+        } catch (NoSuchAlgorithmException exception) {
+            // SHA-256 is required of every Java platform by the specification. If it is
+            // missing, the JVM is broken, and failing loudly is the only honest response.
+            throw new IllegalStateException(
+                    "SHA-256 is not available in this JVM. Every Java platform must provide it.",
+                    exception);
+        }
+    }
+
+    private static java.time.Instant toInstant(java.sql.Timestamp timestamp) {
+        return timestamp == null ? null : timestamp.toInstant();
+    }
+}

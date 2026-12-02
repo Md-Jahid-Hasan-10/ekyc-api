@@ -1,0 +1,158 @@
+package com.ekyc.api.auth;
+
+import com.ekyc.api.gateway.UnprocessableEntityException;
+import java.util.Map;
+
+/**
+ * The auth module's failures.
+ *
+ * <p><strong>WHY THESE ARE TYPED RATHER THAN ONE GENERIC EXCEPTION.</strong> Each of them maps
+ * to a DIFFERENT answer, and the answer is the security-relevant part:
+ *
+ * <ul>
+ *   <li>{@link InvalidCredentials} → 401. The caller presented something that did not work.
+ *       This is the answer for a wrong password, a locked account, a deactivated user, an
+ *       unknown user, a revoked refresh token and an expired reset token — ALL of them.</li>
+ *   <li>{@link WeakPassword} → 422. The caller is authenticated; the request is fine; the
+ *       PASSWORD is not acceptable. This one is safe to be specific about, because the
+ *       caller already proved who they are.</li>
+ *   <li>{@link InvalidInvitation} and {@link InvalidResetToken} → 401. A credential that
+ *       did not work, same category as the invalid-credentials failure, so the same
+ *       answer.</li>
+ * </ul>
+ *
+ * <p><strong>WHY EVERY LOGIN FAILURE IS ONE 401.</strong> The caller cannot distinguish
+ * "no such user" from "wrong password" from "account deactivated" from "account locked". Any
+ * of those distinctions is an oracle: "wrong password" tells the attacker the address is
+ * real, and a list of real addresses at one bank is a list of that bank's staff. The reason
+ * goes to the LOG, where the operator needs it and the attacker cannot read it.
+ *
+ * <p><strong>WHY A LOCKED ACCOUNT IS NOT REPORTED DISTINCTLY, EITHER.</strong> It would be
+ * useful — the account holder needs to know how long to wait. But the lockout is checked
+ * BEFORE the password, so that a locked account is not a password oracle, and at that point
+ * nobody knows whether the caller holds the account. Reporting "locked" only when the
+ * password was correct would mean verifying the password first, which undoes the ordering
+ * that makes the lockout worth having.
+ *
+ * <p>So the lockout is a 401 like every other failure, and the OPERATOR learns why from the
+ * log. The cost is that a locked-out user has to wait rather than being told why. That is
+ * the deliberate trade: the alternative tells an attacker which addresses at a bank have
+ * accounts, and that list is worth more than the convenience.
+ */
+public final class AuthExceptions {
+
+    private AuthExceptions() {
+        // Not instantiable. This class is a namespace.
+    }
+
+    /**
+     * The base of the auth failures.
+     */
+    public abstract static class AuthException extends RuntimeException {
+
+        private static final long serialVersionUID = 1L;
+
+        protected AuthException(String message) {
+            super(message);
+        }
+    }
+
+    /**
+     * The credentials presented are not valid.
+     *
+     * <p><strong>ONE MESSAGE FOR EVERY CAUSE.</strong> The cause is in the log, never in the
+     * response. See the class javadoc.
+     */
+    public static class InvalidCredentials extends AuthException {
+
+        private static final long serialVersionUID = 1L;
+
+        /**
+         * The message every invalid-credential failure carries.
+         *
+         * <p>The same string the gateway's own filters use, so there is one answer to
+         * "your credentials are not valid" in the whole system.
+         */
+        public static final String MESSAGE = "The credentials presented are not valid.";
+
+        public InvalidCredentials() {
+            super(MESSAGE);
+        }
+
+        public InvalidCredentials(String logReason) {
+            super(logReason);
+        }
+    }
+
+    /**
+     * The password does not satisfy the platform's policy.
+     *
+     * <p>422 rather than 400, because the request is well-formed — it is the PASSWORD that
+     * is unacceptable, and the caller is authenticated, so the reason can be specific.
+     */
+    public static class WeakPassword extends AuthException {
+
+        private static final long serialVersionUID = 1L;
+
+        private final String violation;
+
+        public WeakPassword(String violation) {
+            super("The password does not satisfy the platform's password policy.");
+            this.violation = violation;
+        }
+
+        /**
+         * The specific policy problem.
+         *
+         * @return the violation, for the error details
+         */
+        public String violation() {
+            return violation;
+        }
+    }
+
+    /**
+     * The invitation token is not usable.
+     *
+     * <p>Unknown, already accepted, or expired — all one answer, for the same reason the
+     * invalid-credentials failures share one answer.
+     */
+    public static class InvalidInvitation extends AuthException {
+
+        private static final long serialVersionUID = 1L;
+
+        public InvalidInvitation() {
+            super("The invitation token is not valid.");
+        }
+    }
+
+    /**
+     * The reset token is not usable.
+     *
+     * <p>Unknown, already used, or expired — all one answer.
+     */
+    public static class InvalidResetToken extends AuthException {
+
+        private static final long serialVersionUID = 1L;
+
+        public InvalidResetToken() {
+            super("The reset token is not valid.");
+        }
+    }
+
+    /**
+     * The request is well-formed but breaks a rule.
+     *
+     * <p>A thin wrapper over the gateway's own {@link UnprocessableEntityException}, so the
+     * auth module's failures travel through the same envelope as every other failure in the
+     * system — one shape, one code path.
+     */
+    public static class Unprocessable extends UnprocessableEntityException {
+
+        private static final long serialVersionUID = 1L;
+
+        public Unprocessable(String code, String message, Map<String, Object> details) {
+            super(code, message, details);
+        }
+    }
+}

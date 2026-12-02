@@ -63,6 +63,22 @@ ekyc:
   jwt:
     secret: ${EKYC_JWT_SECRET}
 
+  # ---------------------------------------------------------------------------
+  # The auth module — task 4.12.
+  #
+  # WHY `expose-reset-token` IS TRUE HERE AND FALSE IN PROD.
+  #
+  # The sandbox has no mail server, so the reset token has nowhere to go. Returning it in
+  # the response is what makes the reset flow exercisable end to end without one.
+  #
+  # This is a SANDBOX-ONLY convenience, and the value is a password setter for anybody
+  # who knows an email address. The prod profile states it as false EXPLICITLY, so the
+  # dangerous value can never be reached by accident — only by an edit that also has to
+  # edit the prod file.
+  # ---------------------------------------------------------------------------
+  auth:
+    expose-reset-token: true
+
   # Permissive CORS for local dev. The API IS a web application, so this one is real — the
   # dashboard and the customer flow are served from a different origin during development.
   cors:
