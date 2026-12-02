@@ -82,12 +82,40 @@ class FlywayFactoryIT {
 
         flyways = new FlywayFactory().schemaFlyways(ownerDataSources, properties);
 
+        FlywayFactory factory = new FlywayFactory();
+
         for (String schema : new String[] {SCHEMA_A, SCHEMA_B}) {
             Flyway flyway = flyways.get(schema);
             assertThat(flyway)
                     .as("there must be a Flyway instance for the '%s' schema", schema)
                     .isNotNull();
             flyway.migrate();
+
+            // The PROBE tables come from the test-fixtures location, not from the production
+            // migration location.
+            //
+            // WHY THEY CANNOT SHARE THE PRODUCTION LOCATION. A Flyway location holds
+            // migrations named V<n>__<name>.sql, and two migrations with the same <n> in one
+            // location is an error: "Found more than one migration with version 1". The probe
+            // tables were V1 in db/migration/<schema>, which was fine when the schemas had no
+            // real DDL of their own — but the moment `auth` acquired its real
+            // V1__create_users.sql, the two collided and the whole schema failed to migrate:
+            //
+            //   Found more than one migration with version 1
+            //   Offenders:
+            //   -> db/migration/auth/V1__create_auth_probe.sql
+            //   -> db/migration/auth/V1__create_users.sql
+            //
+            // The fix is the separation the factory already documented: production DDL lives
+            // in db/migration/<schema>, test fixtures live in db/test-fixtures/<schema>, and
+            // the two never meet in one location.
+            //
+            // The probe still proves what it always proved — that a table in one schema does
+            // not appear in another — and it now proves it in a schema that ALSO holds real
+            // production tables, which is the stronger statement.
+            Flyway fixture = factory.buildTestFixtureFlyway(
+                    ownerDataSources.get(schema), schema);
+            fixture.migrate();
         }
     }
 
@@ -156,7 +184,7 @@ class FlywayFactoryIT {
         //   schemas {auth, client}:
         //
         //     - executed ZERO migrations
-        //     - created NO auth_probe and NO client_probe table
+        //     - created NO auth.users and NO client.clients table
         //     - wrote an EMPTY flyway_schema_history into `auth` only
         //     - and threw NOTHING. It reported success.
         //
@@ -207,15 +235,25 @@ class FlywayFactoryIT {
                             + "that threw would be safe; one that succeeds silently is the danger")
                     .isTrue();
 
-            assertThat(tableExistsIn(fresh, SCHEMA_A, SCHEMA_A + "_probe"))
-                    .as("the naive instance must have created NO %s table — the migrations on the "
-                            + "classpath were never found, because the directory hierarchy was "
-                            + "treated as part of the migration ordering",
-                            SCHEMA_A + "_probe")
+            // The PRODUCTION tables are the evidence now, not the probe tables. The probes
+            // moved to db/test-fixtures/<schema> (they could not stay in the production
+            // location — two migrations with version 1 in one location is a hard error), and
+            // the production tables are the ones whose absence would actually break the
+            // platform. Asserting on them makes the trap stronger, not weaker: a naive
+            // migration that skipped auth.users would take the whole API down.
+            assertThat(tableExistsIn(fresh, SCHEMA_A, "users"))
+                    .as("the naive instance must have created NO %s.users table — the migrations on "
+                            + "the classpath were never found, because the directory hierarchy was "
+                            + "treated as part of the migration ordering", SCHEMA_A)
                     .isFalse();
 
-            assertThat(tableExistsIn(fresh, SCHEMA_B, SCHEMA_B + "_probe"))
-                    .as("the naive instance must have created NO %s table either", SCHEMA_B + "_probe")
+            assertThat(tableExistsIn(fresh, SCHEMA_B, "clients"))
+                    .as("the naive instance must have created NO %s.clients table either", SCHEMA_B)
+                    .isFalse();
+
+            assertThat(tableExistsIn(fresh, SCHEMA_B, "api_keys"))
+                    .as("and no %s.api_keys table — the schema would have been half-migrated, "
+                            + "which is worse than not migrated at all", SCHEMA_B)
                     .isFalse();
         }
     }

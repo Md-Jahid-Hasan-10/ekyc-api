@@ -30,6 +30,7 @@
         <lombok.version>1.18.36</lombok.version>
         <testcontainers.version>1.21.3</testcontainers.version>
         <contracts.version>0.1.0</contracts.version>
+        <jjwt.version>0.12.6</jjwt.version>
     </properties>
 
     <dependencies>
@@ -69,6 +70,44 @@
         <dependency>
             <groupId>org.springframework.boot</groupId>
             <artifactId>spring-boot-starter-data-redis</artifactId>
+        </dependency>
+
+        <!--
+            The JWT library — task 4.6.
+
+            jjwt rather than a hand-rolled parser, because a hand-rolled JWT parser has to
+            get three things right simultaneously — the signature, the expiry and the issuer
+            — and a mistake in any one of them is a security defect that no test of the
+            happy path will catch. jjwt also refuses to parse a token whose `alg` header is
+            `none`, which is the classic JWT bypass, and rejects the "unsigned" JWT that
+            many hand-rolled implementations accept.
+
+            The version is pinned explicitly because Boot's dependency management does NOT
+            manage jjwt — it is not part of the Spring ecosystem — so without this the build
+            would resolve whatever version happened to be newest, and a JWT library's
+            behaviour changes between minor versions.
+        -->
+        <dependency>
+            <groupId>io.jsonwebtoken</groupId>
+            <artifactId>jjwt-api</artifactId>
+            <version>${jjwt.version}</version>
+        </dependency>
+        <!--
+            The runtime pieces. jjwt splits its API, implementation and JSON backend into
+            three artifacts; `jjwt-api` alone throws at runtime with "Unable to load
+            JJWT implementation".
+        -->
+        <dependency>
+            <groupId>io.jsonwebtoken</groupId>
+            <artifactId>jjwt-impl</artifactId>
+            <version>${jjwt.version}</version>
+            <scope>runtime</scope>
+        </dependency>
+        <dependency>
+            <groupId>io.jsonwebtoken</groupId>
+            <artifactId>jjwt-jackson</artifactId>
+            <version>${jjwt.version}</version>
+            <scope>runtime</scope>
         </dependency>
 
         <dependency>

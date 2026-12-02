@@ -66,6 +66,7 @@ import org.springframework.web.servlet.HandlerInterceptor;
  * assertion is what turns "forgot {@code @Transactional}" from a silent leak into a loud
  * failure.
  */
+@org.springframework.stereotype.Component
 public class TenantContextInterceptor implements HandlerInterceptor {
 
     /**
@@ -87,7 +88,9 @@ public class TenantContextInterceptor implements HandlerInterceptor {
 
     private final JdbcTemplate jdbcTemplate;
 
-    public TenantContextInterceptor(JdbcTemplate jdbcTemplate) {
+    public TenantContextInterceptor(
+            @org.springframework.beans.factory.annotation.Qualifier("sharedJdbcTemplate")
+            JdbcTemplate jdbcTemplate) {
         this.jdbcTemplate = jdbcTemplate;
     }
 
@@ -205,9 +208,39 @@ public class TenantContextInterceptor implements HandlerInterceptor {
      * @return the identity, or {@code null} if this request has no tenant
      */
     private TenantIdentity resolveIdentity(HttpServletRequest request) {
-        Object principal = request.getUserPrincipal();
-        if (principal instanceof TenantIdentity identity) {
-            return identity;
+        // TWO SOURCES, READ IN ONE ORDER.
+        //
+        // The SecurityContextHolder is read FIRST. It is the authoritative source inside
+        // Spring Security's filter chain, and it is also the source the rate limiter reads
+        // — and the rate limiter runs OUTSIDE that chain, where
+        // `request.getUserPrincipal()` returns null (the accessor is delegated by
+        // SecurityContextHolderAwareRequestWrapper, which is only installed inside the
+        // chain). Reading the same place from both places is what guarantees they agree
+        // about who the caller is. Two different accessors for one fact is two chances to
+        // disagree.
+        org.springframework.security.core.Authentication authentication =
+                org.springframework.security.core.context.SecurityContextHolder
+                        .getContext().getAuthentication();
+        if (authentication != null
+                && authentication.getPrincipal() instanceof TenantIdentity fromContext) {
+            return fromContext;
+        }
+
+        // THEN the request's own principal, as the servlet contract defines it.
+        //
+        // `HttpServletRequest.getUserPrincipal()` is the specification's own accessor, and
+        // it is what the container populates. It is the FALLBACK rather than the primary
+        // because a plain servlet filter registered outside Spring Security's chain sees
+        // the raw RequestFacade and gets null from it — even when the SecurityContextHolder
+        // holds the full identity.
+        //
+        // The cast to java.security.Principal is load-bearing: getUserPrincipal() is
+        // declared to return java.security.Principal, and TenantIdentity implements it.
+        // Reading it as an Object and then casting would fail at runtime in exactly the
+        // same way.
+        java.security.Principal principal = request.getUserPrincipal();
+        if (principal instanceof TenantIdentity fromRequest) {
+            return fromRequest;
         }
         return null;
     }

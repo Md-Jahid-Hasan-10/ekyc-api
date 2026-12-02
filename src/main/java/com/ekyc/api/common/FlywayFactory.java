@@ -45,6 +45,9 @@ import org.springframework.context.annotation.Configuration;
 @Configuration
 public class FlywayFactory {
 
+    private static final org.slf4j.Logger log =
+            org.slf4j.LoggerFactory.getLogger(FlywayFactory.class);
+
     /**
      * The base path for a schema's migrations.
      */
@@ -70,6 +73,23 @@ public class FlywayFactory {
      * real outbox migration too — which would put a production table in a test database.
      */
     public static final String TEST_FIXTURE_LOCATION_PATTERN = "classpath:db/test-fixtures/%s";
+
+    /**
+     * The schema history table for the TEST-FIXTURE Flyway instances.
+     *
+     * <p><strong>WHY IT IS NOT {@code flyway_schema_history}.</strong> The schema history
+     * table is where Flyway records what it has applied. The production instance for a schema
+     * writes to {@code flyway_schema_history} and has applied version 1 — the schema's real
+     * V1. The fixture instance for the same schema writes to the SAME table, and its
+     * migrations are ALSO version 1. Flyway then reads the production row, sees version 1
+     * with a different checksum, and refuses:
+     *
+     * <pre>Validate failed: Migrations have failed validation</pre>
+     *
+     * Two Flyway instances cannot share one history table. The fixtures are a separate history
+     * from the production DDL, so they get a separate table.
+     */
+    public static final String TEST_FIXTURE_HISTORY_TABLE = "flyway_test_fixture_history";
 
     /**
      * The bean name for the per-schema Flyway instances.
@@ -137,7 +157,36 @@ public class FlywayFactory {
                 .locations(String.format(TEST_FIXTURE_LOCATION_PATTERN, schema))
                 .schemas(schema)
                 .defaultSchema(schema)
+                // Its OWN history table — see TEST_FIXTURE_HISTORY_TABLE.
+                .table(TEST_FIXTURE_HISTORY_TABLE)
                 .createSchemas(false)
+                // Baseline on migrate, because the schema is ALREADY non-empty.
+                //
+                // The production migration for this schema has run, so the schema has
+                // tables. Flyway's default is to REFUSE a non-empty schema that has no
+                // history table:
+                //
+                //   Found non-empty schema(s) "auth" but no schema history table.
+                //   Use baseline() or set baselineOnMigrate to true
+                //
+                // That refusal is correct in general — it stops a migration from running
+                // against a database whose state it does not know. But the fixture
+                // instance is not migrating the schema: the production instance already
+                // did, and the fixture's own history table is empty by definition because
+                // it is a new table in an already-migrated schema.
+                //
+                // THE BASELINE VERSION IS 0, AND THAT IS LOAD-BEARING.
+                //
+                // Flyway's default baseline version is 1. A baseline at version 1 says
+                // "version 1 is already applied" — and the fixtures ARE version 1. Flyway
+                // would therefore skip them, the probe table would never be created, and
+                // the leakage assertions would pass VACUOUSLY: a table that was never
+                // created cannot leak into another schema.
+                //
+                // A baseline at version 0 says "nothing has been applied yet", so the
+                // fixtures' version 1 is the first thing to run.
+                .baselineOnMigrate(true)
+                .baselineVersion("0")
                 .validateOnMigrate(true)
                 .outOfOrder(false)
                 .load();
@@ -198,6 +247,44 @@ public class FlywayFactory {
     @ConditionalOnMissingBean(name = "apiMigrationRunner")
     public ApiMigrationRunner apiMigrationRunner(Map<String, Flyway> schemaFlyways) {
         return new ApiMigrationRunner(schemaFlyways);
+    }
+
+    /**
+     * Applies the API's migrations on startup.
+     *
+     * <p><strong>WITHOUT THIS, THE API STARTS AND CREATES ZERO TABLES.</strong> The runner
+     * bean exists and {@link ApiMigrationRunner#migrateAll()} applies the migrations — but
+     * nothing called it. The API started cleanly, connected to all five schemas, and every
+     * tenant-scoped query failed against a table that did not exist.
+     *
+     * <p>This is the SAME defect the worker had, and it was found in the worker first
+     * (MASTER.md, Stage 2). The pattern that fixes it is the one the worker proved:
+     * wire {@code migrateAll()} to an {@link org.springframework.boot.ApplicationRunner}.
+     *
+     * <p><strong>WHY AN {@code ApplicationRunner} AND NOT A {@code @PostConstruct}.</strong> A
+     * {@code @PostConstruct} on the runner bean would fire while the context is still being
+     * built — before the datasources are fully initialised, and before the application is
+     * ready to serve. An {@code ApplicationRunner} fires after the context has refreshed and
+     * the web server is listening, which is the right moment: the schema is in place before
+     * the first request can arrive.
+     *
+     * <p><strong>WHY A FAILURE HERE FAILS THE STARTUP.</strong> A migration that cannot be
+     * applied means the API cannot serve. Starting anyway would produce a service that
+     * answers {@code /actuator/health} UP while every business query fails — which is
+     * exactly the failure mode MASTER.md warns about: "the API looks healthy, the worker
+     * looks healthy, the product silently loses events".
+     *
+     * <p><strong>WHY IT RUNS AS THE OWNER.</strong> The migration needs DDL rights that the
+     * application roles deliberately do not have. See the class javadoc.
+     */
+    @Bean
+    @ConditionalOnMissingBean(name = "apiSchemaMigrationApplicationRunner")
+    public org.springframework.boot.ApplicationRunner apiSchemaMigrationApplicationRunner(
+            ApiMigrationRunner runner) {
+        return args -> {
+            List<String> migrated = runner.migrateAll();
+            log.info("Applied migrations for {} schema(s): {}", migrated.size(), migrated);
+        };
     }
 
     /**

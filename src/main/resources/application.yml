@@ -311,3 +311,52 @@ ekyc:
     # failed for user ekyc_shared_owner". (Decision D41.)
     owner-passwords:
       shared: ${EKYC_DB_OWNER_SHARED_PASSWORD:ekyc_local_dev}
+
+  # ---------------------------------------------------------------------------
+  # The gateway — tasks 4.4 to 4.8.
+  #
+  # The rate limits and the environment the service believes it is serving.
+  #
+  # WHY THE ENVIRONMENT IS HERE AND NOT DERIVED. The running environment decides which API
+  # keys are acceptable and which data a request may reach. A SANDBOX key presented to a
+  # PRODUCTION service is refused — scenario #2 — and that check is only possible if the
+  # service knows which environment it is in.
+  #
+  # THE DEFAULT IS SANDBOX, NOT PRODUCTION. A default that pointed at production would mean
+  # a deploy that forgot to set the variable was talking to production. The default has to
+  # fail in the safe direction.
+  # ---------------------------------------------------------------------------
+  gateway:
+    environment: ${EKYC_GATEWAY_ENVIRONMENT:SANDBOX}
+    api-key-header: X-API-Key
+    # The API key cache TTL is the REVOCATION LATENCY — a revoked key stays usable for up
+    # to this long, because the cache is consulted before the database. Five minutes is the
+    # deliberate trade: the database is not hit on every request.
+    api-key-cache-ttl: ${EKYC_API_KEY_CACHE_TTL:5m}
+    # The limits are GLOBAL DEFAULTS. A tenant with its own limit substitutes it — the
+    # per-tenant override arrives from client_settings (task 4.13).
+    per-client-requests-per-minute: ${EKYC_RATE_LIMIT_PER_CLIENT:600}
+    per-session-requests-per-minute: ${EKYC_RATE_LIMIT_PER_SESSION:120}
+    per-ip-requests-per-minute: ${EKYC_RATE_LIMIT_PER_IP:300}
+    # The resume endpoint is the ENUMERATION SURFACE — it takes an identifier and says
+    # whether a session exists. One bit per attempt. These are the tightest limits in the
+    # platform because this is where the tightest limit belongs.
+    resume-requests-per-minute: ${EKYC_RATE_LIMIT_RESUME_IP:10}
+    resume-session-requests-per-minute: ${EKYC_RATE_LIMIT_RESUME_SESSION:5}
+
+  # ---------------------------------------------------------------------------
+  # The JWT signing configuration — task 4.6.
+  #
+  # WHY THE SECRET HAS NO DEFAULT HERE. A JWT signing key is a credential: anyone holding
+  # it can mint a token the platform accepts. A default in this file would be a published
+  # key, and the sandbox profile could not then use the same property name.
+  #
+  # The prod profile uses a BARE `${EKYC_JWT_SECRET}` with no default, and the validator
+  # from task 4.1 fails the startup naming the missing variable. The sandbox profile
+  # supplies a development-only value.
+  # ---------------------------------------------------------------------------
+  jwt:
+    issuer: ${EKYC_JWT_ISSUER:ekyc-api}
+    access-token-ttl: ${EKYC_JWT_ACCESS_TTL:15m}
+    bearer-header: Authorization
+    bearer-prefix: "Bearer "

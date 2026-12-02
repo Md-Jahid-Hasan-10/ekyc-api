@@ -137,4 +137,48 @@ public class SchemaDataSourceConfig {
         schemaDataSources.forEach((schema, dataSource) -> templates.put(schema, new JdbcTemplate(dataSource)));
         return templates;
     }
+
+    /**
+     * A {@link JdbcTemplate} per schema, as INDIVIDUALLY NAMED BEANS.
+     *
+     * <p><strong>WHY BOTH THIS AND THE MAP.</strong> The map is convenient for code that
+     * iterates over every schema — the Flyway factory does. But a map cannot be injected with
+     * a qualifier: {@code @Qualifier("clientJdbcTemplate")} names a BEAN, and the map's
+     * entries are not beans. Without these named beans, the only way to reach the client
+     * schema is to inject the whole map and pull the entry out by key — which loses the
+     * type safety and the reviewability that a qualifier gives at the injection point.
+     *
+     * <p><strong>THE QUALIFIER NAME IS THE SCHEMA NAME.</strong> There is no mapping to
+     * remember: {@code clientJdbcTemplate} is the client schema's template, full stop. A
+     * component that asks for {@code @Qualifier("authJdbcTemplate")} physically cannot
+     * reach the client schema.
+     */
+    @Bean
+    public JdbcTemplate authJdbcTemplate(Map<String, DataSource> schemaDataSources) {
+        return new JdbcTemplate(schemaDataSources.get("auth"));
+    }
+
+    /**
+     * The {@code client} schema's template. See {@link #authJdbcTemplate(Map)}.
+     */
+    @Bean
+    public JdbcTemplate clientJdbcTemplate(Map<String, DataSource> schemaDataSources) {
+        return new JdbcTemplate(schemaDataSources.get("client"));
+    }
+
+    /**
+     * The {@code session} schema's template. See {@link #authJdbcTemplate(Map)}.
+     */
+    @Bean
+    public JdbcTemplate sessionJdbcTemplate(Map<String, DataSource> schemaDataSources) {
+        return new JdbcTemplate(schemaDataSources.get("session"));
+    }
+
+    /**
+     * The {@code workflow} schema's template. See {@link #authJdbcTemplate(Map)}.
+     */
+    @Bean
+    public JdbcTemplate workflowJdbcTemplate(Map<String, DataSource> schemaDataSources) {
+        return new JdbcTemplate(schemaDataSources.get("workflow"));
+    }
 }

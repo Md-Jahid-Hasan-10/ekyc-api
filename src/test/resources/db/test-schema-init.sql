@@ -25,6 +25,27 @@
 -- The API's four capability schemas. Each has ONE role: the app role owns the
 -- schema, and the migrations run as the administrative role.
 -- ---------------------------------------------------------------------------
+-- The database-wide extensions.
+--
+-- MEASURED, on postgres:16-alpine: with `SET search_path TO auth`,
+-- `CREATE EXTENSION IF NOT EXISTS citext;` installs the extension into
+-- `auth`, NOT into `public` — and then `email public.citext` fails with
+-- SQL State 42704 ("type public.citext does not exist").
+--
+-- An extension is installed into the FIRST schema on the search_path, and
+-- `public` is only first while the search_path still contains it. A
+-- migration runs with the search_path narrowed to its own schema, so an
+-- extension created inside a migration cannot be relied upon to be in
+-- `public`.
+--
+-- So it goes here, in the init script, exactly as the production
+-- init/01-schemas.sql does it. The auth migration's own
+-- `CREATE EXTENSION IF NOT EXISTS citext;` then finds it already present
+-- and skips.
+-- ---------------------------------------------------------------------------
+CREATE EXTENSION IF NOT EXISTS citext;
+
+-- ---------------------------------------------------------------------------
 CREATE ROLE ekyc_auth_app LOGIN PASSWORD 'ekyc_local_dev' NOSUPERUSER NOCREATEDB
   NOCREATEROLE NOBYPASSRLS;
 CREATE SCHEMA auth AUTHORIZATION ekyc_auth_app;
