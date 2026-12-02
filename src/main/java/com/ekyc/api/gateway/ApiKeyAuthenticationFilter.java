@@ -43,8 +43,60 @@ import org.springframework.web.filter.OncePerRequestFilter;
  * <p><strong>WHY IT DOES NOT TOUCH THE TENANT CONTEXT DIRECTLY.</strong> It puts the
  * principal on the request and leaves the {@link TenantContext} to the interceptor. Two places
  * setting the tenant would be two places that could disagree about it.
+ *
+ * <p><strong>WHY IT CHECKS THE PATH ITSELF, AND WHY THAT USED TO BE THE REGISTRATION'S
+ * JOB.</strong> This filter used to be registered as a servlet {@code FilterRegistrationBean}
+ * with {@code addUrlPatterns("/api/v1/*")}, and the URL pattern was what kept it off the
+ * other routes. It is now registered INSIDE the Spring Security filter chain — for a reason
+ * that is the whole story of task 4.9, recorded below — and a filter inside that chain sees
+ * EVERY request. So the path check moved from the registration into the filter.
+ *
+ * <p><strong>THE DEFECT THAT FORCED THE MOVE, AND IT WAS FOUND BY RUNNING THE SERVICE.</strong>
+ * A servlet filter registered OUTSIDE the Spring Security chain sets the authentication on
+ * the {@code SecurityContextHolder} — and Spring Security 7 then throws it away.
+ *
+ * <p>The mechanism, from Spring Security's own source. The chain contains a
+ * {@code SecurityContextHolderFilter}, which does:
+ *
+ * <pre>
+ *   Supplier&lt;SecurityContext&gt; deferredContext = repository.loadDeferredContext(request);
+ *   securityContextHolderStrategy.setDeferredContext(deferredContext);
+ * </pre>
+ *
+ * <p>And {@code ThreadLocalSecurityContextHolderStrategy.setDeferredContext} REPLACES the
+ * ThreadLocal's supplier outright:
+ *
+ * <pre>
+ *   public void setDeferredContext(Supplier&lt;SecurityContext&gt; deferredContext) {
+ *       contextHolder.set(notNullDeferredContext);   // &lt;-- replaces, not merges
+ *   }
+ * </pre>
+ *
+ * <p>So the authentication this filter set — correctly, with the right tenant on it — was
+ * replaced by an empty context the moment the security chain began. The measured symptom was
+ * that {@code postHandle} saw {@code AnonymousAuthenticationToken} where it expected the
+ * tenant's own {@code TenantIdentity}, so the CSP interceptor resolved no tenant and every
+ * response carried the strict default policy with no {@code frame-ancestors} directive —
+ * the bank's own portal could not frame the hosted flow, and nothing said so.
+ *
+ * <p><strong>NO REORDERING FIXES THIS.</strong> Putting the security chain AFTER this filter
+ * does not help, because {@code setDeferredContext} replaces the supplier whether it runs
+ * before or after. The filter has to run INSIDE the chain, after
+ * {@code SecurityContextHolderFilter} has installed its context and before
+ * {@code AnonymousAuthenticationFilter} decides nobody is logged in.
  */
 public class ApiKeyAuthenticationFilter extends OncePerRequestFilter {
+
+    /**
+     * The path prefix this filter authenticates.
+     *
+     * <p>The bank's server-to-server API. Matched as a PREFIX and not as a servlet URL
+     * pattern, because the filter now sees every request in the chain.
+     *
+     * <p>Package-private so the route-pattern test can assert that this prefix and the
+     * security chain's matcher describe the same routes.
+     */
+    static final String API_PATH_PREFIX = "/api/v1/";
 
     private final ApiKeyResolver resolver;
 
@@ -58,6 +110,14 @@ public class ApiKeyAuthenticationFilter extends OncePerRequestFilter {
     @Override
     protected void doFilterInternal(HttpServletRequest request, HttpServletResponse response,
             FilterChain filterChain) throws ServletException, IOException {
+
+        // Not an API route. Pass straight through — the filter is inside the security
+        // chain now, so it sees every request, and only the bank's API uses an API key.
+        String path = request.getRequestURI();
+        if (path == null || !path.startsWith(API_PATH_PREFIX)) {
+            filterChain.doFilter(request, response);
+            return;
+        }
 
         String presentedKey = request.getHeader(properties.getApiKeyHeader());
 

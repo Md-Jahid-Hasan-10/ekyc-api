@@ -25,6 +25,19 @@ import org.junit.jupiter.api.Test;
  * <p>So this test asserts the two forms stay in step. It is a pure string test with no
  * container and no database, which is the right size for the thing it guards: a mapping
  * between two pattern syntaxes.
+ *
+ * <p><strong>THE API-KEY AND JWT FILTERS NO LONGER HAVE SERVLET PATTERNS.</strong> They
+ * are registered inside the Spring Security chain now — because a filter outside the chain
+ * has its authentication discarded by Spring Security 7 — and a filter inside the chain
+ * sees every request, so it cannot be scoped by a servlet URL pattern. Each of them checks
+ * its own path instead, and THAT is what this test now guards: a filter that checked no
+ * path would demand an API key from the dashboard route, and a filter that checked the
+ * wrong path would demand one from the actuator.
+ *
+ * <p>The measured failure that forced the move: with the API key filter outside the chain,
+ * every request came back with {@code AnonymousAuthenticationToken} instead of the
+ * tenant's own principal, so the per-tenant CSP header (task 4.9) resolved no tenant on
+ * every response. The unit tests were green throughout.
  */
 class GatewayRoutePatternTest {
 
@@ -33,12 +46,6 @@ class GatewayRoutePatternTest {
     void theServletPatternIsTheSpringPatternWithOneAntSegment() {
         // The servlet spec's wildcard is "/*". Spring's is "/**". The servlet form of a
         // Spring pattern is the Spring pattern with its trailing "/**" replaced by "/*".
-        assertThat(GatewayConfiguration.API_FILTER_PATTERN)
-                .isEqualTo("/api/v1/*");
-        assertThat(GatewayConfiguration.VERIFY_FILTER_PATTERN)
-                .isEqualTo("/verify/v1/*");
-        assertThat(GatewayConfiguration.DASHBOARD_FILTER_PATTERN)
-                .isEqualTo("/dashboard/v1/*");
         assertThat(GatewayConfiguration.INTERNAL_FILTER_PATTERN)
                 .isEqualTo("/internal/*");
     }
@@ -49,23 +56,34 @@ class GatewayRoutePatternTest {
         // "**" in a servlet registration is a LITERAL path segment, so a registration
         // containing it matches exactly one URL and no others. This assertion is the
         // regression guard for the defect above.
-        assertThat(GatewayConfiguration.API_FILTER_PATTERN).doesNotContain("**");
-        assertThat(GatewayConfiguration.VERIFY_FILTER_PATTERN).doesNotContain("**");
-        assertThat(GatewayConfiguration.DASHBOARD_FILTER_PATTERN).doesNotContain("**");
         assertThat(GatewayConfiguration.INTERNAL_FILTER_PATTERN).doesNotContain("**");
     }
 
     @Test
     @DisplayName("each servlet pattern covers the same paths as its Spring counterpart")
     void eachServletPatternCoversTheSamePathsAsItsSpringCounterpart() {
-        assertThat(GatewayConfiguration.API_FILTER_PATTERN)
-                .isEqualTo(GatewayConfiguration.API_PATH.replace("/**", "/*"));
-        assertThat(GatewayConfiguration.VERIFY_FILTER_PATTERN)
-                .isEqualTo(GatewayConfiguration.VERIFY_PATH.replace("/**", "/*"));
-        assertThat(GatewayConfiguration.DASHBOARD_FILTER_PATTERN)
-                .isEqualTo(GatewayConfiguration.DASHBOARD_PATH.replace("/**", "/*"));
         assertThat(GatewayConfiguration.INTERNAL_FILTER_PATTERN)
                 .isEqualTo(GatewayConfiguration.INTERNAL_PATH.replace("/**", "/*"));
+    }
+
+    @Test
+    @DisplayName("the API key filter checks the API path, and only the API path")
+    void theApiKeyFilterChecksTheApiPath() {
+        // The filter now scopes ITSELF, because it is inside the security chain and sees
+        // every request. If this prefix were wrong — say it matched "/api/" — the filter
+        // would demand an API key from routes that do not use one.
+        assertThat(ApiKeyAuthenticationFilter.API_PATH_PREFIX).isEqualTo("/api/v1/");
+    }
+
+    @Test
+    @DisplayName("the API key filter's own path check agrees with the security chain's matcher")
+    void theApiKeyFilterPathAgreesWithTheSecurityChain() {
+        // The chain permits "/api/v1/**" and the filter authenticates "/api/v1/". They must
+        // describe the same routes — a filter that authenticated a route the chain denied
+        // would be unreachable, and a filter that skipped a route the chain permitted would
+        // let that route through unauthenticated.
+        assertThat(GatewayConfiguration.API_PATH)
+                .isEqualTo(ApiKeyAuthenticationFilter.API_PATH_PREFIX + "**");
     }
 
     @Test

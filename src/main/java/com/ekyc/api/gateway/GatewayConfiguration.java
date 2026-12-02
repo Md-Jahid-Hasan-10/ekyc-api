@@ -78,14 +78,22 @@ import org.springframework.web.servlet.config.annotation.WebMvcConfigurer;
  * count against the IP limit only, so an attacker cannot charge their flood to a tenant
  * they do not own.
  *
- * <p><strong>WHY THE FILTERS ARE {@link FilterRegistrationBean}s AND NOT COMPONENTS.</strong>
+ * <p><strong>WHY SOME FILTERS ARE {@link FilterRegistrationBean}s AND OTHERS ARE NOT.</strong>
  * A {@code @Component} filter is registered by Spring Boot with an order derived from
- * {@code @Order}, and it applies to EVERY request. These filters apply to SPECIFIC PATHS,
- * and the path has to be part of the registration — a filter that cannot see the path cannot
- * know which credential to demand.
+ * {@code @Order}, and it applies to EVERY request. The filters that remain servlet
+ * registrations — the correlation-ID filter, the rate limiter and the internal-network
+ * filter — apply to every request anyway, or scope themselves by path inside the filter.
  *
- * <p><strong>THE URL PATTERNS ARE SERVLET-SPEC PATTERNS, NOT SPRING'S — AND THIS WAS A REAL
- * DEFECT.</strong> A {@code FilterRegistrationBean}'s URL pattern is a
+ * <p><strong>THE TWO AUTHENTICATION FILTERS ARE NOT SERVLET REGISTRATIONS, AND THAT IS A
+ * CORRECTION.</strong> They used to be, and being outside the Spring Security chain made
+ * them silently ineffective. The mechanism and the measured symptom are in
+ * {@link #gatewaySecurityFilterChain} and in {@link ApiKeyAuthenticationFilter}. The short
+ * version: Spring Security 7's {@code SecurityContextHolderFilter} REPLACES the
+ * {@code SecurityContextHolder}'s supplier, so an authentication set before the chain
+ * begins is discarded the moment the chain begins.
+ *
+ * <p><strong>THE SERVLET-SPEC URL PATTERNS, AND WHY ONLY TWO SURVIVE.</strong> A
+ * {@code FilterRegistrationBean}'s URL pattern is a
  * {@code jakarta.servlet.FilterRegistration} pattern, which follows the SERVLET SPEC:
  * {@code /*} is the wildcard that matches any path under a prefix. Spring's Ant-style
  * {@code /**} is not the servlet spec's wildcard, and in a filter registration it is a
@@ -104,8 +112,15 @@ import org.springframework.web.servlet.config.annotation.WebMvcConfigurer;
  *
  * <p>So the constants below are in TWO forms, and the names say which is which:
  * {@link #API_PATH} is the Spring form (for {@code requestMatchers}) and
- * {@link #API_FILTER_PATTERN} is the servlet form (for {@code addUrlPatterns}). They must
- * agree, and a test asserts that they do — see {@code GatewayRoutePatternTest}.
+ * {@link #INTERNAL_FILTER_PATTERN} is the servlet form (for {@code addUrlPatterns}). They
+ * must agree, and a test asserts that they do — see {@code GatewayRoutePatternTest}.
+ *
+ * <p><strong>THE API-KEY AND JWT PATTERNS ARE NOW GONE, AND THE FILTERS THAT USED THEM
+ * CHECK THEIR OWN PATHS.</strong> A filter inside the Spring Security chain sees every
+ * request, so a servlet URL pattern cannot scope it. {@link ApiKeyAuthenticationFilter} now
+ * checks for {@code /api/v1/} itself, and {@link JwtAuthenticationFilter} already checked
+ * for {@code /dashboard/v1/} and {@code /verify/v1/}. Dead constants that no longer
+ * describe anything are worse than no constants at all.
  */
 @Configuration
 @EnableWebSecurity
@@ -133,24 +148,6 @@ public class GatewayConfiguration implements WebMvcConfigurer {
      * The internal service-to-service paths — SPRING pattern.
      */
     public static final String INTERNAL_PATH = "/internal/**";
-
-    /**
-     * The bank's server-to-server API — SERVLET pattern.
-     *
-     * <p>For {@code addUrlPatterns} on a {@code FilterRegistrationBean}. See the class
-     * javadoc for why this is a different syntax.
-     */
-    public static final String API_FILTER_PATTERN = "/api/v1/*";
-
-    /**
-     * The customer's hosted flow — SERVLET pattern.
-     */
-    public static final String VERIFY_FILTER_PATTERN = "/verify/v1/*";
-
-    /**
-     * The tenant admin console — SERVLET pattern.
-     */
-    public static final String DASHBOARD_FILTER_PATTERN = "/dashboard/v1/*";
 
     /**
      * The internal service-to-service paths — SERVLET pattern.
@@ -194,6 +191,8 @@ public class GatewayConfiguration implements WebMvcConfigurer {
 
     private final TenantContextInterceptor tenantContextInterceptor;
 
+    private final FrameAncestorsInterceptor frameAncestorsInterceptor;
+
     private final ApiKeyResolver apiKeyResolver;
 
     private final SessionTokenResolver sessionTokenResolver;
@@ -212,6 +211,7 @@ public class GatewayConfiguration implements WebMvcConfigurer {
 
     public GatewayConfiguration(
             TenantContextInterceptor tenantContextInterceptor,
+            FrameAncestorsInterceptor frameAncestorsInterceptor,
             ApiKeyResolver apiKeyResolver,
             SessionTokenResolver sessionTokenResolver,
             GatewayProperties gatewayProperties,
@@ -223,6 +223,7 @@ public class GatewayConfiguration implements WebMvcConfigurer {
             org.springframework.data.redis.core.StringRedisTemplate redisTemplate,
             UrlBasedCorsConfigurationSource corsConfigurationSource) {
         this.tenantContextInterceptor = tenantContextInterceptor;
+        this.frameAncestorsInterceptor = frameAncestorsInterceptor;
         this.apiKeyResolver = apiKeyResolver;
         this.sessionTokenResolver = sessionTokenResolver;
         this.gatewayProperties = gatewayProperties;
@@ -253,7 +254,27 @@ public class GatewayConfiguration implements WebMvcConfigurer {
     @Override
     public void addInterceptors(InterceptorRegistry registry) {
         registry.addInterceptor(tenantContextInterceptor);
+        registry.addInterceptor(frameAncestorsInterceptor);
     }
+
+    // -------------------------------------------------------------------------
+    //  The CSP interceptor — the per-tenant frame-ancestors
+    // -------------------------------------------------------------------------
+
+    /*
+     * The CSP interceptor and its resolver are NOT declared here.
+     *
+     * They used to be, and the context would not start. Declaring a bean here that this
+     * class's own constructor depends on is a CYCLE: to build the interceptor Spring must
+     * build this configuration class, and to build this configuration class Spring must
+     * build the interceptor.
+     *
+     * The measured failure was a BeanCurrentlyInCreationException naming only
+     * 'gatewayConfiguration' — which does not, on its own, say where the cycle closes.
+     *
+     * They live in {@link FrameAncestorsConfiguration} now, which PRODUCES them while this
+     * class CONSUMES them. The bean names are unchanged, so every qualifier still resolves.
+     */
 
     // -------------------------------------------------------------------------
     //  The security chain — which requests are permitted at all
@@ -290,6 +311,45 @@ public class GatewayConfiguration implements WebMvcConfigurer {
      * token, and {@code /internal/**} wants neither.
      *
      * <p>The filters are the enforcement point, and they are registered by path.
+     *
+     * <p><strong>WHY THE AUTHENTICATION FILTERS ARE INSIDE THIS CHAIN AND NOT REGISTERED
+     * AS SERVLET FILTERS.</strong> This is the single most important correction in this
+     * class, and it was found by RUNNING the service — every unit and integration test
+     * passed while the feature was silently dead.
+     *
+     * <p>Registered outside the chain, as a servlet {@code FilterRegistrationBean}, the API
+     * key filter set the {@code SecurityContextHolder}'s authentication correctly — and
+     * Spring Security then threw it away. The chain's own {@code SecurityContextHolderFilter}
+     * calls {@code setDeferredContext(...)}, and in Spring Security 7 that REPLACES the
+     * ThreadLocal's supplier rather than merging into it:
+     *
+     * <pre>
+     *   public void setDeferredContext(Supplier&lt;SecurityContext&gt; deferredContext) {
+     *       contextHolder.set(notNullDeferredContext);   // &lt;-- replaces, not merges
+     *   }
+     * </pre>
+     *
+     * <p>So the tenant was gone by the time anything downstream asked for it. The measured
+     * symptom was {@code AnonymousAuthenticationToken} in place of the tenant's
+     * {@code TenantIdentity}, which meant the per-tenant CSP header (task 4.9) resolved no
+     * tenant on every request and every response carried the strict default policy — the
+     * bank's portal could not frame the hosted flow, silently, on every single response.
+     *
+     * <p>Reordering does not fix it: {@code setDeferredContext} replaces the supplier
+     * whether it runs before or after. The filter has to run INSIDE the chain.
+     *
+     * <p><strong>WHERE IN THE CHAIN.</strong> After {@code SecurityContextHolderFilter}, so
+     * that the context the filter writes into is the one the chain is using; and before
+     * {@code AnonymousAuthenticationFilter}, so that a request the filter authenticated is
+     * not re-labelled anonymous. {@code addFilterBefore} with
+     * {@code AnonymousAuthenticationFilter.class} gives exactly that, and the reference class
+     * is a Spring Security type — so if Spring Security renames it, the context fails to
+     * start with a clear message rather than silently changing the order.
+     *
+     * <p><strong>WHY THE PATH SCOPING MOVED INTO THE FILTERS.</strong> A servlet URL pattern
+     * cannot be used inside the chain — the chain sees every request. So each filter now
+     * checks the path itself. The API key filter checks for {@code /api/v1/}; the JWT filter
+     * already checked for {@code /dashboard/v1/} and {@code /verify/v1/} before this change.
      *
      * <p><strong>WHY CSRF STAYS DISABLED.</strong> The API authenticates with a header, never
      * a cookie. A cross-site request cannot make a browser attach a header the attacker's
@@ -329,6 +389,33 @@ public class GatewayConfiguration implements WebMvcConfigurer {
                         .accessDeniedHandler((request, response, exception) ->
                                 writeSecurityError(response, 403, "auth.forbidden",
                                         "You are not allowed to perform this action.")));
+
+        // ---------------------------------------------------------------------------
+        //  The authentication filters, INSIDE the chain.
+        //
+        //  See the class javadoc for why they cannot be servlet filters registered
+        //  outside it. The short version: Spring Security's SecurityContextHolderFilter
+        //  REPLACES the SecurityContextHolder's supplier, so an authentication set
+        //  before the chain begins is discarded when the chain begins.
+        //
+        //  `addFilterBefore(..., AnonymousAuthenticationFilter.class)` puts both of
+        //  them after SecurityContextHolderFilter — which has installed the context
+        //  they write into — and before the filter that would otherwise label an
+        //  authenticated request as anonymous.
+        //
+        //  The relative order of the two matters: the API key filter authenticates the
+        //  bank's calls and the JWT filter authenticates the dashboard and the hosted
+        //  flow. They cover disjoint paths, so they cannot both match one request —
+        //  but the API key filter goes first so that a request carrying BOTH
+        //  credentials is refused by the API key check rather than silently accepted
+        //  by whichever ran last.
+        // ---------------------------------------------------------------------------
+        http.addFilterBefore(
+                apiKeyAuthenticationFilter(),
+                org.springframework.security.web.authentication.AnonymousAuthenticationFilter.class);
+        http.addFilterBefore(
+                jwtAuthenticationFilter(),
+                org.springframework.security.web.authentication.AnonymousAuthenticationFilter.class);
 
         return http.build();
     }
@@ -414,40 +501,34 @@ public class GatewayConfiguration implements WebMvcConfigurer {
     /**
      * The API key filter.
      *
-     * <p><strong>ORDER 4 — AND IT IS PATH-BOUND.</strong> The registration's URL pattern is
-     * the mechanism that makes this filter apply to the bank's API and nowhere else. A
-     * filter that could not see the path could not know which credential to demand.
+     * <p><strong>NOT A SERVLET FILTER REGISTRATION ANY MORE.</strong> It used to be one,
+     * with {@code addUrlPatterns(API_FILTER_PATTERN)}. It is now registered inside the
+     * Spring Security chain — see {@link #gatewaySecurityFilterChain} for why, and
+     * {@link ApiKeyAuthenticationFilter} for the mechanism.
+     *
+     * <p>What moved with it is the PATH SCOPING. The URL pattern was what kept the filter
+     * off the other routes; a filter inside the chain sees every request, so the filter
+     * now checks the path itself.
      */
-    @Bean
-    public org.springframework.boot.web.servlet.FilterRegistrationBean<ApiKeyAuthenticationFilter>
-            apiKeyFilterRegistration() {
-        var registration = new org.springframework.boot.web.servlet.FilterRegistrationBean<>(
-                new ApiKeyAuthenticationFilter(apiKeyResolver, gatewayProperties));
-        registration.addUrlPatterns(API_FILTER_PATTERN);
-        registration.setOrder(Ordered.HIGHEST_PRECEDENCE + 40);
-        return registration;
+    private ApiKeyAuthenticationFilter apiKeyAuthenticationFilter() {
+        return new ApiKeyAuthenticationFilter(apiKeyResolver, gatewayProperties);
     }
 
     /**
      * The JWT / session-token filter.
      *
-     * <p><strong>ORDER 5 — AND IT IS PATH-BOUND TO THE TWO ROUTES THAT USE A TOKEN.</strong>
+     * <p><strong>NOT A SERVLET FILTER REGISTRATION ANYMORE.</strong> Registered inside the
+     * Spring Security chain, for the same reason as the API key filter.
      *
-     * <p>The filter itself decides which credential to demand by looking at the path:
-     * {@code /dashboard/v1/**} demands a staff JWT and {@code /verify/v1/**} demands a
-     * customer session token. Registering it for both is deliberate — the filter needs to
+     * <p>This filter always did its own path check — {@code /dashboard/v1/**} demands a
+     * staff JWT and {@code /verify/v1/**} demands a customer session token. Registering it
+     * for both was deliberate even when it was a servlet registration: the filter needs to
      * see a staff JWT presented to a verify route in order to REFUSE it, which is
      * requirement #1 of task 4.6.
      */
-    @Bean
-    public org.springframework.boot.web.servlet.FilterRegistrationBean<JwtAuthenticationFilter>
-            jwtFilterRegistration() {
-        var registration = new org.springframework.boot.web.servlet.FilterRegistrationBean<>(
-                new JwtAuthenticationFilter(jwtProperties, gatewayProperties,
-                        authJdbcTemplate, sessionJdbcTemplate, sessionTokenResolver));
-        registration.addUrlPatterns(DASHBOARD_FILTER_PATTERN, VERIFY_FILTER_PATTERN);
-        registration.setOrder(Ordered.HIGHEST_PRECEDENCE + 50);
-        return registration;
+    private JwtAuthenticationFilter jwtAuthenticationFilter() {
+        return new JwtAuthenticationFilter(jwtProperties, gatewayProperties,
+                authJdbcTemplate, sessionJdbcTemplate, sessionTokenResolver);
     }
 
     /**
