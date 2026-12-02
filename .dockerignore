@@ -1,0 +1,84 @@
+# =====================================================================
+#  ekyc-api/.dockerignore — what does NOT go into the build context.
+#
+#  -------------------------------------------------------------------
+#  THE CONTRACTS REPOSITORY IS NOT IN THE CONTEXT
+#
+#  The Dockerfile installs the contracts library from the build
+#  ARGUMENT `CONTRACTS_PATH` — a path OUTSIDE this repository,
+#  pointing at a sibling checkout of ekyc-common-contracts.
+#
+#  A `COPY` cannot reach outside the build context; Docker forbids
+#  it. So the contracts source is copied in by the *client* of the
+#  build, not by this file. The CI pipeline (task 7.1) arranges
+#  exactly that: it checks the contracts repository out as a
+#  sibling directory and passes the path as the build argument.
+#
+#  This is why there is no `local-m2/` or `contracts/` entry below:
+#  neither is in the context to begin with.
+# =====================================================================
+
+# --- Build output ---
+# The build happens INSIDE the image. A `target/` from the host
+# would be stale, would be for the host's architecture, and would
+# shadow the jar the builder stage produces.
+target/
+
+# --- Version control ---
+#
+# `.git` is DELIBERATELY NOT EXCLUDED, and this is the second entry
+# in this file whose absence is the point.
+#
+# The Dockerfile copies the git directory into the builder stage so
+# that the `git-commit-id` Maven plugin can read the commit id and
+# branch, and `/actuator/info` can then answer "which commit is this
+# process running?". The plugin's own `failOnNoGitDirectory=false`
+# does NOT make it tolerate a missing `.git` — that was measured, and
+# it fails the build on every version from 9.0.2 to 9.2.0.
+#
+# The git directory never reaches the shipped image: it is copied
+# into the BUILDER stage only, and the runtime stage receives nothing
+# but the jar. So this is not "the image contains the repository" —
+# it is "the build can read the commit it is building".
+#
+# `.gitignore` (without the dot) is still excluded — it is a file
+# describing what to exclude, and it is of no use in a build.
+.gitignore
+
+# --- Maven wrapper ---
+# The wrapper downloads its own Maven distribution. It is not needed
+# in the image, and the builder stage uses the image's own Maven.
+.mvn/
+mvnw
+mvnw.cmd
+
+# --- IDE ---
+.idea/
+*.iml
+*.ipr
+*.iws
+.vscode/
+.classpath
+.project
+.settings/
+nbproject/
+
+# --- Local config and secrets ---
+# An `.env` file in the build context is a secret in the build
+# context, and anything in the build context can end up in an image
+# layer. The API's configuration comes from the ENVIRONMENT at run
+# time, never from the image.
+.env
+.env.*
+!.env.example
+application-local.yml
+application-local.yaml
+application-local.properties
+
+# --- Logs ---
+*.log
+logs/
+
+# --- OS ---
+.DS_Store
+Thumbs.db

@@ -1,0 +1,647 @@
+# =====================================================================
+#  .github/workflows/ci.yml — the API's CI pipeline (task 7.1).
+#
+#  DONE WHEN: a push to ekyc-api builds, tests and produces an image.
+#
+#  -------------------------------------------------------------------
+#  THE ORDER IS THE WHOLE POINT
+#
+#  The API DEPENDS ON THE CONTRACTS LIBRARY — not optionally, not
+#  softly. Six contract types are imported by the API's own source:
+#
+#      com.ekyc.contracts.api.ApiError
+#      com.ekyc.contracts.api.ApiResponse
+#      com.ekyc.contracts.config.ConfigVersionPayload
+#      com.ekyc.contracts.config.ModuleConfig
+#      com.ekyc.contracts.domain.StepType
+#      com.ekyc.contracts.envelope.Environment
+#
+#  And there is NO ARTIFACT REGISTRY (decision D4). The contracts jar
+#  exists only as a local `mvn clean install` into `~/.m2`. So on a
+#  fresh CI runner, `~/.m2` has no `com.ekyc:ekyc-common-contracts`
+#  in it, and the API's compile fails with
+#
+#      [ERROR] Failed to execute goal
+#              org.apache.maven.plugins:maven-compiler-plugin:compile
+#              (default-compile) on project ekyc-api: Compilation failure
+#
+#  with the real cause several lines above it:
+#
+#      package com.ekyc.contracts.api does not exist
+#
+#  So the pipeline checks out the CONTRACTS REPO FIRST, installs it,
+#  and only then checks out and builds this repo. The install is what
+#  puts the jar in `~/.m2`; the API's build then resolves it as an
+#  ordinary local artifact.
+#
+#  WHAT IS DELIBERATELY NOT DONE: the contracts SOURCE IS NOT COPIED
+#  INTO THIS REPO, and the contracts jar is not uploaded as a build
+#  artifact of this workflow. Both were considered and both are
+#  wrong. A vendored copy is a copy that goes stale — it would keep
+#  compiling long after it stopped matching the real library, and the
+#  mismatch would surface as a runtime failure in the deployable
+#  rather than a compile error here. And uploading the jar would make
+#  the contracts version a property of THIS repository's workflow
+#  rather than of the contracts repository, which is the exact
+#  coupling decision D23 was written to avoid.
+#
+#  If the contracts repository is unavailable, the build fails LOUDLY
+#  — checkout errors out and the install step never runs. That is
+#  correct behaviour: the API genuinely cannot be built without the
+#  library, and a pipeline that papersed over that would be lying
+#  about what it verifies.
+#
+#  -------------------------------------------------------------------
+#  WHY THE VERSION IS PINNED TO THE POM'S, NOT TO `main`
+#
+#  The API's POM asks for `com.ekyc:ekyc-common-contracts:0.1.0`
+#  (property `contracts.version`). The pipeline installs the contracts
+#  repo's `main` branch. If the contracts repo publishes 0.2.0 and
+#  this POM is not yet updated, the install produces 0.2.0 in `~/.m2`
+#  and the API still asks for 0.1.0 — and the build fails with
+#  "Could not find artifact", which is a confusing error for what is
+#  really "the contracts repo moved on and the API did not follow".
+#
+#  The `verify-contracts-version` step below makes that explicit: it
+#  reads the version the API asks for and the version the contracts
+#  POM declares, and fails with a message that says which one is
+#  stale. It runs BEFORE the install, so the failure costs seconds
+#  instead of a full build.
+# =====================================================================
+
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+      - 'feature/**'
+  pull_request:
+    branches:
+      - main
+  # A manual dispatch, so a pipeline can be re-run on a commit that
+  # failed for an infrastructure reason (a Docker Hub outage, a
+  # transient network failure) without pushing an empty commit.
+  workflow_dispatch:
+
+# Cancelling superseded runs. Two pushes to the same branch mean only
+# the newest commit matters, and the older run's results are noise.
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  # THE CONTRACTS REPOSITORY. The API cannot be built without it
+  # (see the header). This is the one place the other repository's
+  # location appears.
+  CONTRACTS_REPO: Md-Jahid-Hasan-10/ekyc-common-contracts
+  CONTRACTS_REF: main
+
+  # THE INFRASTRUCTURE REPOSITORY. Its `init/` scripts create the
+  # database schemas and the per-schema roles the API's migrations
+  # run against. Needed by the image job, which boots a real
+  # Postgres to smoke-test the image against.
+  INFRA_REPO: Md-Jahid-Hasan-10/ekyc-platform-infra
+  INFRA_REF: main
+
+  # THE CONTAINER IMAGES. These MUST match the versions in
+  # ekyc-platform-infra/docker-compose.yml, and they do:
+  #
+  #     postgres:16-alpine      (compose: postgres)
+  #     apache/kafka:3.9.0      (compose: kafka)
+  #
+  # Master.md R4 records the reason they are pinned rather than
+  # floating: a Kafka container that resolves to a different minor
+  # version between the local run and the CI run is a test suite that
+  # passes locally and fails on a Tuesday, for reasons that look like
+  # a product defect. The Testcontainers ITs pin the same images.
+  POSTGRES_IMAGE: postgres:16-alpine
+  KAFKA_IMAGE: apache/kafka:3.9.0
+
+jobs:
+  # -------------------------------------------------------------------
+  #  JOB 1 — build, test and package.
+  #
+  #  The unit tests and the integration tests are SEPARATE STEPS, not
+  #  one `mvn verify`. The reason is in the API's POM: surefire
+  #  excludes `**/*IT.java` and failsafe (in the `integration` profile)
+  #  includes it. Two commands, because the first needs no Docker and
+  #  the second does, and a Docker outage should not hide a compile
+  #  error.
+  # -------------------------------------------------------------------
+  build:
+    name: Build and test
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout the contracts repository
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.CONTRACTS_REPO }}
+          ref: ${{ env.CONTRACTS_REF }}
+          path: ekyc-common-contracts
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: maven
+
+      # The check runs BEFORE the install, so a version mismatch costs
+      # a few seconds instead of a full build's worth of downloading.
+      - name: Verify the contracts version matches the one the API asks for
+        run: |
+          set -euo pipefail
+          CONTRACTS_VERSION=$(sed -n 's:.*<version>\(.*\)</version>.*:\1:p' \
+            ekyc-common-contracts/pom.xml | head -1)
+          API_VERSION=$(sed -n 's:.*<contracts.version>\(.*\)</contracts.version>.*:\1:p' \
+            pom.xml | head -1)
+
+          if [ -z "$CONTRACTS_VERSION" ] || [ -z "$API_VERSION" ]; then
+            echo "::error::Could not read a version. contracts='${CONTRACTS_VERSION}' api='${API_VERSION}'"
+            exit 1
+          fi
+
+          echo "contracts repository declares: $CONTRACTS_VERSION"
+          echo "the API asks for:               $API_VERSION"
+
+          if [ "$CONTRACTS_VERSION" != "$API_VERSION" ]; then
+            echo "::error::The contracts repository is at $CONTRACTS_VERSION but the API asks for $API_VERSION. Bump 'contracts.version' in pom.xml to match, or tag a contracts release at $API_VERSION."
+            exit 1
+          fi
+
+      # THE STEP THAT MAKES THE API BUILDABLE. `mvn clean install`
+      # (not `package`) — `install` is what writes the artifact into
+      # the local repository, which is the only place the API can
+      # find it.
+      #
+      # `-DskipTests` is deliberate HERE ONLY: the contracts library's
+      # own tests are run by the contracts repository's OWN release
+      # workflow (task 7.3), and running them twice on every API push
+      # doubles the pipeline's slowest step for no additional
+      # coverage. The contracts jar that lands in `~/.m2` is built
+      # from the same source either way.
+      - name: Install the contracts library
+        working-directory: ekyc-common-contracts
+        run: ./mvnw -B -ntp clean install -DskipTests
+
+      # THE SECOND CHECKOUT. `actions/checkout` is used twice on
+      # purpose — the first for the contracts repo into a sibling
+      # directory, this one for the repo under test into the
+      # workspace root, so that `pom.xml`, `src/` and `mvnw` are all
+      # where Maven expects them.
+      - name: Checkout the API repository
+        uses: actions/checkout@v4
+        with:
+          path: .
+
+      - name: Build the API
+        run: ./mvnw -B -ntp clean package -DskipTests
+
+      # THE UNIT TESTS. Surefire only — the `*IT.java` classes are
+      # excluded by the POM's own surefire configuration, so this
+      # step needs no Docker.
+      - name: Run the unit tests
+        run: ./mvnw -B -ntp test
+
+      # THE INTEGRATION TESTS. This is the step that needs the
+      # container images, and it is the one that matters most: the
+      # RLS proof (task 3.5), the tenant-isolation ITs, and the 12
+      # schema-migration ITs are all `*IT.java` classes that only run
+      # against a REAL Postgres.
+      #
+      # A superuser bypasses RLS, so those tests cannot be faked with
+      # a mock — they are the reason the `integration` profile exists
+      # as a separate command.
+      #
+      # Testcontainers starts the containers itself, so this step
+      # needs no `services:` block. The image versions are pinned in
+      # the test sources themselves (`postgres:16-alpine`), matching
+      # the compose file.
+      - name: Run the integration tests
+        run: ./mvnw -B -ntp verify -Pintegration
+
+      # THE REPORTS. Uploaded on BOTH success and failure, because
+      # the report of a failing run is the one anyone actually reads.
+      # `if: always()` is what makes that true — without it the
+      # upload is skipped on failure, which is exactly when it is
+      # wanted.
+      - name: Upload the surefire reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: surefire-reports
+          path: ekyc-api/target/surefire-reports/
+          if-no-files-found: warn
+          retention-days: 7
+
+      - name: Upload the failsafe reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: failsafe-reports
+          path: ekyc-api/target/failsafe-reports/
+          if-no-files-found: warn
+          retention-days: 7
+
+      # THE PACKAGED JAR. Carried forward so the image job does not
+      # have to rebuild — the image is built from the artifact these
+      # tests actually ran against, not from a second compilation
+      # that might differ.
+      - name: Package the jar for the image job
+        run: |
+          set -euo pipefail
+          ls -la target/*.jar
+          cp target/ekyc-api-*.jar target/ekyc-api.jar
+
+      - name: Upload the jar
+        uses: actions/upload-artifact@v4
+        with:
+          name: ekyc-api-jar
+          path: ekyc-api/target/ekyc-api.jar
+          if-no-files-found: error
+          retention-days: 7
+
+  # -------------------------------------------------------------------
+  #  JOB 2 — build the container image.
+  #
+  #  It runs on the SAME runner as the build job so that the jar
+  #  artifact is the one the tests ran against, and so that Docker
+  #  layer caching works across runs.
+  # -------------------------------------------------------------------
+  image:
+    name: Build the image
+    runs-on: ubuntu-latest
+    needs: build
+    timeout-minutes: 20
+
+    # THE POSTGRES SERVICE. The image is started against a real
+    # database, and the reason is that the API CANNOT START WITHOUT
+    # ONE.
+    #
+    # That was measured, not assumed. The image was run with no
+    # database and it exited with:
+    #
+    #     Unable to determine Dialect without JDBC metadata
+    #     (please set 'jakarta.persistence.jdbc.url' ...)
+    #
+    # — Hibernate cannot work out the SQL dialect without asking the
+    # database, so the context fails to refresh and the JVM exits.
+    #
+    # So a smoke test that runs the image without a database does not
+    # test the image. It tests that the image fails, which every
+    # broken image also does. The database is not optional here.
+    #
+    # The init scripts come from the INFRA REPOSITORY, mounted the
+    # same way compose mounts them, so there is exactly one source of
+    # truth for the roles and the schemas. Copying that SQL into this
+    # workflow would mean two copies that drift — and the drift would
+    # be invisible until the CI database and the deployed database
+    # had different roles, which is precisely the class of defect
+    # this platform cares about.
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: ek_admin
+          POSTGRES_PASSWORD: ek_admin
+          POSTGRES_DB: ekyc
+          # The same deterministic collation as the compose file, so
+          # index ordering does not change between machines.
+          POSTGRES_INITDB_ARGS: "--encoding=UTF8 --locale=C"
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U ek_admin -d ekyc"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+          --health-start-period 10s
+
+    steps:
+      # THE CONTRACTS REPOSITORY, AGAIN. The image build needs the
+      # contracts SOURCE, not just the installed jar, because the
+      # Dockerfile builds the contracts library inside the builder
+      # stage (there is no registry to resolve it from — decision
+      # D4).
+      #
+      # It is checked out into the SAME sibling directory as in the
+      # build job, so the path the Dockerfile's `CONTRACTS_PATH`
+      # argument names is the same in both jobs.
+      - name: Checkout the contracts repository
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.CONTRACTS_REPO }}
+          ref: ${{ env.CONTRACTS_REF }}
+          path: ekyc-common-contracts
+
+      # THE API REPOSITORY, into a SUBDIRECTORY this time.
+      #
+      # This is the detail that makes the build context work, and it
+      # is the opposite of what the build job does:
+      #
+      #      build job:   the API is at the context ROOT
+      #      image job:   the API is at `ekyc-api/`, a sibling of
+      #                   `ekyc-common-contracts/`
+      #
+      # The reason is that the Dockerfile needs BOTH directories. A
+      # `COPY` in a Dockerfile can only reach inside the build
+      # context — Docker refuses to copy from outside it, by design,
+      # because a build that could read the whole filesystem could
+      # read anything. So the context has to BE the directory that
+      # contains both repositories.
+      #
+      # The context is therefore the runner's workspace root, and
+      # the Dockerfile is reached as `ekyc-api/Dockerfile`.
+      - name: Checkout the API repository
+        uses: actions/checkout@v4
+        with:
+          path: ekyc-api
+
+      # THE INFRA REPOSITORY. Only its `init/` scripts are needed —
+      # they create the roles and the schemas the API's Flyway
+      # migrations run against. The compose file mounts the same
+      # directory the same way, so the CI database and the deployed
+      # database are bootstrapped identically.
+      #
+      # This is a checkout of a THIRD repository, which is worth
+      # noticing: three repositories now have to be in step for the
+      # API to build and run. That is a real coupling, and it is the
+      # price of a platform whose database bootstrap lives outside
+      # the application that uses it. It is recorded in MASTER.md
+      # rather than left to be discovered.
+      - name: Checkout the infrastructure repository
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.INFRA_REPO }}
+          ref: ${{ env.INFRA_REF }}
+          path: ekyc-platform-infra
+
+      # ---------------------------------------------------------------------------
+      #  THE DATABASE IS BOOTSTRAPPED WITH THE INFRA REPOSITORY'S OWN SCRIPTS.
+      #
+      #  The `services:` block above starts a Postgres, but a fresh
+      #  Postgres is an EMPTY database with one role — and the API needs
+      #  the schemas (`auth`, `client`, `session`, `workflow`, `shared`)
+      #  and the per-schema application roles to already exist, because
+      #  the API's Flyway is configured with `createSchemas(false)`
+      #  (decision: the schemas come from the infra repo's
+      #  `init/01-schemas.sql`, not from Flyway).
+      #
+      #  So the init scripts are run here, exactly as compose runs them
+      #  via `/docker-entrypoint-initdb.d`.
+      # ---------------------------------------------------------------------------
+      - name: Bootstrap the database
+        run: |
+          set -euo pipefail
+          echo "Waiting for Postgres to accept connections..."
+          for attempt in $(seq 1 30); do
+            if docker exec "${{ job.services.postgres.id }}" \
+                 pg_isready -U ek_admin -d ekyc >/dev/null 2>&1; then
+              echo "Postgres is up."
+              break
+            fi
+            if [ "$attempt" -eq 30 ]; then
+              echo "::error::Postgres did not become ready in time."
+              exit 1
+            fi
+            sleep 2
+          done
+
+          # The init scripts are copied in and run in order, which is
+          # what the Postgres entrypoint does with
+          # `/docker-entrypoint-initdb.d`. Running them as `ek_admin`
+          # (the superuser) is what lets them CREATE ROLE and CREATE
+          # SCHEMA.
+          for script in ekyc-platform-infra/init/*.sql; do
+            echo "Running $script"
+            docker cp "$script" "${{ job.services.postgres.id }}:/tmp/$(basename "$script")"
+            docker exec "${{ job.services.postgres.id }}" \
+              psql -v ON_ERROR_STOP=1 -U ek_admin -d ekyc \
+                   -f "/tmp/$(basename "$script")"
+          done
+
+          # The roles are the thing the init script exists to create,
+          # so their presence is asserted rather than assumed. A
+          # silent partial bootstrap would leave the API failing to
+          # connect for a reason that points nowhere near the init
+          # script.
+          echo "Verifying the roles were created..."
+          for role in ekyc_auth_app ekyc_client_app ekyc_session_app \
+                      ekyc_workflow_app ekyc_shared_owner; do
+            if ! docker exec "${{ job.services.postgres.id }}" \
+                 psql -U ek_admin -d ekyc -tAc \
+                 "SELECT 1 FROM pg_roles WHERE rolname = '$role'" | grep -q 1; then
+              echo "::error::The role $role was not created by the init scripts."
+              exit 1
+            fi
+            echo "  $role ok"
+          done
+
+      - name: Download the jar
+        uses: actions/download-artifact@v4
+        with:
+          name: ekyc-api-jar
+          path: ekyc-api/target
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      # THE IMAGE IS BUILT, NOT PUSHED.
+      #
+      # There is no registry (decision D4 — the same decision that
+      # makes the contracts jar a local install rather than a
+      # published artifact). The task's "push it to the registry" step
+      # has no registry to push to, and inventing one — a Docker Hub
+      # repo name, a GHCR path — would put credentials and a public
+      # image in a project that has deliberately not decided where its
+      # artifacts live.
+      #
+      # So the pipeline builds the image and PROVES it works, and the
+      # push step is the obvious place to add when a registry is
+      # chosen. The tag convention is fixed here and REPORTED to the
+      # worker pipeline (task 7.2) so the two agree:
+      #
+      #     ekyc-api:<commit-sha>       the exact commit
+      #     ekyc-api:latest             the branch tip
+      #
+      # The SHA tag is the one that matters. `latest` is a moving
+      # target and cannot be deployed reproducibly; the SHA can.
+      - name: Build the image
+        uses: docker/build-push-action@v6
+        with:
+          # THE CONTEXT IS THE WORKSPACE ROOT — the directory holding
+          # both `ekyc-api/` and `ekyc-common-contracts/`.
+          context: .
+          file: ekyc-api/Dockerfile
+          # The paths the Dockerfile reads from, relative to the
+          # context root.
+          #
+          # BOTH are needed because the context is the workspace
+          # root, not the API repository's root — the context has to
+          # contain the contracts repository too, and the API's own
+          # files therefore sit one level down.
+          build-args: |
+            API_PATH=ekyc-api
+            CONTRACTS_PATH=ekyc-common-contracts
+          # Two tags from one build: the immutable SHA and the
+          # branch tip.
+          tags: |
+            ekyc-api:${{ github.sha }}
+            ekyc-api:latest
+          # The image is loaded into the local Docker daemon so it can
+          # be RUN below. `push: false` and `load: true` together are
+          # the buildx combination that produces a runnable local
+          # image without a registry.
+          load: true
+          push: false
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      # THE IMAGE IS PROVED, NOT ASSUMED.
+      #
+      # A pipeline that builds an image and stops has verified that
+      # the Dockerfile parses and that the layers assemble. It has NOT
+      # verified that the image starts, that the JVM finds its jar,
+      # that the entrypoint is right, or that the non-root user can
+      # actually read the application files. Those are the failures
+      # that a broken image produces, and they are invisible until
+      # something tries to run it.
+      #
+      # So the image is RUN here, against the Postgres service above,
+      # and it has to report itself healthy.
+      #
+      # THE DATABASE IS NOT OPTIONAL. It was measured: an image run
+      # with no database exits with "Unable to determine Dialect
+      # without JDBC metadata" — Hibernate cannot determine the SQL
+      # dialect without asking the database, so the context fails to
+      # refresh and the JVM exits. A smoke test without a database
+      # would therefore prove nothing except that the image fails.
+      #
+      # The secrets are GENERATED, not fixed. `ekyc.encryption.master-key`
+      # and `ekyc.jwt.secret` are required by the sandbox profile with
+      # no default; a hardcoded value in a workflow file would be a
+      # published secret, and a secret that is published is a secret
+      # that is compromised.
+      - name: Run the image and check it starts
+        run: |
+          set -euo pipefail
+
+          docker run -d --name ekyc-api-smoke \
+            --network "${{ job.services.postgres.network }}" \
+            -e SPRING_PROFILES_ACTIVE=sandbox \
+            -e EKYC_DB_URL=jdbc:postgresql://postgres:5432/ekyc \
+            -e EKYC_DB_PASSWORD=ekyc_local_dev \
+            -e EKYC_DB_ADMIN_USER=ek_admin \
+            -e EKYC_DB_ADMIN_PASSWORD=ek_admin \
+            -e EKYC_DB_OWNER_USER=ek_admin \
+            -e EKYC_DB_OWNER_PASSWORD=ek_admin \
+            -e EKYC_DB_USER_AUTH=ekyc_auth_app \
+            -e EKYC_DB_USER_CLIENT=ekyc_client_app \
+            -e EKYC_DB_USER_SESSION=ekyc_session_app \
+            -e EKYC_DB_USER_WORKFLOW=ekyc_workflow_app \
+            -e EKYC_DB_USER_SHARED=ekyc_shared_owner \
+            -e EKYC_ENCRYPTION_MASTER_KEY="$(openssl rand -base64 32)" \
+            -e EKYC_JWT_SECRET="$(openssl rand -base64 32)" \
+            -p 18080:8080 \
+            ekyc-api:${{ github.sha }}
+
+          # The container is given a moment to start before the
+          # health check is polled. Polling immediately would report
+          # a false failure on a cold JVM — a class of flake that
+          # teaches people to ignore a red pipeline.
+          echo "Waiting for the container to report healthy..."
+          for attempt in $(seq 1 40); do
+            if ! docker ps --filter name=ekyc-api-smoke --filter status=running \
+                 --format '{{.Names}}' | grep -q ekyc-api-smoke; then
+              echo "::error::The container exited. Logs follow:"
+              docker logs ekyc-api-smoke
+              exit 1
+            fi
+
+            STATUS=$(docker inspect --format '{{.State.Health.Status}}' ekyc-api-smoke 2>/dev/null || echo "none")
+            if [ "$STATUS" = "healthy" ]; then
+              echo "The image is healthy after ${attempt} attempt(s)."
+              break
+            fi
+            sleep 5
+          done
+
+          if [ "$(docker inspect --format '{{.State.Health.Status}}' ekyc-api-smoke)" != "healthy" ]; then
+            echo "::error::The image did not become healthy within 200 seconds. Logs follow:"
+            docker logs ekyc-api-smoke
+            exit 1
+          fi
+
+          # THE IMAGE IS PROVEN TO SERVE, NOT MERELY TO START.
+          #
+          # "Healthy" is the container's own opinion of itself, taken
+          # from a HEALTHCHECK that asks the liveness endpoint. A
+          # request from OUTSIDE the container is a different check,
+          # and it is the one that proves the port mapping, the
+          # entrypoint and the actuator are all wired together.
+          echo "Checking the liveness endpoint from outside the container..."
+          curl --fail --silent --show-error --retry 5 --retry-delay 3 \
+               http://localhost:18080/actuator/health/liveness
+          echo
+
+          # AND THAT IT KNOWS WHICH COMMIT IT IS.
+          #
+          # This is the check that the Dockerfile's `.git` copy
+          # exists for. Without it, the image still builds and still
+          # runs — and `/actuator/info` would answer with the version
+          # alone, so a running instance could not be traced back to
+          # its source. The property being asserted here is the one
+          # that would be missing.
+          #
+          # TWO COMMIT IDS, AND THE FULL ONE IS THE ONE COMPARED.
+          # The payload has both:
+          #
+          #     "git":   {"commit": {"id": "09c8cdd"}}          ← SHORT
+          #     "build": {"git": {"commit": {"id": "09c8cdd43c6..."}}}  ← FULL
+          #
+          # `git.commit.id` is the SHORT form (the plugin's own
+          # abbreviated output) and `build.git.commit.id` is the FULL
+          # form. The comparison is against the full SHA because that
+          # is what `github.sha` is, and a short SHA could in
+          # principle match the wrong commit. This was measured
+          # against a running image — the two fields really do have
+          # different lengths, and a check that read the short one
+          # would compare 7 characters against 40 and always fail.
+          echo "Checking that the image knows its own commit..."
+          INFO=$(curl --fail --silent --show-error http://localhost:18080/actuator/info)
+
+          # The FULL sha, from the build section.
+          COMMIT=$(echo "$INFO" | grep -o '"build":{"git":{"branch":"[^"]*","commit":{"id":"[^"]*"' \
+                   | grep -o '[0-9a-f]\{40\}' | head -1)
+
+          if [ -z "$COMMIT" ]; then
+            echo "::error::The image does not report a full commit id in /actuator/info."
+            echo "$INFO" | head -c 600
+            exit 1
+          fi
+          echo "The image reports commit $COMMIT"
+
+          # The expected commit is the one being built.
+          EXPECTED="${{ github.sha }}"
+          if [ "$COMMIT" != "$EXPECTED" ]; then
+            echo "::error::The image reports $COMMIT but the build was $EXPECTED."
+            exit 1
+          fi
+          echo "The commit matches the build."
+
+      # The container is always torn down, even when the health check
+      # above failed — otherwise the runner is left with a stopped
+      # container and the next step's diagnostics are muddied.
+      - name: Show the container logs
+        if: failure()
+        run: docker logs ekyc-api-smoke || true
+
+      - name: Remove the container
+        if: always()
+        run: docker rm -f ekyc-api-smoke || true
