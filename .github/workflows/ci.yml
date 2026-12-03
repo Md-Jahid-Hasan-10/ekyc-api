@@ -138,6 +138,50 @@ jobs:
     timeout-minutes: 30
 
     steps:
+      # -------------------------------------------------------------------
+      #  THE ORDER OF THE TWO CHECKOUTS IS LOAD-BEARING, AND IT WAS WRONG.
+      #
+      #  `actions/checkout` has a `clean` input that DEFAULTS TO TRUE, and
+      #  it cleans by running `git clean -ffdx` — which removes UNTRACKED
+      #  files in the checkout's target path.
+      #
+      #  When the API is checked out with `path: .`, the target path is
+      #  the WORKSPACE ROOT. So the cleanup removes everything in the
+      #  workspace that the API repository does not track — and the
+      #  contracts repository, checked out into `ekyc-common-contracts/`,
+      #  is exactly such a file: it is untracked by the API repository.
+      #
+      #  The pipeline checked out the CONTRACTS FIRST and the API SECOND.
+      #  So the API's checkout DELETED the contracts repository, and the
+      #  version check that followed found neither POM.
+      #
+      #  THAT is why the pipeline had never once been green, and why the
+      #  failure was so hard to read. The check's own message was:
+      #
+      #      Process completed with exit code 2.
+      #
+      #  Exit 2 is `sed`'s "no such file". The step that failed was named
+      #  "Verify the contracts version matches the one the API asks for",
+      #  which names the CONTRACTS as the thing being verified — and the
+      #  actual cause was that the API's own checkout had deleted the
+      #  contracts repository three steps earlier. The error named the
+      #  wrong repository entirely.
+      #
+      #  THE FIX: check out the API FIRST, into `.`, and the contracts
+      #  SECOND, into `ekyc-common-contracts/`. The contracts checkout's
+      #  own `clean` then only touches `ekyc-common-contracts/`, which is
+      #  the one directory it owns, and nothing can delete anything the
+      #  other step depends on.
+      #
+      #  The general rule: **a checkout with `clean: true` deletes its
+      #  siblings when it targets the workspace root, so the repository
+      #  that owns the root must be checked out FIRST.**
+      # -------------------------------------------------------------------
+      - name: Checkout the API repository
+        uses: actions/checkout@v4
+        with:
+          path: .
+
       - name: Checkout the contracts repository
         uses: actions/checkout@v4
         with:
@@ -153,32 +197,15 @@ jobs:
           cache: maven
 
       # THE SECOND CHECKOUT. `actions/checkout` is used twice on
-      # purpose — the first for the contracts repo into a sibling
-      # directory, this one for the repo under test into the
+      # purpose — the first for the repo under test into the
       # workspace root, so that `pom.xml`, `src/` and `mvnw` are all
-      # where Maven expects them.
+      # where Maven expects them, and the second for the contracts
+      # repo into a sibling directory.
       #
-      # IT MUST COME BEFORE THE VERSION CHECK BELOW. The check reads
-      # `pom.xml`, and until this step runs there IS no `pom.xml` in
-      # the workspace root — only the contracts repository's sibling
-      # directory. The check used to run first, and it failed on
-      # EVERY push since the pipeline was written, with an error that
-      # named the wrong thing entirely:
-      #
-      #     Process completed with exit code 2.
-      #
-      # Exit 2 is `sed`'s "no such file", and `set -euo pipefail`
-      # aborts the step on it — so the pipeline never reached the
-      # comparison it was written to perform, and never got as far as
-      # the build. Six pushes, six identical failures, and the
-      # pipeline had never once been green. **The lesson: a check
-      # that reads a file must be ordered after the step that
-      # PRODUCES that file, and a step that fails with a bare exit
-      # code is a step whose failure nobody can act on.**
-      - name: Checkout the API repository
-        uses: actions/checkout@v4
-        with:
-          path: .
+      # The check below reads BOTH POMs, so it must come after both
+      # checkouts. The two files are also ASSERTED to exist, so that a
+      # missing one names itself instead of exiting 2 and producing a
+      # bare "Process completed with exit code 2".
 
       # The check runs BEFORE the install, so a version mismatch costs
       # a few seconds instead of a full build's worth of downloading.
@@ -365,6 +392,20 @@ jobs:
       # It is checked out into the SAME sibling directory as in the
       # build job, so the path the Dockerfile's `CONTRACTS_PATH`
       # argument names is the same in both jobs.
+      #
+      # THE ORDER HERE IS SAFE, AND IT IS SAFE FOR A DIFFERENT REASON
+      # THAN IN THE BUILD JOB. Every checkout in this job targets a
+      # SUBDIRECTORY — `ekyc-common-contracts/`, `ekyc-api/`,
+      # `ekyc-platform-infra/` — and `actions/checkout`'s `clean` (which
+      # defaults to true) only removes untracked files inside the path
+      # it was given. A checkout into `ekyc-api/` cannot delete
+      # `ekyc-common-contracts/`.
+      #
+      # The build job was NOT safe, because ONE of its checkouts
+      # targeted `.` — the workspace root — and so cleaned away its
+      # siblings. That is why the API is checked out FIRST there, and
+      # why this job is not affected: the rule is about which PATH a
+      # checkout is given, not about which repository it is.
       - name: Checkout the contracts repository
         uses: actions/checkout@v4
         with:
@@ -463,9 +504,17 @@ jobs:
           # silent partial bootstrap would leave the API failing to
           # connect for a reason that points nowhere near the init
           # script.
+          #
+          # `ekyc_session_metrics` is in this list because the
+          # `V14__create_session_metrics_function.sql` migration
+          # REFUSES TO RUN without it — and a migration that refuses
+          # to run is a good way to discover that a role is missing,
+          # but only if the pipeline ever gets that far. Asserting it
+          # here names the actual cause.
           echo "Verifying the roles were created..."
           for role in ekyc_auth_app ekyc_client_app ekyc_session_app \
-                      ekyc_workflow_app ekyc_shared_owner; do
+                      ekyc_workflow_app ekyc_shared_owner \
+                      ekyc_session_metrics; do
             if ! docker exec "${{ job.services.postgres.id }}" \
                  psql -U ek_admin -d ekyc -tAc \
                  "SELECT 1 FROM pg_roles WHERE rolname = '$role'" | grep -q 1; then
@@ -474,6 +523,21 @@ jobs:
             fi
             echo "  $role ok"
           done
+
+          # AND THE ONE ROLE WITH BYPASSRLS IS ASSERTED TO HAVE IT —
+          # and to be unable to log in. These are the two properties
+          # the session-count function's safety argument rests on, so
+          # a role that drifted on either one is a security defect,
+          # not a configuration detail.
+          METRICS_PROPS=$(docker exec "${{ job.services.postgres.id }}" \
+            psql -U ek_admin -d ekyc -tAc \
+            "SELECT rolcanlogin::text || ' ' || rolbypassrls::text \
+               FROM pg_roles WHERE rolname = 'ekyc_session_metrics'")
+          if [ "$METRICS_PROPS" != "false true" ]; then
+            echo "::error::ekyc_session_metrics must be NOLOGIN and BYPASSRLS, but it is: $METRICS_PROPS"
+            exit 1
+          fi
+          echo "  ekyc_session_metrics is NOLOGIN and BYPASSRLS"
 
       - name: Download the jar
         uses: actions/download-artifact@v4
