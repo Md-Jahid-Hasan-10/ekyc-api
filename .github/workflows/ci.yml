@@ -152,11 +152,53 @@ jobs:
           java-version: '21'
           cache: maven
 
+      # THE SECOND CHECKOUT. `actions/checkout` is used twice on
+      # purpose — the first for the contracts repo into a sibling
+      # directory, this one for the repo under test into the
+      # workspace root, so that `pom.xml`, `src/` and `mvnw` are all
+      # where Maven expects them.
+      #
+      # IT MUST COME BEFORE THE VERSION CHECK BELOW. The check reads
+      # `pom.xml`, and until this step runs there IS no `pom.xml` in
+      # the workspace root — only the contracts repository's sibling
+      # directory. The check used to run first, and it failed on
+      # EVERY push since the pipeline was written, with an error that
+      # named the wrong thing entirely:
+      #
+      #     Process completed with exit code 2.
+      #
+      # Exit 2 is `sed`'s "no such file", and `set -euo pipefail`
+      # aborts the step on it — so the pipeline never reached the
+      # comparison it was written to perform, and never got as far as
+      # the build. Six pushes, six identical failures, and the
+      # pipeline had never once been green. **The lesson: a check
+      # that reads a file must be ordered after the step that
+      # PRODUCES that file, and a step that fails with a bare exit
+      # code is a step whose failure nobody can act on.**
+      - name: Checkout the API repository
+        uses: actions/checkout@v4
+        with:
+          path: .
+
       # The check runs BEFORE the install, so a version mismatch costs
       # a few seconds instead of a full build's worth of downloading.
+      #
+      # The two files are ASSERTED to exist first. `sed` on a missing
+      # file exits 2, and under `set -e` that is a bare "Process
+      # completed with exit code 2" — which names the shell, not the
+      # cause. The assertion turns it into a message that names the
+      # file and the step that should have created it.
       - name: Verify the contracts version matches the one the API asks for
         run: |
           set -euo pipefail
+
+          for required in ekyc-common-contracts/pom.xml pom.xml; do
+            if [ ! -f "$required" ]; then
+              echo "::error::$required does not exist. The API repository must be checked out into the workspace root before this check runs."
+              exit 1
+            fi
+          done
+
           CONTRACTS_VERSION=$(sed -n 's:.*<version>\(.*\)</version>.*:\1:p' \
             ekyc-common-contracts/pom.xml | head -1)
           API_VERSION=$(sed -n 's:.*<contracts.version>\(.*\)</contracts.version>.*:\1:p' \
@@ -189,16 +231,6 @@ jobs:
       - name: Install the contracts library
         working-directory: ekyc-common-contracts
         run: ./mvnw -B -ntp clean install -DskipTests
-
-      # THE SECOND CHECKOUT. `actions/checkout` is used twice on
-      # purpose — the first for the contracts repo into a sibling
-      # directory, this one for the repo under test into the
-      # workspace root, so that `pom.xml`, `src/` and `mvnw` are all
-      # where Maven expects them.
-      - name: Checkout the API repository
-        uses: actions/checkout@v4
-        with:
-          path: .
 
       - name: Build the API
         run: ./mvnw -B -ntp clean package -DskipTests
@@ -236,7 +268,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: surefire-reports
-          path: ekyc-api/target/surefire-reports/
+          path: target/surefire-reports/
           if-no-files-found: warn
           retention-days: 7
 
@@ -245,7 +277,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: failsafe-reports
-          path: ekyc-api/target/failsafe-reports/
+          path: target/failsafe-reports/
           if-no-files-found: warn
           retention-days: 7
 
@@ -263,7 +295,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: ekyc-api-jar
-          path: ekyc-api/target/ekyc-api.jar
+          path: target/ekyc-api.jar
           if-no-files-found: error
           retention-days: 7
 
