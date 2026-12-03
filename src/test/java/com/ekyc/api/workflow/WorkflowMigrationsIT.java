@@ -274,14 +274,14 @@ class WorkflowMigrationsIT {
         executeAsAppRole(
                 "INSERT INTO workflow.kyc_applications (client_id, session_id, status, "
                         + "review_model, submitted_at) VALUES ('" + tenants.a() + "', '" + sessionId
-                        + "', 'PENDING_MAKER', 'SINGLE', now())");
+                        + "', 'PENDING_MAKER', 'SINGLE_LEVEL', now())");
 
         // Two applications for one session would put the same customer in the bank's queue
         // twice, and a reviewer could approve one and reject the other.
         assertThatThrownBy(() -> executeAsAppRole(
                 "INSERT INTO workflow.kyc_applications (client_id, session_id, status, "
                         + "review_model, submitted_at) VALUES ('" + tenants.a() + "', '" + sessionId
-                        + "', 'PENDING_MAKER', 'SINGLE', now())"))
+                        + "', 'PENDING_MAKER', 'SINGLE_LEVEL', now())"))
                 .isInstanceOf(SQLException.class)
                 .satisfies(e -> assertThat(e.getMessage())
                         .as("the failure must be the UNIQUE constraint, not a permissions error")
@@ -487,7 +487,7 @@ class WorkflowMigrationsIT {
         assertThatThrownBy(() -> executeAsAppRole(
                 "INSERT INTO workflow.kyc_applications (client_id, session_id, status, "
                         + "review_model) VALUES ('" + tenants.a() + "', '" + UUID.randomUUID()
-                        + "', 'PENDING_MAKER', 'SINGLE')"))
+                        + "', 'PENDING_MAKER', 'SINGLE_LEVEL')"))
                 .isInstanceOf(SQLException.class)
                 .satisfies(e -> assertThat(e.getMessage())
                         .as("the failure must be the CHECK constraint")
@@ -505,7 +505,7 @@ class WorkflowMigrationsIT {
         assertThatThrownBy(() -> executeAsAppRole(
                 "INSERT INTO workflow.kyc_applications (client_id, session_id, status, "
                         + "review_model, submitted_at, failed_at_step) VALUES ('" + tenants.a()
-                        + "', '" + UUID.randomUUID() + "', 'PENDING_MAKER', 'SINGLE', now(), "
+                        + "', '" + UUID.randomUUID() + "', 'PENDING_MAKER', 'SINGLE_LEVEL', now(), "
                         + "'OCR')"))
                 .isInstanceOf(SQLException.class)
                 .satisfies(e -> assertThat(e.getMessage())
@@ -550,7 +550,7 @@ class WorkflowMigrationsIT {
                 statement.executeUpdate(
                         "INSERT INTO workflow.kyc_applications (id, client_id, session_id, status, "
                                 + "review_model, submitted_at) VALUES ('" + tenant + "', '" + tenant
-                                + "', '" + UUID.randomUUID() + "', 'PENDING_MAKER', 'SINGLE', "
+                                + "', '" + UUID.randomUUID() + "', 'PENDING_MAKER', 'SINGLE_LEVEL', "
                                 + "now()) ON CONFLICT DO NOTHING");
                 statement.executeUpdate(
                         "INSERT INTO workflow.case_reviews (client_id, application_id, "
