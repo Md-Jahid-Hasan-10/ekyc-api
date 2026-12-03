@@ -172,6 +172,31 @@ public class ReviewService {
 
         Instant now = Instant.now();
 
+        // THE TRANSITION IS ASKED OF THE TABLE BEFORE THE REVIEW IS WRITTEN.
+        //
+        // The table is the authority on what is legal, and a review that the table
+        // refuses must not be written at all — otherwise the trail holds an act that
+        // could not have happened, and the trail is supposed to be a record of what DID
+        // happen.
+        DecisionStateMachine.Role staffRole = staffRole(request.role());
+
+        DecisionStateMachine.Transition transition = DecisionStateMachine.resolve(
+                staffRole,
+                request.action(),
+                application.status());
+
+        if (!transition.isAllowed()) {
+            // THE TABLE REFUSED THE ACTION FROM THIS STATE.
+            //
+            // The refusal is returned rather than thrown, so the transaction commits and
+            // the refusal is raised OUTSIDE it — the same shape as every other refusal
+            // in this module. The reviewer is told the case is in the wrong state for
+            // what they tried to do.
+            return new ReviewOutcome(Optional.empty(),
+                    Optional.of(new WorkflowExceptions.IllegalTransition(
+                            application.status().value())));
+        }
+
         UUID reviewId = repository.insertReview(
                 clientId,
                 applicationId,
@@ -181,6 +206,44 @@ public class ReviewService {
                 request.reasonCode(),
                 request.comment(),
                 now);
+
+        // THE REVIEW MOVES THE CASE — AND THE TABLE SAYS WHERE.
+        //
+        // A review that records an act but leaves the case where it was is a review of
+        // nothing: the maker approves, the case stays in the maker queue, and the
+        // checker is invited to review a case that is still waiting for a maker. The
+        // case's state and its trail have to move together, and the trail is written
+        // first so that a failure to move the state rolls the trail back with it.
+        KycApplication.Status target = transition.requireNextStatus();
+
+        if (target != application.status()) {
+            boolean moved = repository.updateStatus(applicationId,
+                    application.status(),
+                    target);
+
+            if (!moved) {
+                // THE UPDATE MATCHED NO ROWS.
+                //
+                // In PostgreSQL an UPDATE that matches zero rows is a SUCCESS — it raises
+                // nothing. So this is the branch where the case moved under us. The
+                // review was written and the status was not moved; the transaction is
+                // rolled back so the two never disagree.
+                throw new WorkflowExceptions.Unprocessable(
+                        "workflow.case_moved_underneath",
+                        "The case changed while the review was being recorded. The review "
+                                + "was not applied. Reload the case and try again.",
+                        java.util.Map.of());
+            }
+
+            repository.insertTransition(
+                    clientId,
+                    applicationId,
+                    application.status(),
+                    target,
+                    reviewerId,
+                    request.role(),
+                    request.reasonCode());
+        }
 
         CaseReview review = new CaseReview(
                 reviewId,
@@ -194,6 +257,29 @@ public class ReviewService {
                 now);
 
         return new ReviewOutcome(Optional.of(review), Optional.empty());
+    }
+
+    /**
+     * The staff role the transition table is asked about.
+     *
+     * <p><strong>THE QUEUE ROLE AND THE STAFF ROLE ARE DIFFERENT VOCABULARIES, AND THIS
+     * IS THE ONE PLACE THEY MEET.</strong> A review records the QUEUE the reviewer acted
+     * in — {@code MAKER} or {@code CHECKER} — and the transition table's role axis is the
+     * tenant's STAFF role. The two overlap on two of their four values.
+     *
+     * <p>A reviewer who acted in the maker queue holds the {@code MAKER} staff role, and
+     * one who acted in the checker queue holds {@code CHECKER}. The mapping is by name
+     * rather than by ordinal, so reordering either enum cannot silently move a case to
+     * the wrong queue.
+     *
+     * @param role the queue the reviewer acted in
+     * @return the staff role
+     */
+    private DecisionStateMachine.Role staffRole(KycApplication.ReviewerRole role) {
+        return switch (role) {
+            case MAKER -> DecisionStateMachine.Role.MAKER;
+            case CHECKER -> DecisionStateMachine.Role.CHECKER;
+        };
     }
 
     /**

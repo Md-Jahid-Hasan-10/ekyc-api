@@ -1,5 +1,7 @@
 package com.ekyc.api.workflow;
 
+import com.ekyc.api.workflow.model.CaseReview;
+import com.ekyc.api.workflow.model.CaseStatusTransition;
 import com.ekyc.api.workflow.model.FinalVerdict;
 import com.ekyc.api.workflow.model.KycApplication;
 import com.ekyc.contracts.domain.ReasonCode;
@@ -117,7 +119,7 @@ public class VerdictService {
                                 application.status().value())));
             }
 
-            List<com.ekyc.api.workflow.model.CaseReview> reviews =
+            List<CaseReview> reviews =
                     repository.findReviews(applicationId);
 
             // THE HIGH-RISK RULE, AND IT IS CHECKED BEFORE THE OTHER REFUSALS.
@@ -154,7 +156,7 @@ public class VerdictService {
 
             UUID makerId = null;
             UUID checkerId = null;
-            for (com.ekyc.api.workflow.model.CaseReview review : reviews) {
+            for (CaseReview review : reviews) {
                 if (review.role() == KycApplication.ReviewerRole.MAKER) {
                     makerId = review.reviewerId();
                 } else if (review.role() == KycApplication.ReviewerRole.CHECKER) {
@@ -162,11 +164,132 @@ public class VerdictService {
                 }
             }
 
+            Instant decided = decidedAt == null ? Instant.now() : decidedAt;
+
+            // ------------------------------------------------------------------
+            // THE VERDICT IS THE CHECKER'S OUTCOME, AND IT MUST AGREE WITH THE
+            // REVIEWS.
+            //
+            // The caller says APPROVE; the reviews say what the reviewers actually
+            // did. A verdict that disagrees with the trail is a verdict nobody made —
+            // and recording it would put a decision into the case file that no human
+            // ever made.
+            //
+            // AND IT IS THE CHECKER'S REVIEW THAT DECIDES — NOT THE MAKER'S.
+            //
+            // workflow.md §6.4 and §6.5 are the authority, and they are not
+            // symmetrical:
+            //
+            //   §6.4  MAKER  → writes case_reviews + case_status_history, and
+            //                     moves the case to PENDING_CHECKER. NO verdict.
+            //   §6.5  CHECKER → writes case_reviews + final_verdicts, and moves
+            //                     the case to ACCEPTED or REJECTED. THE verdict.
+            //
+            // So the verdict row is written by the checker's decision, and a maker's
+            // rejection — which ends the case AT THE MAKER STAGE — leaves no verdict
+            // at all. That is not a gap in the implementation; it is the shape the
+            // specification describes. The verdict says "who approved this, and who
+            // checked it", and a case the checker never saw has no answer to the
+            // second half of that question.
+            //
+            // AND THIS CHECK COMES BEFORE THE FOUR-EYES CHECK, BECAUSE IT IS THE
+            // MORE SPECIFIC FACT (D117).
+            //
+            // A trail with only the maker's review has two readings, and they call
+            // for different answers:
+            //
+            //   * the maker APPROVED, so the case is in PENDING_CHECKER and the
+            //     checker has simply not acted yet — the four-eyes rule refuses it,
+            //     and the caller is told to wait for the second pair of eyes;
+            //   * the maker REJECTED, so the case is REJECTED at the maker stage and
+            //     will NEVER have a verdict — the four-eyes rule would be a true
+            //     statement about a verdict that does not exist.
+            //
+            // The second is the more specific fact and the more actionable one, so
+            // it is checked first.
+            // ------------------------------------------------------------------
+            CaseReview decidingReview = decidingReview(reviews);
+
+            if (decidingReview == null) {
+                // NO REVIEW CARRIED A DECISION — SO THE CASE HAS NO OUTCOME TO RECORD.
+                //
+                // The reviews are an act; the verdict is what the acts produced. With
+                // no deciding review there is nothing to record, and the honest answer
+                // is a refusal.
+                return new VerdictOutcome(Optional.empty(),
+                        Optional.of(new WorkflowExceptions.IllegalTransition(
+                                application.status().value())));
+            }
+
+            if (decidingReview.role() != KycApplication.ReviewerRole.CHECKER) {
+                // THE DECIDING REVIEW IS THE MAKER'S.
+                //
+                // Which refusal that is depends on WHERE THE CASE IS, and the case's
+                // state says it:
+                //
+                //   * the case is REJECTED — the maker's rejection is TERMINAL AT THE
+                //     MAKER STAGE (workflow.md §6.4: "reject → REJECTED (terminal at
+                //     the Maker stage)"). The verdict is written by the checker's
+                //     decision (§6.5), and the checker never saw this case, so there
+                //     is no verdict to record — and writing one would put a two-party
+                //     claim on an outcome that one person produced;
+                //
+                //   * the case is PENDING_CHECKER — the maker APPROVED, so the case IS
+                //     at the checker stage and the checker simply has not acted yet.
+                //     The four-eyes rule refuses it, and the caller is told to wait
+                //     for the second pair of eyes.
+                //
+                // The first is a fact about the case's LAST chance; the second is a
+                // fact about the case's NEXT one. The first is more specific, so it
+                // is checked first (D117) — but the second is a REFUSAL ABOUT THE
+                // FLOOR, and it is the four-eyes rule that refuses it.
+                if (application.status() == KycApplication.Status.REJECTED) {
+                    return new VerdictOutcome(Optional.empty(),
+                            Optional.of(new WorkflowExceptions.IllegalTransition(
+                                    application.status().value())));
+                }
+            }
+
+            KycApplication.ReviewAction claimedAction =
+                    verdict == KycApplication.Verdict.APPROVE
+                            ? KycApplication.ReviewAction.APPROVE
+                            : KycApplication.ReviewAction.REJECT;
+
+            if (decidingReview.action() != claimedAction) {
+                // THE CLAIMED VERDICT DISAGREES WITH WHAT THE REVIEWERS DID.
+                //
+                // A caller asking for an APPROVE on a case whose reviews say REJECT
+                // is asking for a verdict nobody reached. The refusal names the case's
+                // state, because that is what the reviewer needs to see.
+                return new VerdictOutcome(Optional.empty(),
+                        Optional.of(new WorkflowExceptions.IllegalTransition(
+                                application.status().value())));
+            }
+
+            // ------------------------------------------------------------------
             // THE FOUR-EYES RULE, CHECKED AGAINST THE EVIDENCE.
             //
-            // A case admitted under a two-person model must be decided by two DISTINCT
-            // people. The review rows are the evidence, so that is what is checked: one
-            // review is not enough, and a maker who is also the checker is not enough.
+            // workflow.md §6.5 says it in as many words: "Four-eyes applies to all
+            // three review models and to the correction path. A final verdict always
+            // requires two distinct people. four_eyes_required is a policy floor that
+            // a tenant cannot disable — the floor is enforced in application code, so
+            // a misconfiguration cannot weaken it."
+            //
+            // So the floor is UNCONDITIONAL — and the review rows are the evidence, so
+            // that is what is checked: one review is not enough, and a maker who is
+            // also the checker is not enough.
+            //
+            // AND THE FLOOR IS NOT CONFIGURABLE, SO IT IS NOT ASKED OF A FLAG.
+            // The tenant's `four_eyes_required` column may not be disabled (PRD §3 and
+            // §21), and `CompliancePolicyService` already refuses such a policy at the
+            // write — so a tenant cannot turn this off, and the review model cannot
+            // either: SINGLE_LEVEL is weaker SEGREGATION, not fewer people.
+            //
+            // AND THE CHECKER'S REVIEW IS NOT ENOUGH ON ITS OWN — THE MAKER MUST
+            // HAVE APPROVED. The maker's approval is what carried the case into the
+            // checker's queue, so a verdict whose maker never approved names a maker
+            // who had no hand in the decision at all.
+            // ------------------------------------------------------------------
             if (ReviewService.requiresFourEyes(application.reviewModel())) {
                 if (makerId == null || checkerId == null) {
                     return new VerdictOutcome(Optional.empty(),
@@ -178,8 +301,154 @@ public class VerdictService {
                 }
             }
 
-            Instant decided = decidedAt == null ? Instant.now() : decidedAt;
+            // ------------------------------------------------------------------
+            // THE DECIDING REVIEW'S OWN MOVE IS FOUND IN THE TRAIL.
+            //
+            // Everything below is checked against ONE transition — the one the
+            // deciding review made. Not the trail's last transition, and not a
+            // transition guessed from the case's current status: the deciding
+            // review's own move.
+            //
+            // WHY THE DECIDING REVIEW'S OWN MOVE, AND NOT THE TRAIL'S LAST.
+            //
+            // The trail's last transition is the last thing that happened to the
+            // case, which is not the same thing as the move the deciding review
+            // made. A case that was decided and then re-opened by a correction has
+            // a last transition that belongs to the correction, and the verdict —
+            // which is about the decision — would be checked against the
+            // correction's move instead of its own.
+            //
+            // And the two guards below need DIFFERENT facts about that move, so
+            // they have to be told apart:
+            //
+            //   * "was the deciding review legal when it was made?" asks the
+            //     TABLE, and is answered by the move's `from_status` — the state
+            //     the case was in when the reviewer acted;
+            //   * "is the case still where the deciding review left it?" asks the
+            //     TRAIL, and is answered by the move's `to_status` — the state
+            //     the review put it in.
+            //
+            // Reading both from the trail's LAST transition made them the same
+            // check twice, and the second was unreachable.
+            // ------------------------------------------------------------------
+            CaseStatusTransition decidingMove = decidingMove(applicationId,
+                    decidingReview);
 
+            if (decidingMove == null) {
+                // THE TRAIL DOES NOT CONTAIN THE DECIDING REVIEW'S MOVE.
+                //
+                // A review that decides a case moves it, and the move is
+                // recorded. A trail with a deciding review and no move by that
+                // reviewer is a trail that does not describe the case, and a
+                // verdict checked against it would be checked against nothing.
+                return new VerdictOutcome(Optional.empty(),
+                        Optional.of(new WorkflowExceptions.IllegalTransition(
+                                application.status().value())));
+            }
+
+            // ------------------------------------------------------------------
+            // AND THE DECIDING REVIEW MUST HAVE BEEN LEGAL WHEN IT WAS MADE.
+            //
+            // The table is asked, not computed — so the answer to "may a checker
+            // approve from here?" is the same answer here as in the correction path,
+            // as in the reviewer UI, and as in the test that enumerates all 140 cells.
+            //
+            // AND IT IS ASKED ABOUT THE STATE THE REVIEW WAS MADE FROM — NOT THE
+            // STATE THE CASE IS IN NOW.
+            //
+            // The case is in ACCEPTED now, because the checker's approval moved it
+            // there (workflow.md §6.5). Asking the table about ACCEPTED would ask
+            // "may a checker approve an already-accepted case?", which is a
+            // different question and the wrong one. The question the verdict must
+            // ask is "was the checker's approval of this case legal when they made
+            // it?" — and the answer is in the move the review made, whose
+            // `from_status` is the state the case was in at that moment.
+            //
+            // THE TABLE IS ASKED ABOUT THE REVIEW'S OWN ACTION — not the claimed
+            // one. The claimed action was already checked against the trail above,
+            // and it agreed; this asks whether the review that DID happen was legal,
+            // which is a different question with a different answer.
+            //
+            // Asking the table about the claimed action instead would make the two
+            // checks the same check twice: when the claimed action differs from the
+            // review's, the table's target for the claimed action is a different
+            // state from the one the review put the case in, and the "the case is
+            // not where the review left it" check below would fire — so the
+            // disagreement would be caught by the wrong rule, with the wrong
+            // message, and the specific check would never be reached.
+            // ------------------------------------------------------------------
+            DecisionStateMachine.Role decidingRole = staffRole(decidingReview.role());
+
+            DecisionStateMachine.Transition transition =
+                    DecisionStateMachine.resolve(
+                            decidingRole,
+                            decidingReview.action(),
+                            decidingMove.fromStatus());
+
+            if (!transition.isAllowed()) {
+                // THE TABLE REFUSED THE TRANSITION THE REVIEW MADE.
+                //
+                // The deciding review moved the case somewhere the table does not
+                // allow. The refusal is returned rather than thrown, so the
+                // transaction commits and the refusal is raised OUTSIDE it.
+                return new VerdictOutcome(Optional.empty(),
+                        Optional.of(new WorkflowExceptions.IllegalTransition(
+                                application.status().value())));
+            }
+
+            // AND THE CASE MUST ACTUALLY BE WHERE THAT MOVE PUT IT.
+            //
+            // The review moved the case; the verdict confirms it landed where the
+            // review said it would. A case that is somewhere else now — moved by a
+            // concurrent reviewer, or by a correction — has no verdict to record
+            // against the outcome the reviews produced.
+            //
+            // THIS IS A SEPARATE FACT FROM THE TABLE'S ANSWER, AND IT IS ASKED OF
+            // THE TRAIL RATHER THAN OF THE TABLE. The table says where a review of
+            // this kind SHOULD land the case; the trail says where this one DID.
+            // A verdict that checked only the table's answer would be satisfied by
+            // a case that had moved on — because the table's answer does not
+            // change when the case does.
+            KycApplication.Status target = transition.requireNextStatus();
+
+            if (decidingMove.toStatus() != application.status()
+                    || target != application.status()) {
+                // THE CASE IS NOT WHERE THE DECIDING REVIEW LEFT IT.
+                //
+                // The deciding review says "APPROVE from PENDING_CHECKER", and the
+                // trail says that landed it in ACCEPTED — but the case is in
+                // ABANDONED. Something else moved it, and the outcome the reviews
+                // produced is no longer the outcome the case is in.
+                return new VerdictOutcome(Optional.empty(),
+                        Optional.of(new WorkflowExceptions.IllegalTransition(
+                                application.status().value())));
+            }
+
+            // ------------------------------------------------------------------
+            // NOW THE VERDICT IS WRITTEN.
+            //
+            // THE CASE'S STATUS MOVED WHEN THE REVIEW HAPPENED — NOT HERE.
+            //
+            // This is the shape workflow.md §6.4 and §6.5 describe, and it is the
+            // shape that 9.1 got wrong:
+            //
+            //   §6.4  MAKER approve  → writes case_reviews + case_status_history,
+            //                           and moves the case to PENDING_CHECKER.
+            //   §6.5  CHECKER approve → writes case_reviews + final_verdicts,
+            //                           and moves the case to ACCEPTED.
+            //
+            // So the ACT that moves the case is the REVIEW, and the verdict is the
+            // OUTCOME that the reviews produced. 9.1 had the verdict service move the
+            // case and the review service record nothing but a row — which meant a
+            // maker's approval left the case in the maker queue, and the checker was
+            // invited to review a case that was still waiting for a maker. The
+            // workflow could not progress past its first queue, and every test was
+            // green because none of them asked whether it could (D119).
+            //
+            // So the verdict does not move the case. It RECORDS the outcome that the
+            // reviews on the case already produced, and it refuses a verdict that
+            // disagrees with them.
+            // ------------------------------------------------------------------
             Optional<UUID> verdictId = repository.insertVerdict(
                     clientId,
                     applicationId,
@@ -199,42 +468,6 @@ public class VerdictService {
                         Optional.of(new WorkflowExceptions.IllegalTransition(
                                 application.status().value())));
             }
-
-            // THE CASE'S STATUS MOVES TO THE OUTCOME.
-            //
-            // The UPDATE is guarded by the status it is moving FROM, so two reviewers
-            // acting at once cannot both move the case: the first one's UPDATE matches a
-            // row and the second one's matches none.
-            KycApplication.Status target = verdict == KycApplication.Verdict.APPROVE
-                    ? KycApplication.Status.ACCEPTED
-                    : KycApplication.Status.REJECTED;
-
-            boolean moved = repository.updateStatus(applicationId,
-                    application.status(), target);
-
-            if (!moved) {
-                // THE UPDATE MATCHED NO ROWS.
-                //
-                // In PostgreSQL an UPDATE that matches zero rows is a SUCCESS — it raises
-                // nothing. So this is the branch where the case moved under us, and it
-                // must be checked rather than assumed. The verdict was written and the
-                // status was not moved; the caller is told, and the transaction is
-                // rolled back so the two never disagree.
-                throw new WorkflowExceptions.Unprocessable(
-                        "workflow.case_moved_underneath",
-                        "The case changed while the decision was being recorded. The decision "
-                                + "was not applied. Reload the case and try again.",
-                        java.util.Map.of());
-            }
-
-            repository.insertTransition(
-                    clientId,
-                    applicationId,
-                    application.status(),
-                    target,
-                    makerId,
-                    KycApplication.ReviewerRole.MAKER,
-                    reasonCode);
 
             FinalVerdict recorded = new FinalVerdict(
                     verdictId.get(),
@@ -258,6 +491,89 @@ public class VerdictService {
     }
 
     /**
+     * The review that decided the case.
+     *
+     * <p><strong>THE LAST DECIDING REVIEW WINS.</strong> The reviews are read oldest
+     * first, and a case can carry more than one review that approves or rejects — a maker
+     * who approves and a checker who rejects is a real trail, and the checker's rejection
+     * is the case's outcome. So the deciding review is the LAST one that carried a
+     * decision, not the first.
+     *
+     * <p><strong>AND A REVIEW THAT DID NOT DECIDE IS NOT A DECIDING REVIEW.</strong> A
+     * {@code REQUEST_INFO}, a {@code REFER} and an {@code ESCALATE} are acts that leave the
+     * case where it is; none of them produces an outcome, so none of them can decide one.
+     *
+     * @param reviews the case's reviews, oldest first
+     * @return the deciding review, or null if none of them decided
+     */
+    private CaseReview decidingReview(List<CaseReview> reviews) {
+        CaseReview deciding = null;
+
+        for (CaseReview review : reviews) {
+            if (review.action() == KycApplication.ReviewAction.APPROVE
+                    || review.action() == KycApplication.ReviewAction.REJECT) {
+                deciding = review;
+            }
+        }
+
+        return deciding;
+    }
+
+    /**
+     * The move the deciding review made.
+     *
+     * <p><strong>THE TRAIL IS THE EVIDENCE, AND THE TRAIL IS READ.</strong> A deciding
+     * review moves the case, and the move is written to the status history with the
+     * reviewer as its actor. So the deciding review's move is the trail's last transition
+     * made BY THAT REVIEWER.
+     *
+     * <p><strong>AND IT IS THE REVIEWER'S MOVE, NOT THE TRAIL'S LAST MOVE.</strong> A
+     * reviewer who acts more than once has more than one move, and only the move that
+     * goes with the deciding review is the one the verdict is about. The trail's last
+     * transition may belong to somebody else entirely — a correction, a platform
+     * intervention — and asking about that would be asking about a different act.
+     *
+     * @param applicationId  the case
+     * @param decidingReview the review that decided the case
+     * @return the move the deciding review made, or null if the trail does not have one
+     */
+    private CaseStatusTransition decidingMove(UUID applicationId,
+            CaseReview decidingReview) {
+
+        List<CaseStatusTransition> transitions =
+                repository.findTransitions(applicationId);
+
+        CaseStatusTransition move = null;
+
+        for (CaseStatusTransition transition : transitions) {
+            if (decidingReview.reviewerId().equals(transition.actorId())) {
+                move = transition;
+            }
+        }
+
+        return move;
+    }
+
+    /**
+     * The staff role a reviewer's queue maps to.
+     *
+     * <p><strong>THIS IS THE ONE PLACE THE QUEUE VOCABULARY MEETS THE STAFF
+     * VOCABULARY.</strong> A review records the QUEUE the reviewer acted in, and the
+     * transition table's role axis is the tenant's STAFF role. The mapping is by name
+     * rather than by ordinal, so reordering either enum cannot silently move a case to
+     * the wrong queue.
+     *
+     * @param role the queue the reviewer acted in
+     * @return the staff role
+     */
+    private DecisionStateMachine.Role staffRole(KycApplication.ReviewerRole role) {
+        return switch (role) {
+            case MAKER -> DecisionStateMachine.Role.MAKER;
+            case CHECKER -> DecisionStateMachine.Role.CHECKER;
+        };
+    }
+
+    /**
      * The decision source a case's reviews imply.
      *
      * <p><strong>THE SOURCE IS DERIVED FROM THE REVIEWS, NOT CHOSEN BY THE CALLER.</strong>
@@ -265,12 +581,18 @@ public class VerdictService {
      * review — and the verdict would then claim a second pair of eyes it did not have. The
      * source is a fact about what happened, so it is read from what happened.
      *
+     * <p><strong>AND A HUMAN VERDICT IS ALWAYS FOUR_EYES.</strong> The verdict is written
+     * by the checker's decision (workflow.md §6.5), and by the time it is written the maker
+     * has approved and the checker has decided — so both parties are named and the source
+     * is {@code FOUR_EYES}. The single-party sources are the vocabulary's other entries,
+     * not the shape a human decision takes under the current corpus.
+     *
      * @param application the case
      * @param reviews     the reviews
      * @return the decision source
      */
     private KycApplication.DecisionSource requestedSource(KycApplication application,
-            List<com.ekyc.api.workflow.model.CaseReview> reviews) {
+            List<CaseReview> reviews) {
 
         boolean hasMaker = reviews.stream()
                 .anyMatch(review -> review.role() == KycApplication.ReviewerRole.MAKER);

@@ -27,8 +27,10 @@ import com.ekyc.api.common.SchemaDataSourceConfig;
 import com.ekyc.api.common.SchemaDataSourceProperties;
 import com.ekyc.api.workflow.model.CaseLock;
 import com.ekyc.api.workflow.model.CaseReview;
+import com.ekyc.api.workflow.model.CaseStatusTransition;
 import com.ekyc.api.workflow.model.FinalVerdict;
 import com.ekyc.api.workflow.model.KycApplication;
+import com.ekyc.api.workflow.model.ReviewModelResolver;
 import com.ekyc.contracts.domain.ReasonCode;
 import com.ekyc.contracts.domain.ReviewModel;
 import com.ekyc.contracts.domain.RiskGrade;
@@ -240,9 +242,17 @@ class WorkflowModuleIT {
     @Test
     @DisplayName("the review model is derived from the tenant's settings, and TOTAL")
     void theReviewModelIsDerivedFromTheTenantsSettingsAndTotal() {
-        // Not four-eyes → one reviewer, no second pair of eyes.
+        // THE FOUR-EYES FLAG IS NOT A SWITCH — IT IS A FLOOR.
+        //
+        // PRD §3 and §21 say `four_eyes_required` "is not configurable to false" and
+        // "may not be disabled", and CompliancePolicyService already refuses such a
+        // policy at the write. So the flag cannot select a one-reviewer model, and a
+        // derivation that let it would have a `false` branch that is unreachable
+        // through configuration and dangerous if it ever were reached.
         assertThat(workflowService.reviewModelFor(false, "CUSTOMER_SELECT"))
-                .isEqualTo(ReviewModel.SINGLE_LEVEL);
+                .as("a tenant cannot turn the four-eyes floor off by configuration — the "
+                        + "flag is a floor, and the derivation must not let it weaken the rule")
+                .isEqualTo(ReviewModel.MAKER_CHECKER_BANK);
 
         // Four-eyes at the bank → maker and checker both at the bank.
         assertThat(workflowService.reviewModelFor(true, "CUSTOMER_SELECT"))
@@ -262,6 +272,21 @@ class WorkflowModuleIT {
                 .isEqualTo(ReviewModel.MAKER_CHECKER_BANK);
         assertThat(workflowService.reviewModelFor(true, null))
                 .isEqualTo(ReviewModel.MAKER_CHECKER_BANK);
+
+        // AND THE FLOOR IS NOT ROUTED THROUGH THE FLAG AT ALL — SO IT HOLDS FOR THE
+        // WEAKEST MODEL TOO.
+        //
+        // The shared contract says it in as many words: "Four-eyes applies to all three
+        // models. A final verdict always requires two distinct people." SINGLE_LEVEL is
+        // weaker SEGREGATION — one queue per bank rather than per branch, generic
+        // reviewers rather than named roles — not fewer people.
+        assertThat(ReviewModelResolver.requiresFourEyes(ReviewModel.SINGLE_LEVEL))
+                .as("SINGLE_LEVEL is one queue per bank, not one pair of eyes")
+                .isTrue();
+        assertThat(ReviewModelResolver.requiresFourEyes(ReviewModel.MAKER_CHECKER_BANK))
+                .isTrue();
+        assertThat(ReviewModelResolver.requiresFourEyes(ReviewModel.MAKER_CHECKER_BRANCH))
+                .isTrue();
     }
 
     // -------------------------------------------------------------------------
@@ -306,8 +331,8 @@ class WorkflowModuleIT {
     }
 
     @Test
-    @DisplayName("a SINGLE_LEVEL case may be acted on by ONE person")
-    void aSingleLevelCaseMayBeActedOnByOnePerson() {
+    @DisplayName("a SINGLE_LEVEL case ALSO needs two distinct people")
+    void aSingleLevelCaseAlsoNeedsTwoPeople() {
         UUID tenant = UUID.randomUUID();
         UUID reviewer = UUID.randomUUID();
 
@@ -316,11 +341,28 @@ class WorkflowModuleIT {
                 new WorkflowService.Submission("CUST-5", List.of("PHONE_OTP"),
                         ReviewModel.SINGLE_LEVEL, null, null, null));
 
-        // A single-level case does not need two people, so one reviewer may act on it.
+        // The maker acts.
         reviewService.review(tenant, application.application().id(), reviewer,
                 new ReviewService.ReviewRequest(KycApplication.ReviewerRole.MAKER,
                         KycApplication.ReviewAction.APPROVE, null, null));
 
+        // THE SAME PERSON, ACTING AGAIN AS THE CHECKER.
+        //
+        // SINGLE_LEVEL is WEAKER SEGREGATION, NOT FEWER PEOPLE. It is one queue per
+        // bank rather than per branch, with generic reviewers rather than named roles
+        // — but a final verdict still requires two distinct people. PRD §8.1, HLD §11.3
+        // and the shared contract's own javadoc all say so, and the contract is what
+        // this rule is written against.
+        assertThatThrownBy(() -> reviewService.review(tenant, application.application().id(),
+                reviewer,
+                new ReviewService.ReviewRequest(KycApplication.ReviewerRole.CHECKER,
+                        KycApplication.ReviewAction.APPROVE, null, null)))
+                .as("the four-eyes floor is not configurable, and it holds in the weakest "
+                        + "model too — a bank that chose SINGLE_LEVEL is still getting "
+                        + "four-eyes")
+                .isInstanceOf(WorkflowExceptions.FourEyesViolation.class);
+
+        // AND THE MAKER'S REVIEW IS STILL THE ONLY ONE.
         assertThat(reviewService.reviews(tenant, application.application().id()))
                 .hasSize(1);
     }
@@ -380,6 +422,198 @@ class WorkflowModuleIT {
         // THE CASE'S STATUS MOVED TO THE OUTCOME.
         assertThat(workflowService.require(tenant, application.application().id()).status())
                 .isEqualTo(KycApplication.Status.ACCEPTED);
+    }
+
+    // -------------------------------------------------------------------------
+    //  4b. THE CASE ADVANCES (task 9.2 — D119)
+    // -------------------------------------------------------------------------
+
+    @Test
+    @DisplayName("a maker's approval moves the case to the CHECKER queue")
+    void aMakersApprovalMovesTheCaseToTheCheckerQueue() {
+        UUID tenant = UUID.randomUUID();
+
+        WorkflowService.SubmissionResult application = workflowService.submit(tenant,
+                UUID.randomUUID(),
+                new WorkflowService.Submission("CUST-20", List.of("PHONE_OTP"),
+                        ReviewModel.MAKER_CHECKER_BANK, null, null, null));
+
+        reviewService.review(tenant, application.application().id(), UUID.randomUUID(),
+                new ReviewService.ReviewRequest(KycApplication.ReviewerRole.MAKER,
+                        KycApplication.ReviewAction.APPROVE, null, null));
+
+        // THE REVIEW IS THE ACT THAT MOVES THE CASE.
+        //
+        // This is workflow.md §6.4: the maker's approval writes the review, writes the
+        // status history, and moves the case to PENDING_CHECKER. 9.1 did only the first
+        // of those, so a maker's approval left the case in the maker queue and the
+        // checker was invited to review a case that was still waiting for a maker —
+        // the workflow could never progress past its first queue, and every test was
+        // green because none of them asked whether it could (D119).
+        assertThat(workflowService.require(tenant, application.application().id()).status())
+                .as("the maker's approval must move the case to the checker queue")
+                .isEqualTo(KycApplication.Status.PENDING_CHECKER);
+
+        // AND THE TRAIL SAYS SO TOO — the case's state and its trail move together.
+        List<CaseStatusTransition> transitions = tenantScope.inScope(tenant,
+                () -> repository.findTransitions(application.application().id()));
+
+        assertThat(transitions).hasSize(2);
+        assertThat(transitions.get(1).fromStatus())
+                .isEqualTo(KycApplication.Status.PENDING_MAKER);
+        assertThat(transitions.get(1).toStatus())
+                .isEqualTo(KycApplication.Status.PENDING_CHECKER);
+    }
+
+    @Test
+    @DisplayName("a checker's approval moves the case to ACCEPTED")
+    void aCheckersApprovalMovesTheCaseToAccepted() {
+        UUID tenant = UUID.randomUUID();
+
+        WorkflowService.SubmissionResult application = workflowService.submit(tenant,
+                UUID.randomUUID(),
+                new WorkflowService.Submission("CUST-21", List.of("PHONE_OTP"),
+                        ReviewModel.MAKER_CHECKER_BANK, null, null, null));
+
+        reviewService.review(tenant, application.application().id(), UUID.randomUUID(),
+                new ReviewService.ReviewRequest(KycApplication.ReviewerRole.MAKER,
+                        KycApplication.ReviewAction.APPROVE, null, null));
+        reviewService.review(tenant, application.application().id(), UUID.randomUUID(),
+                new ReviewService.ReviewRequest(KycApplication.ReviewerRole.CHECKER,
+                        KycApplication.ReviewAction.APPROVE, null, null));
+
+        // workflow.md §6.5: the checker's approval is the final call, and it moves the
+        // case to ACCEPTED.
+        assertThat(workflowService.require(tenant, application.application().id()).status())
+                .isEqualTo(KycApplication.Status.ACCEPTED);
+    }
+
+    @Test
+    @DisplayName("a review the table REFUSES leaves NO review and NO status change")
+    void aReviewTheTableRefusesLeavesNoReviewAndNoStatusChange() {
+        UUID tenant = UUID.randomUUID();
+
+        WorkflowService.SubmissionResult application = workflowService.submit(tenant,
+                UUID.randomUUID(),
+                new WorkflowService.Submission("CUST-22", List.of("PHONE_OTP"),
+                        ReviewModel.MAKER_CHECKER_BANK, null, null, null));
+
+        // A CHECKER cannot act on a case that is still in the MAKER queue — the table
+        // says so, and the table is the authority.
+        assertThatThrownBy(() -> reviewService.review(tenant,
+                application.application().id(), UUID.randomUUID(),
+                new ReviewService.ReviewRequest(KycApplication.ReviewerRole.CHECKER,
+                        KycApplication.ReviewAction.APPROVE, null, null)))
+                .isInstanceOf(WorkflowExceptions.IllegalTransition.class);
+
+        // AND NOTHING WAS WRITTEN.
+        //
+        // The transition is asked of the table BEFORE the review is written, so a
+        // refused action leaves no row — and the case has not moved, so the checker
+        // is not left looking at a case that looks decided and is not.
+        assertThat(reviewService.reviews(tenant, application.application().id()))
+                .as("a refused review must not leave a row behind — the trail is a record "
+                        + "of what DID happen")
+                .isEmpty();
+
+        assertThat(workflowService.require(tenant, application.application().id()).status())
+                .isEqualTo(KycApplication.Status.PENDING_MAKER);
+    }
+
+    @Test
+    @DisplayName("a verdict that DISAGREES with the reviews is REFUSED")
+    void aVerdictThatDisagreesWithTheReviewsIsRefused() {
+        UUID tenant = UUID.randomUUID();
+
+        WorkflowService.SubmissionResult application = workflowService.submit(tenant,
+                UUID.randomUUID(),
+                new WorkflowService.Submission("CUST-23", List.of("PHONE_OTP"),
+                        ReviewModel.MAKER_CHECKER_BANK, null, null, null));
+
+        // THE MAKER APPROVES, AND THE CHECKER REJECTS.
+        reviewService.review(tenant, application.application().id(), UUID.randomUUID(),
+                new ReviewService.ReviewRequest(KycApplication.ReviewerRole.MAKER,
+                        KycApplication.ReviewAction.APPROVE, null, null));
+        reviewService.review(tenant, application.application().id(), UUID.randomUUID(),
+                new ReviewService.ReviewRequest(KycApplication.ReviewerRole.CHECKER,
+                        KycApplication.ReviewAction.REJECT, ReasonCode.SANCTIONS_HIT,
+                        null));
+
+        // AND THE CALLER ASKS FOR AN APPROVAL ANYWAY.
+        assertThatThrownBy(() -> verdictService.decide(tenant, application.application().id(),
+                KycApplication.Verdict.APPROVE, null, Instant.now()))
+                .as("a verdict nobody reached must not be written — the trail says REJECT")
+                .isInstanceOf(WorkflowExceptions.IllegalTransition.class);
+
+        // AND NO VERDICT EXISTS.
+        assertThat(verdictService.verdict(tenant, application.application().id()))
+                .as("the refusal must leave NO verdict behind")
+                .isEmpty();
+    }
+
+    @Test
+    @DisplayName("a verdict on a case that MOVED after the review is REFUSED")
+    void aVerdictOnACaseThatMovedAfterTheReviewIsRefused() {
+        UUID tenant = UUID.randomUUID();
+        UUID maker = UUID.randomUUID();
+        UUID checker = UUID.randomUUID();
+
+        WorkflowService.SubmissionResult application = workflowService.submit(tenant,
+                UUID.randomUUID(),
+                new WorkflowService.Submission("CUST-24", List.of("PHONE_OTP"),
+                        ReviewModel.MAKER_CHECKER_BANK, null, null, null));
+
+        // THE MAKER AND THE CHECKER BOTH APPROVE — so the case is ACCEPTED, the
+        // four-eyes rule is satisfied, and the trail says the checker moved it out
+        // of PENDING_CHECKER.
+        reviewService.review(tenant, application.application().id(), maker,
+                new ReviewService.ReviewRequest(KycApplication.ReviewerRole.MAKER,
+                        KycApplication.ReviewAction.APPROVE, null, null));
+        reviewService.review(tenant, application.application().id(), checker,
+                new ReviewService.ReviewRequest(KycApplication.ReviewerRole.CHECKER,
+                        KycApplication.ReviewAction.APPROVE, null, null));
+
+        // AND THEN THE CASE IS MOVED ON — by somebody else, after the reviews, and
+        // for a reason that has nothing to do with the decision.
+        //
+        // The move is written to the trail, so the trail and the case still agree
+        // with each other. The trail now says: PENDING_MAKER → PENDING_CHECKER →
+        // ACCEPTED → ABANDONED. The deciding review — the checker's approval — is
+        // still recorded, and it is still LEGAL: a checker may approve a case that
+        // is waiting for the checker, and that is what they did.
+        tenantScope.inScope(tenant, () -> {
+            repository.updateStatus(application.application().id(),
+                    KycApplication.Status.ACCEPTED,
+                    KycApplication.Status.ABANDONED);
+
+            repository.insertTransition(tenant,
+                    application.application().id(),
+                    KycApplication.Status.ACCEPTED,
+                    KycApplication.Status.ABANDONED,
+                    null,
+                    null,
+                    null);
+
+            return null;
+        });
+
+        // THE VERDICT IS REFUSED.
+        //
+        // The reviews were legal when they were made, and the four-eyes rule is
+        // satisfied — so neither of those is the refusal. The refusal is that the
+        // case is no longer where the deciding review left it, and a verdict
+        // records an outcome against the case's state. A verdict written here
+        // would say "APPROVED" about a case that is ABANDONED.
+        assertThatThrownBy(() -> verdictService.decide(tenant, application.application().id(),
+                KycApplication.Verdict.APPROVE, null, Instant.now()))
+                .as("a case that moved after the review has no outcome the reviews produced "
+                        + "to record — the verdict would be about a case that is not there")
+                .isInstanceOf(WorkflowExceptions.IllegalTransition.class);
+
+        // AND NO VERDICT EXISTS.
+        assertThat(verdictService.verdict(tenant, application.application().id()))
+                .as("the refusal must leave NO verdict behind")
+                .isEmpty();
     }
 
     // -------------------------------------------------------------------------
@@ -500,8 +734,13 @@ class WorkflowModuleIT {
                 new WorkflowService.Submission("CUST-12", List.of("PHONE_OTP"),
                         ReviewModel.SINGLE_LEVEL, new java.math.BigDecimal("88.5"), RiskGrade.HIGH, null));
 
+        // TWO DISTINCT PEOPLE — because SINGLE_LEVEL is weaker segregation, not fewer
+        // people. The four-eyes floor is not configurable and it holds in every model.
         reviewService.review(tenant, application.application().id(), UUID.randomUUID(),
                 new ReviewService.ReviewRequest(KycApplication.ReviewerRole.MAKER,
+                        KycApplication.ReviewAction.APPROVE, null, null));
+        reviewService.review(tenant, application.application().id(), UUID.randomUUID(),
+                new ReviewService.ReviewRequest(KycApplication.ReviewerRole.CHECKER,
                         KycApplication.ReviewAction.APPROVE, null, null));
 
         VerdictService.VerdictOutcome outcome = verdictService.decide(tenant,
@@ -510,7 +749,7 @@ class WorkflowModuleIT {
 
         assertThat(outcome.verdict()).isPresent();
         assertThat(outcome.verdict().orElseThrow().decisionSource())
-                .isEqualTo(KycApplication.DecisionSource.MAKER);
+                .isEqualTo(KycApplication.DecisionSource.FOUR_EYES);
     }
 
     // -------------------------------------------------------------------------
@@ -528,8 +767,17 @@ class WorkflowModuleIT {
                 new WorkflowService.Submission("CUST-13", List.of("PHONE_OTP"),
                         ReviewModel.SINGLE_LEVEL, null, null, null));
 
+        // THE MAKER APPROVES — so the case reaches the checker queue, which is where a
+        // verdict is produced. workflow.md §6.4: the maker's approval moves the case to
+        // PENDING_CHECKER and writes no verdict.
         reviewService.review(tenant, application.application().id(), reviewer,
                 new ReviewService.ReviewRequest(KycApplication.ReviewerRole.MAKER,
+                        KycApplication.ReviewAction.APPROVE, null, null));
+
+        // AND THE CHECKER REJECTS. The checker's rejection is the final call
+        // (workflow.md §6.5), and it is what produces the verdict.
+        reviewService.review(tenant, application.application().id(), UUID.randomUUID(),
+                new ReviewService.ReviewRequest(KycApplication.ReviewerRole.CHECKER,
                         KycApplication.ReviewAction.REJECT, ReasonCode.SANCTIONS_HIT,
                         "An internal note the customer must never see"));
 
@@ -547,10 +795,51 @@ class WorkflowModuleIT {
         // THE REVIEW'S COMMENT IS ON THE CASE FILE, NOT IN THE VERDICT.
         //
         // The comment is one human's note for one human reading one case. It is never in a
-        // customer-facing response.
+        // customer-facing response. It is on the CHECKER's review — the second one —
+        // because that is the review that carries the reason.
         List<CaseReview> reviews = reviewService.reviews(tenant, application.application().id());
-        assertThat(reviews.get(0).comment())
+        assertThat(reviews).hasSize(2);
+        assertThat(reviews.get(1).comment())
                 .isEqualTo("An internal note the customer must never see");
+    }
+
+    @Test
+    @DisplayName("a maker's rejection ends the case at the MAKER stage, with NO verdict")
+    void aMakersRejectionEndsTheCaseAtTheMakerStageWithNoVerdict() {
+        UUID tenant = UUID.randomUUID();
+        UUID maker = UUID.randomUUID();
+
+        WorkflowService.SubmissionResult application = workflowService.submit(tenant,
+                UUID.randomUUID(),
+                new WorkflowService.Submission("CUST-24", List.of("PHONE_OTP"),
+                        ReviewModel.MAKER_CHECKER_BANK, null, null, null));
+
+        // THE MAKER REJECTS.
+        reviewService.review(tenant, application.application().id(), maker,
+                new ReviewService.ReviewRequest(KycApplication.ReviewerRole.MAKER,
+                        KycApplication.ReviewAction.REJECT, ReasonCode.SANCTIONS_HIT,
+                        null));
+
+        // THE CASE ENDS THERE. workflow.md §6.4: "reject → REJECTED (terminal at the
+        // Maker stage)", and the maker's decision writes case_reviews and
+        // case_status_history — NOT final_verdicts.
+        assertThat(workflowService.require(tenant, application.application().id()).status())
+                .isEqualTo(KycApplication.Status.REJECTED);
+
+        // AND THERE IS NO VERDICT TO RECORD.
+        //
+        // The verdict is the checker's outcome (workflow.md §6.5), and a case the
+        // checker never saw has no final verdict — writing one would put a two-party
+        // claim on an outcome that one person produced.
+        assertThatThrownBy(() -> verdictService.decide(tenant, application.application().id(),
+                KycApplication.Verdict.REJECT, ReasonCode.SANCTIONS_HIT, Instant.now()))
+                .as("a case rejected at the maker stage has no verdict — the checker never "
+                        + "saw it")
+                .isInstanceOf(WorkflowExceptions.IllegalTransition.class);
+
+        assertThat(verdictService.verdict(tenant, application.application().id()))
+                .as("the refusal must leave NO verdict behind")
+                .isEmpty();
     }
 
     // -------------------------------------------------------------------------
