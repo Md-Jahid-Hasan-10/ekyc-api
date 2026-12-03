@@ -73,7 +73,19 @@ class WorkflowMigrationsIT {
     }
 
     /**
-     * The six tables task 8.15 asks for.
+     * The tables in the workflow schema.
+     *
+     * <p>The first six are task 8.15's. The seventh, {@code audit_projection}, is task
+     * 5.13's — the projection the worker writes in the same transaction as the audit
+     * insert, so that the API can serve a case's decision trail from its OWN schema
+     * without querying the {@code audit} schema across a boundary it may not cross.
+     *
+     * <p>It is in this list so it inherits the six catalogue checks below: it exists, its
+     * RLS is enabled and forced, it carries the canonical policy with the canonical
+     * EXPRESSION, and it is granted to the app role. The checks that matter most for a
+     * projection are the same ones that matter most for the tables around it — because a
+     * projection with a broken policy is a tenant-isolation defect with a quieter failure
+     * mode than any of the others.
      */
     private static final List<String> WORKFLOW_TABLES = List.of(
             "kyc_applications",
@@ -81,7 +93,8 @@ class WorkflowMigrationsIT {
             "case_comments",
             "case_status_history",
             "case_locks",
-            "final_verdicts");
+            "final_verdicts",
+            "audit_projection");
 
     @BeforeAll
     static void migrate() {
@@ -109,8 +122,8 @@ class WorkflowMigrationsIT {
     // -------------------------------------------------------------------------
 
     @Test
-    @DisplayName("all six workflow tables exist")
-    void allSixTablesExist() throws SQLException {
+    @DisplayName("all the workflow tables exist")
+    void allWorkflowTablesExist() throws SQLException {
         for (String table : WORKFLOW_TABLES) {
             assertThat(tableExists("workflow", table))
                     .as("workflow.%s must exist", table)
@@ -133,12 +146,27 @@ class WorkflowMigrationsIT {
     }
 
     @Test
-    @DisplayName("every workflow table has the canonical tenant_isolation policy")
+    @DisplayName("every workflow table has EXACTLY ONE policy — the canonical tenant_isolation")
     void everyTableHasTheCanonicalPolicy() throws SQLException {
         for (String table : WORKFLOW_TABLES) {
+            // EXACTLY ONE, not "at least one".
+            //
+            // Postgres combines multiple PERMISSIVE policies with OR. So a second policy
+            // that matches every row — `USING (true)`, say — makes the table's reads
+            // unrestricted, and it does so SILENTLY: `pg_policies` still shows the
+            // canonical tenant_isolation policy, and a check that only asked for the
+            // policy's presence would pass.
+            //
+            // This is not a hypothetical. The behavioural tests below (the fail-closed
+            // and cross-tenant checks) DO catch it, but only for the tables they seed
+            // rows for — and the catalogue check is what covers every table, including
+            // the ones no behavioural test has reached yet.
             assertThat(policyNames("workflow", table))
-                    .as("workflow.%s must have a tenant_isolation policy", table)
-                    .contains("tenant_isolation");
+                    .as("workflow.%s must have EXACTLY ONE policy, and it must be "
+                            + "tenant_isolation. A second policy is combined with OR, so a "
+                            + "permissive one would open the table's reads to every tenant "
+                            + "while the catalogue still looked correct", table)
+                    .containsExactly("tenant_isolation");
         }
     }
 
