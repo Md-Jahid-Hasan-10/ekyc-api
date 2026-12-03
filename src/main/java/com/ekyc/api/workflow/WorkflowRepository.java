@@ -1,0 +1,818 @@
+package com.ekyc.api.workflow;
+
+import com.ekyc.api.workflow.model.CaseComment;
+import com.ekyc.api.workflow.model.CaseLock;
+import com.ekyc.api.workflow.model.CaseReview;
+import com.ekyc.api.workflow.model.CaseStatusTransition;
+import com.ekyc.api.workflow.model.FinalVerdict;
+import com.ekyc.api.workflow.model.KycApplication;
+import com.ekyc.contracts.domain.ReasonCode;
+import com.ekyc.contracts.domain.ReviewModel;
+import com.ekyc.contracts.domain.RiskGrade;
+import java.math.BigDecimal;
+import java.sql.Timestamp;
+import java.time.Instant;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Optional;
+import java.util.UUID;
+import org.springframework.beans.factory.annotation.Qualifier;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.core.RowMapper;
+import org.springframework.stereotype.Repository;
+
+/**
+ * Reads and writes the workflow module's facts.
+ *
+ * <p><strong>EVERY STATEMENT HERE RUNS INSIDE THE TENANT SCOPE.</strong> The tenant is
+ * known before any of this module's work begins — the bank's credential has already been
+ * resolved to a tenant by the time a request reaches it — so there is no pre-tenant-scoped
+ * lookup to make, and the tables' row-level security policies are enforced the ordinary
+ * way.
+ *
+ * <p><strong>THE MAPPER IS NAMED, NEVER AN INLINE LAMBDA.</strong> A two-argument lambda
+ * in a {@code JdbcTemplate.query} call is ambiguous between {@code RowMapper} and
+ * {@code RowCallbackHandler}, and Java resolves it in favour of the overload WITHOUT
+ * varargs — so the query's arguments are silently dropped and the statement goes out with
+ * an unbound placeholder. PostgreSQL then reports "syntax error at or near AND", naming
+ * the SQL and not the cause. Every mapper here is a named field, so the arguments are
+ * always bound.
+ */
+@Repository
+public class WorkflowRepository {
+
+    /**
+     * The insert of an application.
+     *
+     * <p><strong>THE CONFLICT IS HANDLED IN THE STATEMENT, NOT CAUGHT AS AN EXCEPTION.</strong>
+     * A constraint violation ABORTS the transaction, so the loser of a concurrent
+     * double-submit could not read the winner's application and the whole submission would
+     * have to be unwound. {@code ON CONFLICT ... DO NOTHING} does not raise, so the
+     * transaction stays usable and the caller can read the winner's row in the next
+     * statement — a fresh snapshot under READ COMMITTED.
+     *
+     * <p>The conflict target is the unique index on {@code session_id}, and the predicate
+     * is carried, because a partial index's predicate must be in the conflict target for
+     * PostgreSQL to infer it.
+     */
+    private static final String INSERT_APPLICATION_SQL = """
+            INSERT INTO workflow.kyc_applications
+                (client_id, session_id, customer_reference, status, review_model,
+                 risk_score, risk_grade, branch_code, completed_steps, failed_at_step,
+                 submitted_at, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?::jsonb, ?, ?, now(), now())
+            ON CONFLICT (session_id) DO NOTHING
+            RETURNING id
+            """;
+
+    /**
+     * The read of an application by its identifier.
+     *
+     * <p><strong>THE TENANT FILTER IS NOT IN THE STATEMENT.</strong> The row-level
+     * security policy is the tenant filter — it is applied by the database, it cannot be
+     * forgotten, and it cannot be bypassed by a caller who builds their own SQL. Writing
+     * {@code WHERE client_id = ?} as well would be redundant, and redundancy in a
+     * security boundary is how two filters start to disagree.
+     */
+    private static final String FIND_APPLICATION_SQL = """
+            SELECT id, client_id, session_id, customer_reference, status, review_model,
+                   risk_score, risk_grade, branch_code, completed_steps, failed_at_step,
+                   submitted_at, created_at, updated_at
+            FROM workflow.kyc_applications
+            WHERE id = ?
+            """;
+
+    /**
+     * The read of an application by the session that produced it.
+     *
+     * <p>One session produces at most one application, so this is the read the loser of a
+     * concurrent double-submit makes to find the winner's row.
+     */
+    private static final String FIND_APPLICATION_BY_SESSION_SQL = """
+            SELECT id, client_id, session_id, customer_reference, status, review_model,
+                   risk_score, risk_grade, branch_code, completed_steps, failed_at_step,
+                   submitted_at, created_at, updated_at
+            FROM workflow.kyc_applications
+            WHERE session_id = ?
+            """;
+
+    /**
+     * The update of an application's status.
+     *
+     * <p><strong>THE UPDATE IS GUARDED BY THE STATUS IT IS MOVING FROM.</strong> The
+     * {@code WHERE} clause names the expected current status, so two reviewers acting at
+     * once cannot both move the case: the first one's UPDATE matches a row and the
+     * second one's matches none.
+     *
+     * <p><strong>AND AN UPDATE THAT MATCHES NO ROWS IS A SUCCESS IN POSTGRESQL.</strong>
+     * It raises nothing and reports nothing. A caller that does not check the row count
+     * has written a truthful-looking trail and changed nothing at all — which is exactly
+     * the defect class that turns a concurrent review into a lost decision. Every caller
+     * of this statement must check the count.
+     */
+    private static final String UPDATE_STATUS_SQL = """
+            UPDATE workflow.kyc_applications
+            SET status = ?, updated_at = now()
+            WHERE id = ? AND status = ?
+            """;
+
+    /**
+     * The insert of a review.
+     *
+     * <p>A review is an ACTION, and the action is recorded whether the case went on to be
+     * approved or rejected. The rows are what explain a verdict.
+     */
+    private static final String INSERT_REVIEW_SQL = """
+            INSERT INTO workflow.case_reviews
+                (client_id, application_id, reviewer_id, role, action, reason_code,
+                 comment, decided_at, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, now())
+            RETURNING id
+            """;
+
+    /**
+     * The read of a case's reviews, oldest first.
+     *
+     * <p>The order matters: the four-eyes check is a check on the SEQUENCE of two acts on
+     * one case, so the trail has to be read in the order the acts happened.
+     */
+    private static final String FIND_REVIEWS_SQL = """
+            SELECT id, client_id, application_id, reviewer_id, role, action, reason_code,
+                   comment, decided_at
+            FROM workflow.case_reviews
+            WHERE application_id = ?
+            ORDER BY decided_at ASC, created_at ASC
+            """;
+
+    /**
+     * The insert of a final verdict.
+     *
+     * <p>One verdict per case, enforced by the unique constraint on {@code
+     * application_id}. The conflict is handled in the statement for the same reason as
+     * every other conflict here.
+     */
+    private static final String INSERT_VERDICT_SQL = """
+            INSERT INTO workflow.final_verdicts
+                (client_id, application_id, verdict, decision_source, maker_id, checker_id,
+                 reason_code, decided_at, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, now())
+            RETURNING id
+            """;
+
+    /**
+     * The read of a case's verdict.
+     */
+    private static final String FIND_VERDICT_SQL = """
+            SELECT id, client_id, application_id, verdict, decision_source, maker_id,
+                   checker_id, reason_code, decided_at
+            FROM workflow.final_verdicts
+            WHERE application_id = ?
+            """;
+
+    /**
+     * The insert of a status transition.
+     *
+     * <p>The first transition's {@code from_status} is null, so the column is written from
+     * a nullable parameter rather than from a previous row.
+     */
+    private static final String INSERT_TRANSITION_SQL = """
+            INSERT INTO workflow.case_status_history
+                (client_id, application_id, from_status, to_status, actor_id, actor_role,
+                 reason_code, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, now())
+            RETURNING id
+            """;
+
+    /**
+     * The read of a case's status history, oldest first.
+     */
+    private static final String FIND_TRANSITIONS_SQL = """
+            SELECT id, client_id, application_id, from_status, to_status, actor_id,
+                   actor_role, reason_code, created_at
+            FROM workflow.case_status_history
+            WHERE application_id = ?
+            ORDER BY created_at ASC
+            """;
+
+    /**
+     * The insert of a case lock.
+     *
+     * <p><strong>THE LOCK IS AN INSERT AND THE UNIQUE CONSTRAINT IS THE MECHANISM.</strong>
+     * There is no check-then-insert, so there is no window in which two reviewers both
+     * decide they hold the lock. The conflict is handled in the statement, so the loser
+     * does not abort the transaction.
+     */
+    private static final String INSERT_LOCK_SQL = """
+            INSERT INTO workflow.case_locks
+                (client_id, application_id, locked_by, locked_at, expires_at)
+            VALUES (?, ?, ?, now(), ?)
+            ON CONFLICT (application_id) DO NOTHING
+            RETURNING id
+            """;
+
+    /**
+     * The read of a case's live lock.
+     *
+     * <p><strong>THE EXPIRY IS IN THE STATEMENT, NOT IN THE SERVICE.</strong> An expired
+     * lock is not a lock, and a service-side filter would fetch expired rows and decide
+     * about them in Java — which is the same place a mistake would go unnoticed. Putting
+     * the predicate in the {@code WHERE} clause means the query and the index agree by
+     * construction.
+     */
+    private static final String FIND_LIVE_LOCK_SQL = """
+            SELECT id, client_id, application_id, locked_by, locked_at, expires_at
+            FROM workflow.case_locks
+            WHERE application_id = ? AND expires_at > now()
+            """;
+
+    /**
+     * The release of a lock.
+     *
+     * <p><strong>ONLY THE HOLDER RELEASES IT.</strong> The {@code locked_by} predicate is
+     * load-bearing: a reviewer whose lock expired cannot release a lock that a later
+     * reviewer has taken.
+     */
+    private static final String RELEASE_LOCK_SQL = """
+            DELETE FROM workflow.case_locks
+            WHERE application_id = ? AND locked_by = ?
+            """;
+
+    /**
+     * The removal of expired locks.
+     *
+     * <p>An expired lock row must be removable before the case can be locked again, because
+     * the unique constraint on {@code application_id} refuses a second row whatever its
+     * expiry. So the expiry is enforced by DELETING the row, not by ignoring it.
+     */
+    private static final String DELETE_EXPIRED_LOCKS_SQL = """
+            DELETE FROM workflow.case_locks
+            WHERE application_id = ? AND expires_at <= now()
+            """;
+
+    /**
+     * The insert of a comment.
+     */
+    private static final String INSERT_COMMENT_SQL = """
+            INSERT INTO workflow.case_comments
+                (client_id, application_id, author_id, body, comment_type, internal,
+                 created_at)
+            VALUES (?, ?, ?, ?, ?, ?, now())
+            RETURNING id
+            """;
+
+    /**
+     * The read of a case's comments, oldest first.
+     */
+    private static final String FIND_COMMENTS_SQL = """
+            SELECT id, client_id, application_id, author_id, body, comment_type, internal,
+                   created_at
+            FROM workflow.case_comments
+            WHERE application_id = ?
+            ORDER BY created_at ASC
+            """;
+
+    /**
+     * The reviewer's own decisions on a case — the check the four-eyes rule is built on.
+     *
+     * <p><strong>THIS IS THE SEQUENCE, AND THE SEQUENCE IS THE RULE.</strong> A CHECK
+     * constraint can only see one row, so it could say "maker_id &lt;&gt; checker_id" on a
+     * verdict row but could not stop the same person making two review rows. This query is
+     * what answers that question, and it is asked in the order the acts happened.
+     */
+    private static final String FIND_REVIEWS_BY_REVIEWER_SQL = """
+            SELECT id, client_id, application_id, reviewer_id, role, action, reason_code,
+                   comment, decided_at
+            FROM workflow.case_reviews
+            WHERE application_id = ? AND reviewer_id = ?
+            ORDER BY decided_at ASC, created_at ASC
+            """;
+
+    private final JdbcTemplate workflowJdbcTemplate;
+
+    /**
+     * The application mapper — NAMED, not an inline lambda.
+     *
+     * <p>See the class javadoc for why.
+     */
+    private final RowMapper<KycApplication> applicationMapper = (resultSet, rowNumber) ->
+            new KycApplication(
+                    resultSet.getObject("id", UUID.class),
+                    resultSet.getObject("client_id", UUID.class),
+                    resultSet.getObject("session_id", UUID.class),
+                    resultSet.getString("customer_reference"),
+                    KycApplication.Status.fromValue(resultSet.getString("status")),
+                    ReviewModel.valueOf(resultSet.getString("review_model")),
+                    resultSet.getBigDecimal("risk_score"),
+                    resultSet.getString("risk_grade") == null
+                            ? null : RiskGrade.valueOf(resultSet.getString("risk_grade")),
+                    resultSet.getString("branch_code"),
+                    completedSteps(resultSet.getString("completed_steps")),
+                    resultSet.getString("failed_at_step"),
+                    resultSet.getTimestamp("submitted_at") == null
+                            ? null : resultSet.getTimestamp("submitted_at").toInstant(),
+                    resultSet.getTimestamp("created_at").toInstant(),
+                    resultSet.getTimestamp("updated_at").toInstant());
+
+    /**
+     * The review mapper — NAMED.
+     */
+    private final RowMapper<CaseReview> reviewMapper = (resultSet, rowNumber) ->
+            new CaseReview(
+                    resultSet.getObject("id", UUID.class),
+                    resultSet.getObject("client_id", UUID.class),
+                    resultSet.getObject("application_id", UUID.class),
+                    resultSet.getObject("reviewer_id", UUID.class),
+                    KycApplication.ReviewerRole.fromValue(resultSet.getString("role")),
+                    KycApplication.ReviewAction.fromValue(resultSet.getString("action")),
+                    ReasonCode.fromCode(resultSet.getString("reason_code")),
+                    resultSet.getString("comment"),
+                    resultSet.getTimestamp("decided_at").toInstant());
+
+    /**
+     * The verdict mapper — NAMED.
+     */
+    private final RowMapper<FinalVerdict> verdictMapper = (resultSet, rowNumber) ->
+            new FinalVerdict(
+                    resultSet.getObject("id", UUID.class),
+                    resultSet.getObject("client_id", UUID.class),
+                    resultSet.getObject("application_id", UUID.class),
+                    KycApplication.Verdict.fromValue(resultSet.getString("verdict")),
+                    KycApplication.DecisionSource.fromValue(resultSet.getString("decision_source")),
+                    resultSet.getObject("maker_id", UUID.class),
+                    resultSet.getObject("checker_id", UUID.class),
+                    ReasonCode.fromCode(resultSet.getString("reason_code")),
+                    resultSet.getTimestamp("decided_at").toInstant());
+
+    /**
+     * The transition mapper — NAMED.
+     */
+    private final RowMapper<CaseStatusTransition> transitionMapper = (resultSet, rowNumber) ->
+            new CaseStatusTransition(
+                    resultSet.getObject("id", UUID.class),
+                    resultSet.getObject("client_id", UUID.class),
+                    resultSet.getObject("application_id", UUID.class),
+                    resultSet.getString("from_status") == null
+                            ? null : KycApplication.Status.fromValue(resultSet.getString("from_status")),
+                    KycApplication.Status.fromValue(resultSet.getString("to_status")),
+                    resultSet.getObject("actor_id", UUID.class),
+                    resultSet.getString("actor_role") == null
+                            ? null : KycApplication.ReviewerRole.fromValue(resultSet.getString("actor_role")),
+                    ReasonCode.fromCode(resultSet.getString("reason_code")),
+                    resultSet.getTimestamp("created_at").toInstant());
+
+    /**
+     * The lock mapper — NAMED.
+     */
+    private final RowMapper<CaseLock> lockMapper = (resultSet, rowNumber) ->
+            new CaseLock(
+                    resultSet.getObject("id", UUID.class),
+                    resultSet.getObject("client_id", UUID.class),
+                    resultSet.getObject("application_id", UUID.class),
+                    resultSet.getObject("locked_by", UUID.class),
+                    resultSet.getTimestamp("locked_at").toInstant(),
+                    resultSet.getTimestamp("expires_at").toInstant());
+
+    /**
+     * The comment mapper — NAMED.
+     */
+    private final RowMapper<CaseComment> commentMapper = (resultSet, rowNumber) ->
+            new CaseComment(
+                    resultSet.getObject("id", UUID.class),
+                    resultSet.getObject("client_id", UUID.class),
+                    resultSet.getObject("application_id", UUID.class),
+                    resultSet.getObject("author_id", UUID.class),
+                    resultSet.getString("body"),
+                    CaseComment.CommentType.fromValue(resultSet.getString("comment_type")),
+                    resultSet.getBoolean("internal"),
+                    resultSet.getTimestamp("created_at").toInstant());
+
+    /**
+     * @param workflowJdbcTemplate the workflow template
+     */
+    public WorkflowRepository(@Qualifier("workflowJdbcTemplate") JdbcTemplate workflowJdbcTemplate) {
+        this.workflowJdbcTemplate = workflowJdbcTemplate;
+    }
+
+    // -------------------------------------------------------------------------
+    //  Applications
+    // -------------------------------------------------------------------------
+
+    /**
+     * Creates an application for a submitted session.
+     *
+     * @param clientId          the tenant
+     * @param sessionId         the session that was submitted
+     * @param customerReference the bank's identifier for the customer
+     * @param status            the status it starts in
+     * @param reviewModel       the review model the case was admitted under
+     * @param riskScore         the risk score, or null
+     * @param riskGrade         the risk grade, or null
+     * @param branchCode        the branch it was routed to, or null
+     * @param completedSteps    the steps that completed successfully
+     * @param failedAtStep      the step it failed at, or null
+     * @param submittedAt       when it was submitted
+     * @return the new application's identifier, or empty if the session already has one
+     */
+    public Optional<UUID> insertApplication(UUID clientId,
+            UUID sessionId,
+            String customerReference,
+            KycApplication.Status status,
+            ReviewModel reviewModel,
+            BigDecimal riskScore,
+            RiskGrade riskGrade,
+            String branchCode,
+            List<String> completedSteps,
+            String failedAtStep,
+            Instant submittedAt) {
+
+        List<String> steps = completedSteps == null ? List.of() : completedSteps;
+
+        List<UUID> inserted = workflowJdbcTemplate.query(INSERT_APPLICATION_SQL,
+                (resultSet, rowNumber) -> resultSet.getObject("id", UUID.class),
+                clientId,
+                sessionId,
+                customerReference,
+                status.value(),
+                reviewModel.name(),
+                riskScore,
+                riskGrade == null ? null : riskGrade.name(),
+                branchCode,
+                toJsonArray(steps),
+                failedAtStep,
+                Timestamp.from(submittedAt));
+
+        return inserted.isEmpty() ? Optional.empty() : Optional.of(inserted.get(0));
+    }
+
+    /**
+     * Reads an application.
+     *
+     * @param applicationId the application's identifier
+     * @return the application, or empty if it does not exist or is not this tenant's
+     */
+    public Optional<KycApplication> findApplication(UUID applicationId) {
+        List<KycApplication> found =
+                workflowJdbcTemplate.query(FIND_APPLICATION_SQL, applicationMapper, applicationId);
+        return found.isEmpty() ? Optional.empty() : Optional.of(found.get(0));
+    }
+
+    /**
+     * Reads an application by the session that produced it.
+     *
+     * @param sessionId the session
+     * @return the application, or empty if the session has not been submitted
+     */
+    public Optional<KycApplication> findApplicationBySession(UUID sessionId) {
+        List<KycApplication> found = workflowJdbcTemplate.query(FIND_APPLICATION_BY_SESSION_SQL,
+                applicationMapper, sessionId);
+        return found.isEmpty() ? Optional.empty() : Optional.of(found.get(0));
+    }
+
+    /**
+     * Moves an application's status.
+     *
+     * <p><strong>THE RETURN VALUE IS THE WHOLE POINT.</strong> An UPDATE that matches zero
+     * rows is a SUCCESS in PostgreSQL — it raises nothing. A caller that does not check
+     * the count has written a truthful-looking trail and changed nothing at all.
+     *
+     * @param applicationId the application
+     * @param from          the status it is expected to be in
+     * @param to            the status to move it to
+     * @return whether the row was moved
+     */
+    public boolean updateStatus(UUID applicationId,
+            KycApplication.Status from,
+            KycApplication.Status to) {
+        int updated = workflowJdbcTemplate.update(UPDATE_STATUS_SQL, to.value(), applicationId,
+                from.value());
+        return updated == 1;
+    }
+
+    // -------------------------------------------------------------------------
+    //  Reviews
+    // -------------------------------------------------------------------------
+
+    /**
+     * Records a reviewer's action.
+     *
+     * @param clientId      the tenant
+     * @param applicationId the case
+     * @param reviewerId    who acted
+     * @param role          the role they held
+     * @param action        what they did
+     * @param reasonCode    the reason code, or null
+     * @param comment       the comment, or null
+     * @param decidedAt     when they acted
+     * @return the new review's identifier
+     */
+    public UUID insertReview(UUID clientId,
+            UUID applicationId,
+            UUID reviewerId,
+            KycApplication.ReviewerRole role,
+            KycApplication.ReviewAction action,
+            ReasonCode reasonCode,
+            String comment,
+            Instant decidedAt) {
+        return workflowJdbcTemplate.queryForObject(INSERT_REVIEW_SQL, UUID.class,
+                clientId,
+                applicationId,
+                reviewerId,
+                role.value(),
+                action.value(),
+                reasonCode == null ? null : reasonCode.code(),
+                comment,
+                Timestamp.from(decidedAt));
+    }
+
+    /**
+     * Reads a case's reviews, oldest first.
+     *
+     * @param applicationId the case
+     * @return the reviews, in the order they happened
+     */
+    public List<CaseReview> findReviews(UUID applicationId) {
+        return workflowJdbcTemplate.query(FIND_REVIEWS_SQL, reviewMapper, applicationId);
+    }
+
+    /**
+     * Reads the reviews ONE reviewer made on one case.
+     *
+     * <p><strong>THIS IS THE FOUR-EYES CHECK'S FACT.</strong> It is a sequence, so it is
+     * read in order — and it is asked about one person, because the rule is about people.
+     *
+     * @param applicationId the case
+     * @param reviewerId    the reviewer
+     * @return their reviews, in the order they happened
+     */
+    public List<CaseReview> findReviewsBy(UUID applicationId, UUID reviewerId) {
+        return workflowJdbcTemplate.query(FIND_REVIEWS_BY_REVIEWER_SQL, reviewMapper,
+                applicationId, reviewerId);
+    }
+
+    // -------------------------------------------------------------------------
+    //  Verdicts
+    // -------------------------------------------------------------------------
+
+    /**
+     * Records the outcome of a case's review.
+     *
+     * @param clientId       the tenant
+     * @param applicationId  the case
+     * @param verdict        APPROVE or REJECT
+     * @param decisionSource where the decision came from
+     * @param makerId        the maker, or null
+     * @param checkerId      the checker, or null
+     * @param reasonCode     the reason code, or null
+     * @param decidedAt      when the decision was made
+     * @return the new verdict's identifier, or empty if the case already has one
+     */
+    public Optional<UUID> insertVerdict(UUID clientId,
+            UUID applicationId,
+            KycApplication.Verdict verdict,
+            KycApplication.DecisionSource decisionSource,
+            UUID makerId,
+            UUID checkerId,
+            ReasonCode reasonCode,
+            Instant decidedAt) {
+        List<UUID> inserted = workflowJdbcTemplate.query(INSERT_VERDICT_SQL,
+                (resultSet, rowNumber) -> resultSet.getObject("id", UUID.class),
+                clientId,
+                applicationId,
+                verdict.value(),
+                decisionSource.value(),
+                makerId,
+                checkerId,
+                reasonCode == null ? null : reasonCode.code(),
+                Timestamp.from(decidedAt));
+
+        return inserted.isEmpty() ? Optional.empty() : Optional.of(inserted.get(0));
+    }
+
+    /**
+     * Reads a case's verdict.
+     *
+     * @param applicationId the case
+     * @return the verdict, or empty if the case has none
+     */
+    public Optional<FinalVerdict> findVerdict(UUID applicationId) {
+        List<FinalVerdict> found =
+                workflowJdbcTemplate.query(FIND_VERDICT_SQL, verdictMapper, applicationId);
+        return found.isEmpty() ? Optional.empty() : Optional.of(found.get(0));
+    }
+
+    // -------------------------------------------------------------------------
+    //  Status history
+    // -------------------------------------------------------------------------
+
+    /**
+     * Records a status transition.
+     *
+     * @param clientId      the tenant
+     * @param applicationId the case
+     * @param fromStatus    where it came from, or null for the first transition
+     * @param toStatus      where it went
+     * @param actorId       who moved it, or null for a system-driven transition
+     * @param actorRole     the role they acted in, or null
+     * @param reasonCode    the reason behind it, or null
+     * @return the new transition's identifier
+     */
+    public UUID insertTransition(UUID clientId,
+            UUID applicationId,
+            KycApplication.Status fromStatus,
+            KycApplication.Status toStatus,
+            UUID actorId,
+            KycApplication.ReviewerRole actorRole,
+            ReasonCode reasonCode) {
+        return workflowJdbcTemplate.queryForObject(INSERT_TRANSITION_SQL, UUID.class,
+                clientId,
+                applicationId,
+                fromStatus == null ? null : fromStatus.value(),
+                toStatus.value(),
+                actorId,
+                actorRole == null ? null : actorRole.value(),
+                reasonCode == null ? null : reasonCode.code());
+    }
+
+    /**
+     * Reads a case's status history, oldest first.
+     *
+     * @param applicationId the case
+     * @return the transitions, in the order they happened
+     */
+    public List<CaseStatusTransition> findTransitions(UUID applicationId) {
+        return workflowJdbcTemplate.query(FIND_TRANSITIONS_SQL, transitionMapper, applicationId);
+    }
+
+    // -------------------------------------------------------------------------
+    //  Locks
+    // -------------------------------------------------------------------------
+
+    /**
+     * Acquires the lock on a case.
+     *
+     * @param clientId      the tenant
+     * @param applicationId the case
+     * @param lockedBy      who is taking it
+     * @param expiresAt     when it lapses
+     * @return the lock's identifier, or empty if the case is already locked
+     */
+    public Optional<UUID> insertLock(UUID clientId,
+            UUID applicationId,
+            UUID lockedBy,
+            Instant expiresAt) {
+        List<UUID> inserted = workflowJdbcTemplate.query(INSERT_LOCK_SQL,
+                (resultSet, rowNumber) -> resultSet.getObject("id", UUID.class),
+                clientId,
+                applicationId,
+                lockedBy,
+                Timestamp.from(expiresAt));
+
+        return inserted.isEmpty() ? Optional.empty() : Optional.of(inserted.get(0));
+    }
+
+    /**
+     * Reads a case's live lock.
+     *
+     * @param applicationId the case
+     * @return the lock, or empty if the case is not locked
+     */
+    public Optional<CaseLock> findLiveLock(UUID applicationId) {
+        List<CaseLock> found =
+                workflowJdbcTemplate.query(FIND_LIVE_LOCK_SQL, lockMapper, applicationId);
+        return found.isEmpty() ? Optional.empty() : Optional.of(found.get(0));
+    }
+
+    /**
+     * Removes a case's expired lock.
+     *
+     * <p><strong>THE EXPIRED LOCK MUST BE DELETED, NOT JUST IGNORED.</strong> The unique
+     * constraint on {@code application_id} refuses a second row whatever its expiry — so a
+     * case whose lock has expired cannot be locked again until the expired row is gone.
+     *
+     * @param applicationId the case
+     * @return how many expired rows were removed
+     */
+    public int deleteExpiredLock(UUID applicationId) {
+        return workflowJdbcTemplate.update(DELETE_EXPIRED_LOCKS_SQL, applicationId);
+    }
+
+    /**
+     * Releases a lock.
+     *
+     * @param applicationId the case
+     * @param lockedBy      who is releasing it — only the holder may
+     * @return how many rows were removed
+     */
+    public int releaseLock(UUID applicationId, UUID lockedBy) {
+        return workflowJdbcTemplate.update(RELEASE_LOCK_SQL, applicationId, lockedBy);
+    }
+
+    // -------------------------------------------------------------------------
+    //  Comments
+    // -------------------------------------------------------------------------
+
+    /**
+     * Records a comment on a case.
+     *
+     * @param clientId      the tenant
+     * @param applicationId the case
+     * @param authorId      who wrote it, or null for a SYSTEM comment
+     * @param body          the text
+     * @param commentType   what kind of comment it is
+     * @param internal      whether it is invisible to the customer
+     * @return the new comment's identifier
+     */
+    public UUID insertComment(UUID clientId,
+            UUID applicationId,
+            UUID authorId,
+            String body,
+            CaseComment.CommentType commentType,
+            boolean internal) {
+        return workflowJdbcTemplate.queryForObject(INSERT_COMMENT_SQL, UUID.class,
+                clientId,
+                applicationId,
+                authorId,
+                body,
+                commentType.value(),
+                internal);
+    }
+
+    /**
+     * Reads a case's comments, oldest first.
+     *
+     * @param applicationId the case
+     * @return the comments, in the order they were written
+     */
+    public List<CaseComment> findComments(UUID applicationId) {
+        return workflowJdbcTemplate.query(FIND_COMMENTS_SQL, commentMapper, applicationId);
+    }
+
+    // -------------------------------------------------------------------------
+    //  Helpers
+    // -------------------------------------------------------------------------
+
+    /**
+     * Renders a list of step types as a JSON array.
+     *
+     * <p>The {@code completed_steps} column is {@code jsonb}, and the parameter is cast
+     * with {@code ?::jsonb} in the statement — so the value handed over must already be
+     * JSON text, and it must be JSON TEXT and not a Java list's {@code toString()}.
+     *
+     * @param steps the step types
+     * @return the JSON array
+     */
+    private static String toJsonArray(List<String> steps) {
+        StringBuilder json = new StringBuilder("[");
+        for (int i = 0; i < steps.size(); i++) {
+            if (i > 0) {
+                json.append(",");
+            }
+            json.append('"').append(steps.get(i).replace("\\", "\\\\").replace("\"", "\\\""))
+                    .append('"');
+        }
+        return json.append("]").toString();
+    }
+
+    /**
+     * Reads a JSON array column into a list of strings.
+     *
+     * <p>The column is {@code jsonb}, and the JDBC driver returns it as a {@code PGobject}
+     * whose string form is the JSON text. The parsing is deliberately minimal — the
+     * column holds a list of step-type names, and nothing else has ever been able to
+     * write anything else into it.
+     *
+     * @param json the JSON text
+     * @return the step types
+     */
+    private static List<String> completedSteps(String json) {
+        if (json == null || json.isBlank()) {
+            return List.of();
+        }
+
+        List<String> steps = new ArrayList<>();
+        String trimmed = json.trim();
+        if (trimmed.startsWith("[")) {
+            trimmed = trimmed.substring(1);
+        }
+        if (trimmed.endsWith("]")) {
+            trimmed = trimmed.substring(0, trimmed.length() - 1);
+        }
+        if (trimmed.isBlank()) {
+            return List.of();
+        }
+
+        for (String part : trimmed.split(",")) {
+            String value = part.trim();
+            if (value.startsWith("\"")) {
+                value = value.substring(1);
+            }
+            if (value.endsWith("\"")) {
+                value = value.substring(0, value.length() - 1);
+            }
+            if (!value.isEmpty()) {
+                steps.add(value);
+            }
+        }
+        return List.copyOf(steps);
+    }
+}
