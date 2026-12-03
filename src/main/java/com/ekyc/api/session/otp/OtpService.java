@@ -3,7 +3,10 @@ package com.ekyc.api.session.otp;
 import com.ekyc.api.session.FieldEncryptionService;
 import com.ekyc.api.session.SessionExceptions;
 import com.ekyc.api.session.SessionTenantScope;
+import com.ekyc.api.session.step.SessionStepRepository;
+import com.ekyc.api.session.step.StepOutcomeParser;
 import com.ekyc.contracts.domain.ReasonCode;
+import com.ekyc.contracts.domain.StepType;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.Map;
@@ -128,19 +131,23 @@ public class OtpService {
 
     private final SessionTenantScope tenantScope;
 
+    private final SessionStepRepository stepRepository;
+
     public OtpService(
             OtpRepository repository,
             OtpSender sender,
             OtpCodeGenerator codeGenerator,
             OtpProperties properties,
             FieldEncryptionService encryption,
-            SessionTenantScope tenantScope) {
+            SessionTenantScope tenantScope,
+            SessionStepRepository stepRepository) {
         this.repository = repository;
         this.sender = sender;
         this.codeGenerator = codeGenerator;
         this.properties = properties;
         this.encryption = encryption;
         this.tenantScope = tenantScope;
+        this.stepRepository = stepRepository;
     }
 
     /**
@@ -500,8 +507,76 @@ public class OtpService {
         int attemptNumber = repository.nextAttemptNumber(sessionId, channel);
         repository.recordAttempt(clientId, sessionId, channel, attemptNumber, true);
 
+        // THE STEP IS COMPLETED. THIS IS WHAT MAKES THE JOURNEY CONTINUABLE.
+        //
+        // The step engine's prerequisite gate reads `session_steps.status = 'SUCCESS'`.
+        // The OTP steps are completed by THIS module and not by the generic step
+        // endpoint, because proving ownership of a contact is a two-request conversation
+        // (send, then verify) rather than one submission.
+        //
+        // Without this line the customer would verify their phone number perfectly and
+        // then be told "the PHONE_OTP step must be completed first" when they attempted
+        // the next step. The journey would verify the contact and then refuse to
+        // continue — and every unit test would be green, because nothing asserted that
+        // the step advanced.
+        //
+        // The completion is inside the scope and inside the transaction, so the step's
+        // status and its result row are written together or not at all.
+        stepRepository.completeExternalVerification(clientId, sessionId,
+                stepTypeOf(channel),
+                resultJsonFor(channel, binding.get().masked(), binding.get().hash()),
+                StepOutcomeParser.PLATFORM_PROVIDER,
+                StepOutcomeParser.PLATFORM_MODEL_VERSION, now);
+
         return new Verification(
                 new OtpVerified(channel, binding.get().masked(), binding.get().hash()), null);
+    }
+
+    /**
+     * The step a channel completes.
+     *
+     * <p><strong>THE MAPPING IS EXPLICIT AND IT IS THE ONLY PLACE THE MAPPING EXISTS.</strong>
+     * A channel names the CONTACT and a step names the STAGE of the journey, and today
+     * each channel happens to have exactly one step. That correspondence is a fact of
+     * this platform's configuration, not a coincidence to be discovered at runtime — and
+     * putting it in one method means there is one place to change when a second step
+     * ever needs the same channel.
+     *
+     * @param channel which channel
+     * @return the step that channel completes
+     */
+    private StepType stepTypeOf(OtpChannel channel) {
+        return channel == OtpChannel.PHONE ? StepType.PHONE_OTP : StepType.EMAIL_OTP;
+    }
+
+    /**
+     * The result payload the step's result row carries.
+     *
+     * <p><strong>THE FIELD NAMES COME FROM THE STEP REGISTRY, NOT FROM HERE.</strong> The
+     * registry declares the success field for {@code PHONE_OTP} as {@code phoneBound} and
+     * for {@code EMAIL_OTP} as {@code emailBound}, and task 9.6 — the notification module
+     * — reads that field to decide whether an address may be delivered to. If this method
+     * invented its own field names, the two would disagree and an address the customer
+     * never proved they own would be treated as deliverable.
+     *
+     * <p><strong>IT RECORDS THAT THE CONTACT WAS VERIFIED, AND NEVER THE CONTACT
+     * ITSELF.</strong> The masked form is in the row because a masked form is safe to
+     * read in a support screen and a support screen is exactly where an operator looks
+     * when a customer says "I never got the code". The hash is in the row because a
+     * lookup needs it. The plaintext is in NO row, and never will be.
+     *
+     * @param channel which channel
+     * @param masked  the confirmed contact, masked
+     * @param hash    the confirmed contact's hash
+     * @return the result payload, as JSON
+     */
+    private String resultJsonFor(OtpChannel channel, String masked, String hash) {
+        String boundField = channel == OtpChannel.PHONE ? "phoneBound" : "emailBound";
+
+        return "{\"" + boundField + "\":true,"
+                + "\"channel\":\"" + channel.purpose() + "\","
+                + "\"masked\":\"" + masked + "\","
+                + "\"hash\":\"" + hash + "\"}";
     }
 
     /**

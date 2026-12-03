@@ -109,6 +109,46 @@ public class SessionStepRepository {
             VALUES (?, ?, ?, ?, ?::jsonb, ?, ?, ?, ?)
             """;
 
+    /**
+     * The update that completes a step verified OUTSIDE the generic step endpoint.
+     *
+     * <p><strong>WHY THIS EXISTS, AND WHY IT IS NOT THE SAME STATEMENT AS
+     * {@link #RECORD_ATTEMPT_SQL}.</strong> A step is normally completed by
+     * {@code POST /verify/v1/steps/{stepType}}, which is where the four gates live. But
+     * the OTP steps are completed by the OTP module's own endpoints, because proving
+     * ownership of a phone number is a two-request conversation (send, then verify) and
+     * not a single submission. The OTP module therefore completes the step itself — and
+     * if it did not, the step would stay PENDING forever and the customer would be
+     * refused every later step by the prerequisite gate.
+     *
+     * <p><strong>THE GATES ARE NOT BYPASSED, THEY ARE NOT APPLICABLE.</strong> The
+     * tenant-enabled gate and the prerequisite gate are about whether a step may be
+     * attempted; the OTP module cannot attempt a step the tenant disabled, because the
+     * pinned step row carries {@code enabled = false} and this statement matches on the
+     * step type alone. So this statement MUST also refuse to complete a step that is
+     * disabled, and it does — the {@code enabled} predicate is in the WHERE clause, so a
+     * disabled step matches no row and the completion is refused.
+     *
+     * <p><strong>THE REPLAY GUARD IS HONOURED BY THE SAME PREDICATE.</strong> A step
+     * that has already passed cannot be completed a second time: {@code status <> 'SUCCESS'}
+     * is in the WHERE clause, so a second verification matches no row.
+     *
+     * <p><strong>THE ATTEMPT COUNTER MOVES TOO.</strong> The step row's {@code attempts}
+     * is the step's budget, and a verification is an attempt at the step. Leaving it at
+     * zero would mean the step engine's fourth gate — the retry budget — could never
+     * fire for a step the OTP module owns.
+     */
+    private static final String COMPLETE_EXTERNAL_SQL = """
+            UPDATE session.session_steps
+            SET attempts = attempts + 1,
+                status = 'SUCCESS',
+                started_at = COALESCE(started_at, ?),
+                completed_at = ?
+            WHERE session_id = ? AND step_type = ? AND enabled = true
+              AND status <> 'SUCCESS'
+            RETURNING attempts
+            """;
+
     private final JdbcTemplate sessionJdbcTemplate;
 
     public SessionStepRepository(
@@ -245,6 +285,57 @@ public class SessionStepRepository {
                 clientId, sessionId, stepType.name(), status.name(),
                 result == null ? "{}" : result,
                 providerName, modelVersion, reasonCode, reasonDetail);
+    }
+
+    /**
+     * Completes a step that was verified outside the generic step endpoint.
+     *
+     * <p>MUST run inside the tenant scope.
+     *
+     * <p><strong>THIS IS THE PATH THE OTP MODULE USES, AND IT IS THE REASON A CUSTOMER
+     * CAN FINISH THE JOURNEY AT ALL.</strong> The step engine's prerequisite gate reads
+     * {@code session_steps.status = 'SUCCESS'}. If a verified OTP did not write that,
+     * then a customer who had proved they own their phone number would still be told
+     * "the PHONE_OTP step must be completed first" when they attempted the next step —
+     * a journey that verifies the contact and then refuses to continue.
+     *
+     * <p><strong>AND IT IS APPEND-ONLY ON THE EVIDENCE SIDE.</strong> The step row's
+     * status is the current state; the result row is the history. A step that has been
+     * verified once has one result row, and a second verification is refused by the
+     * predicate before it can append a second one.
+     *
+     * @param clientId  the tenant
+     * @param sessionId the session
+     * @param stepType  which step
+     * @param result    the result payload, as JSON
+     * @param providerName  which provider produced it
+     * @param modelVersion  which model version of that provider
+     * @param now         the moment of the verification
+     * @return the step's attempt count after the completion, or empty if the step was
+     *         already passed, disabled, or is not part of this session
+     */
+    public Optional<Integer> completeExternalVerification(UUID clientId, UUID sessionId,
+            StepType stepType, String result, String providerName, String modelVersion,
+            Instant now) {
+
+        Timestamp timestamp = Timestamp.from(now);
+
+        Optional<Integer> attempts = sessionJdbcTemplate.query(COMPLETE_EXTERNAL_SQL,
+                (resultSet, rowNum) -> resultSet.getInt("attempts"),
+                timestamp, timestamp, sessionId, stepType.name())
+                .stream().findFirst();
+
+        if (attempts.isEmpty()) {
+            // The step is disabled, already passed, or is not part of this session. No
+            // result row is appended either — a result for a step that did not complete
+            // would be evidence of something that did not happen.
+            return Optional.empty();
+        }
+
+        insertResult(clientId, sessionId, stepType, StepStatus.SUCCESS,
+                result, providerName, modelVersion, null, null);
+
+        return attempts;
     }
 
     /**

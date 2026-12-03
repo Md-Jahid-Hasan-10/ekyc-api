@@ -154,7 +154,8 @@ class OtpModuleIT {
         sender = new RecordingSender();
 
         otpService = new OtpService(repository, sender, new OtpCodeGenerator(), otpProperties,
-                encryption, tenantScope);
+                encryption, tenantScope,
+                new com.ekyc.api.session.step.SessionStepRepository(sessionTemplate));
     }
 
     // -------------------------------------------------------------------------
@@ -179,6 +180,140 @@ class OtpModuleIT {
         // THE CONTACT IS ON THE SESSION ROW.
         assertThat(queryString("SELECT phone_masked FROM session.kyc_sessions WHERE id = '"
                 + sessionId + "'")).isEqualTo("***5678");
+    }
+
+    @Test
+    @DisplayName("a verified code COMPLETES its step — the journey can continue")
+    void aVerifiedCodeCompletesItsStep() throws SQLException {
+        UUID tenant = seedTenant();
+        UUID sessionId = createSession(tenant, "CUST-STEP");
+
+        // THE STEP STARTS PENDING.
+        assertThat(queryString("SELECT status FROM session.session_steps "
+                + "WHERE session_id = '" + sessionId + "' AND step_type = 'PHONE_OTP'"))
+                .isEqualTo("PENDING");
+
+        otpService.issueForPhone(tenant, sessionId, "01712345678");
+        String code = sender.lastCode();
+        otpService.verify(tenant, sessionId, OtpChannel.PHONE, code);
+
+        // THE STEP IS NOW SUCCESS. This is the assertion that was MISSING, and its
+        // absence is why the defect shipped: every test in the module was green while
+        // the customer was permanently blocked.
+        //
+        // The step engine's prerequisite gate reads `status = 'SUCCESS'` from THIS
+        // table. Without the row, a customer who had proved they own their phone
+        // number was told "the PHONE_OTP step must be completed first" when they
+        // attempted the next step.
+        assertThat(queryString("SELECT status FROM session.session_steps "
+                + "WHERE session_id = '" + sessionId + "' AND step_type = 'PHONE_OTP'"))
+                .isEqualTo("SUCCESS");
+
+        // AND THE STEP CARRIES ITS EVIDENCE: one result row, and it says the contact
+        // was VERIFIED — never the contact itself.
+        assertThat(queryInt("SELECT count(*) FROM session.step_results "
+                + "WHERE session_id = '" + sessionId + "' AND step_type = 'PHONE_OTP'"))
+                .isEqualTo(1);
+
+        String result = queryString("SELECT result::text FROM session.step_results "
+                + "WHERE session_id = '" + sessionId + "' AND step_type = 'PHONE_OTP'");
+
+        // THE RESULT SAYS THE CONTACT WAS BOUND. The field name is the one the STEP
+        // REGISTRY declares for PHONE_OTP — `phoneBound` — and task 9.6 reads that field
+        // to decide whether an address may be delivered to. So the field name is a
+        // CONTRACT, not a detail.
+        //
+        // Postgres normalises the JSON's key order, so the assertion is on the VALUE and
+        // not on the key order — the key order is the database's business.
+        assertThat(result).contains("\"phoneBound\": true").contains("\"channel\": \"PHONE\"");
+        assertThat(result).doesNotContain("01712345678");
+    }
+
+    @Test
+    @DisplayName("a verified code does NOT complete a step the tenant DISABLED")
+    void aVerifiedCodeDoesNotCompleteADisabledStep() throws SQLException {
+        UUID tenant = seedTenant();
+        UUID sessionId = createSession(tenant, "CUST-DISABLED");
+
+        // THE TENANT DISABLES THE STEP after the session was created.
+        //
+        // THE STEP IS NOT REQUIRED, so the schema's
+        // `ck_session_steps_required_not_disabled` permits it. A REQUIRED step cannot be
+        // disabled — the schema refuses that, which is the right refusal: a journey with
+        // a required-but-disabled step can never complete, so the state is not storable.
+        try (Connection connection = ownerConnection();
+                Statement statement = connection.createStatement()) {
+            statement.executeUpdate(
+                    "UPDATE session.session_steps SET enabled = false, required = false "
+                            + "WHERE session_id = '" + sessionId + "' AND step_type = 'PHONE_OTP'");
+        }
+
+        otpService.issueForPhone(tenant, sessionId, "01712345678");
+        String code = sender.lastCode();
+        otpService.verify(tenant, sessionId, OtpChannel.PHONE, code);
+
+        // The step is NOT completed, and NO result row is appended — a result for a step
+        // that did not complete would be evidence of something that did not happen.
+        assertThat(queryString("SELECT status FROM session.session_steps "
+                + "WHERE session_id = '" + sessionId + "' AND step_type = 'PHONE_OTP'"))
+                .isEqualTo("PENDING");
+
+        assertThat(queryInt("SELECT count(*) FROM session.step_results "
+                + "WHERE session_id = '" + sessionId + "' AND step_type = 'PHONE_OTP'"))
+                .isZero();
+    }
+
+    @Test
+    @DisplayName("a verified EMAIL code COMPLETES the EMAIL_OTP step")
+    void aVerifiedEmailCodeCompletesTheEmailStep() throws SQLException {
+        UUID tenant = seedTenantWithEmailStep();
+        UUID sessionId = createSession(tenant, "CUST-EMAILSTEP");
+
+        otpService.issueForEmail(tenant, sessionId, "customer@example.com");
+        String code = sender.codeFor("customer@example.com");
+        otpService.verify(tenant, sessionId, OtpChannel.EMAIL, code);
+
+        assertThat(queryString("SELECT status FROM session.session_steps "
+                + "WHERE session_id = '" + sessionId + "' AND step_type = 'EMAIL_OTP'"))
+                .isEqualTo("SUCCESS");
+
+        // THE SUCCESS FIELD IS THE ONE THE REGISTRY DECLARES — `emailBound`. Task 9.6
+        // reads that field to decide whether the address may be delivered to, so the
+        // field name is a CONTRACT and not a detail.
+        String result = queryString("SELECT result::text FROM session.step_results "
+                + "WHERE session_id = '" + sessionId + "' AND step_type = 'EMAIL_OTP'");
+
+        assertThat(result).contains("\"emailBound\": true");
+        assertThat(result).doesNotContain("customer@example.com");
+    }
+
+    @Test
+    @DisplayName("an email that was NEVER verified leaves NO step result — 9.6 must skip it")
+    void anUnverifiedEmailLeavesNoStepResult() throws SQLException {
+        UUID tenant = seedTenantWithEmailStep();
+        UUID sessionId = createSession(tenant, "CUST-UNVERIFIED");
+
+        // THE SESSION CARRIES AN EMAIL, BUT THE TENANT NEVER ENABLED THE EMAIL_OTP
+        // STEP FOR IT — so the address is an UNVERIFIED CLAIM.
+        //
+        // The address is still stored (encrypted and hashed, never in plaintext), which
+        // is correct: storing a claim is not the same as proving it.
+        otpService.issueForEmail(tenant, sessionId, "customer@example.com");
+        String code = sender.codeFor("customer@example.com");
+
+        // THE CODE IS NEVER SUBMITTED. The email stays an unverified claim.
+        assertThat(queryInt("SELECT count(*) FROM session.step_results "
+                + "WHERE session_id = '" + sessionId + "' AND step_type = 'EMAIL_OTP'"))
+                .isZero();
+
+        assertThat(queryString("SELECT status FROM session.session_steps "
+                + "WHERE session_id = '" + sessionId + "' AND step_type = 'EMAIL_OTP'"))
+                .isNotEqualTo("SUCCESS");
+
+        // AND THE ADDRESS IS STILL THERE, IN ITS THREE FORMS — but only the masked form
+        // is readable without the key.
+        assertThat(queryString("SELECT customer_email_masked FROM session.kyc_sessions "
+                + "WHERE id = '" + sessionId + "'")).isEqualTo("c***@example.com");
     }
 
     @Test
@@ -555,6 +690,47 @@ class OtpModuleIT {
 
         CURRENT_TENANT.set(tenant);
         return tenant;
+    }
+
+    /**
+     * Seeds a tenant whose configuration carries an optional EMAIL_OTP step.
+     *
+     * <p><strong>THE EMAIL STEP IS OPTIONAL, AND A TENANT MAY ENABLE OR DISABLE IT.</strong>
+     * It is enabled here so the EMAIL path can be exercised end to end — the step
+     * exists, the challenge is written, the code is verified and the step completes.
+     */
+    private UUID seedTenantWithEmailStep() throws SQLException {
+        UUID tenant = seedTenant();
+
+        try (Connection connection = ownerConnection();
+                Statement statement = connection.createStatement()) {
+            UUID versionId = queryUuid(
+                    "SELECT id FROM client.config_versions WHERE client_id = '"
+                            + tenant + "' AND status = 'PUBLISHED' LIMIT 1");
+
+            statement.executeUpdate(
+                    "INSERT INTO client.module_config (client_id, config_version_id, "
+                            + "step_type, enabled, required, position, depends_on) VALUES ('"
+                            + tenant + "', '" + versionId + "', 'EMAIL_OTP', true, false, 1, "
+                            + "'[]'::jsonb)");
+        }
+
+        return tenant;
+    }
+
+    /**
+     * Reads a UUID as the OWNER, with the current tenant stated.
+     */
+    private UUID queryUuid(String sql) throws SQLException {
+        try (Connection connection = ownerConnection();
+                Statement statement = connection.createStatement()) {
+            statement.execute("SELECT set_config('app.client_id', '"
+                    + CURRENT_TENANT.get() + "', false)");
+            try (ResultSet resultSet = statement.executeQuery(sql)) {
+                resultSet.next();
+                return (UUID) resultSet.getObject(1);
+            }
+        }
     }
 
     /**

@@ -183,7 +183,33 @@ class OtpGuardTest {
         properties.setCodeDigits(6);
 
         return new OtpService(repository, sender, new OtpCodeGenerator(), properties,
-                encryption(), scope());
+                encryption(), scope(), new FakeStepRepository());
+    }
+
+    /**
+     * A fake step repository.
+     *
+     * <p><strong>THE STEP COMPLETION IS RECORDED, NOT IGNORED.</strong> The guard test
+     * is about the RESPONSE, but a fake that silently dropped the step completion would
+     * let the very defect this task has — a verified OTP that does not advance the step
+     * — pass unnoticed here as well as in the integration test. So the fake records it.
+     */
+    private static final class FakeStepRepository
+            extends com.ekyc.api.session.step.SessionStepRepository {
+
+        private final Map<String, Integer> completed = new java.util.HashMap<>();
+
+        private FakeStepRepository() {
+            super(null);
+        }
+
+        @Override
+        public java.util.Optional<Integer> completeExternalVerification(UUID clientId,
+                UUID sessionId, com.ekyc.contracts.domain.StepType stepType, String result,
+                String providerName, String modelVersion, Instant now) {
+            return java.util.Optional.of(completed.merge(
+                    sessionId + "|" + stepType.name(), 1, Integer::sum));
+        }
     }
 
     /**
