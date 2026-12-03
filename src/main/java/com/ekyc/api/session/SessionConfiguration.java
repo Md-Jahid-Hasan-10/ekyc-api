@@ -17,6 +17,7 @@ import org.springframework.context.annotation.Configuration;
  * for the same reason.
  */
 @Configuration
-@EnableConfigurationProperties({SessionProperties.class, EncryptionProperties.class})
+@EnableConfigurationProperties({SessionProperties.class, EncryptionProperties.class,
+        com.ekyc.api.session.otp.OtpProperties.class})
 public class SessionConfiguration {
 }

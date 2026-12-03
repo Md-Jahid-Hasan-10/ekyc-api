@@ -87,7 +87,7 @@ public class SessionTenantScope {
     }
 
     /**
-     * The seam the unit test uses: the scope with an INJECTED transaction template.
+     * The seam a unit test uses: the scope with an INJECTED transaction template.
      *
      * <p><strong>WHY IT EXISTS, AND WHAT IT IS NOT.</strong> The production constructor
      * builds the transaction manager from the session pool, and that binding is the whole
@@ -99,14 +99,19 @@ public class SessionTenantScope {
      * ThreadLocal is still managed — the test asserts on real behaviour. What the test
      * replaces is the DATABASE, and only the database.
      *
-     * <p>It is package-private, so it is reachable from the test in the same package and
-     * from nowhere else.
+     * <p><strong>IT IS PUBLIC BECAUSE THE OTP MODULE'S TEST LIVES IN ANOTHER
+     * PACKAGE.</strong> The OTP guard's test proves a property of the RESPONSE, and that
+     * test must run without a database — the enumeration guard holds whether or not the
+     * contact was known, and that holds no matter what the repository does. The OTP
+     * package is {@code com.ekyc.api.session.otp} and this class is in
+     * {@code com.ekyc.api.session}, so a package-private constructor is not reachable from
+     * where the test is.
      *
      * @param sessionJdbcTemplate the session template
      * @param gatewayProperties   the gateway properties
      * @param transactions        the transaction template
      */
-    SessionTenantScope(
+    public SessionTenantScope(
             JdbcTemplate sessionJdbcTemplate,
             GatewayProperties gatewayProperties,
             TransactionOperations transactions) {

@@ -431,3 +431,34 @@ ekyc:
     # production deploy that forgot to set it fails the startup validator rather than
     # sending real customers to localhost.
     web-base-url: ${EKYC_WEB_BASE_URL:http://localhost:3000}
+
+  # ---------------------------------------------------------------------------
+  # The OTP step — task 8.3.
+  #
+  # THE TTL AND THE TWO BUDGETS ARE SEPARATE, AND EACH ONE STOPS A DIFFERENT ABUSE.
+  #
+  #   ttl             five minutes. How long a code stays usable. Long enough to
+  #                   find the message and type the code; short enough that a code
+  #                   left in an inbox is not worth stealing later.
+  #   max-attempts    five. How many times a code may be SUBMITTED. This is the
+  #                   brute-force budget — six digits is a million possibilities,
+  #                   and five guesses is negligible where a hundred is not.
+  #   max-resends     three. How many times a code may be RESENT within the
+  #                   window. This is the SEND budget — it stops a script using
+  #                   the endpoint to spam a phone number, which is an attack on
+  #                   the customer, not on the code.
+  #
+  # A customer who never received the code needs a resend. A customer who
+  # received five codes and mistyped all of them needs a lock. The two are
+  # different failures and get different budgets.
+  #
+  # NOTE: there is no "which provider" setting here. The provider is chosen by
+  # ekyc.providers.sms.name and ekyc.providers.email.name, and the prod profile's
+  # ProdProfileProviderGuard already refuses to start if either names a mock.
+  # ---------------------------------------------------------------------------
+  otp:
+    ttl: ${EKYC_OTP_TTL:5m}
+    max-attempts: ${EKYC_OTP_MAX_ATTEMPTS:5}
+    max-resends: ${EKYC_OTP_MAX_RESENDS:3}
+    resend-window: ${EKYC_OTP_RESEND_WINDOW:1h}
+    code-digits: ${EKYC_OTP_CODE_DIGITS:6}
