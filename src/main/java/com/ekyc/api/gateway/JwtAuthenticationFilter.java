@@ -105,6 +105,37 @@ public class JwtAuthenticationFilter extends OncePerRequestFilter {
      */
     public static final String SESSION_TOKEN_HEADER = "X-Session-Token";
 
+    /**
+     * The paths under {@code /verify/v1/} that do NOT need a session token.
+     *
+     * <p><strong>THE RESUME ENDPOINT IS THE ONE PLACE ON THE HOSTED FLOW WHERE THE
+     * CALLER HAS NO CREDENTIAL YET.</strong> Every other {@code /verify/v1/**} route is
+     * reached by a customer who has already exchanged a handoff code and holds a session
+     * token. The resume endpoint is the opposite: it is how a customer who has LOST or
+     * NEVER HAD that token gets one back.
+     *
+     * <p>So the resume route is exempt — and ONLY the resume route. The exemption is an
+     * EXACT PREFIX LIST, not a wildcard, for the same reason
+     * {@link ApiKeyAuthenticationFilter#EXEMPT_PATH_PREFIXES} is one: a prefix that
+     * matched the whole {@code /verify/v1/} namespace would exempt every customer route
+     * on the platform, and the session token would become optional across the hosted
+     * flow. A test asserts the list holds exactly one entry.
+     *
+     * <p><strong>THE EXEMPTION DOES NOT MAKE THE ENDPOINT UNSAFE — THE CREDENTIAL IS IN
+     * THE REQUEST BODY.</strong> The resume route accepts a resume TOKEN (a 256-bit
+     * single-use secret) or a phone number plus a six-digit code. Neither is a platform
+     * credential; both are the specific credential for this one operation. The endpoint's
+     * own guards are what make it safe: the token is single-use and session-bound, the
+     * code has an attempt budget, and the response says nothing about whether the phone
+     * is known (scenario #22).
+     *
+     * <p><strong>AND THE ENDPOINT IS THE TIGHTEST RATE-LIMITED IN THE SYSTEM.</strong> The
+     * rate limiter treats it as an enumeration surface and gives it ten requests per
+     * minute per IP. See {@link RateLimitFilter}.
+     */
+    static final List<String> VERIFY_EXEMPT_PATH_PREFIXES = List.of(
+            "/verify/v1/resume");
+
     private final JwtProperties jwtProperties;
 
     private final GatewayProperties gatewayProperties;
@@ -142,11 +173,139 @@ public class JwtAuthenticationFilter extends OncePerRequestFilter {
         }
 
         if (isVerify) {
+            // THE RESUME ROUTE IS EXEMPT. A customer who has lost their session token has
+            // no credential to present, and this endpoint is how they get one back. See
+            // VERIFY_EXEMPT_PATH_PREFIXES.
+            if (isVerifyExempt(path)) {
+                authenticateResume(request, response, filterChain);
+                return;
+            }
             authenticateCustomer(request, response, filterChain);
             return;
         }
 
         filterChain.doFilter(request, response);
+    }
+
+    /**
+     * Authenticates a request to the resume route.
+     *
+     * <p><strong>THE ROUTE IS THE PLATFORM'S ONE CUSTOMER-FACING ENDPOINT THAT DOES NOT
+     * DEMAND A CREDENTIAL, AND IT STILL REFUSES THE WRONG KIND OF ONE.</strong>
+     *
+     * <p>The exemption is not "anything goes". It is:
+     *
+     * <ul>
+     *   <li><strong>No credential at all</strong> — allowed through, unauthenticated.
+     *       This is the normal case: the customer has a phone number and nothing else.</li>
+     *   <li><strong>A live session token</strong> — allowed through, and AUTHENTICATED. A
+     *       customer who still holds their token may present it; there is no reason to
+     *       refuse it, and the resume route ignores it.</li>
+     *   <li><strong>A dead session token</strong> — allowed through, UNAUTHENTICATED. This
+     *       is the case the route exists for: the customer's token stopped working and
+     *       they are here to get a new one. Refusing them with a 401 would be answering a
+     *       question they did not ask — and the resume route's own answer ("that link is
+     *       not valid") is the useful one.</li>
+     *   <li><strong>A staff JWT</strong> — REFUSED with a 401. A bank employee's JWT is
+     *       not a customer's credential, and a customer route that honoured one would
+     *       break the interchangeability this filter exists to prevent.</li>
+     * </ul>
+     *
+     * <p><strong>THE ROUTE IS TIGHTLY RATE-LIMITED, WHICH IS THE OTHER HALF OF THE
+     * SAFETY.</strong> Ten requests a minute per IP. See {@link RateLimitFilter}.
+     */
+    private void authenticateResume(HttpServletRequest request, HttpServletResponse response,
+            FilterChain filterChain) throws ServletException, IOException {
+
+        // A STAFF JWT IS REFUSED, AND THIS CHECK COMES FIRST.
+        //
+        // The order matters. A caller who presents ONLY a staff JWT has no session token,
+        // so a check that looked for the session token first would classify them as "no
+        // credential at all" and let them through. The exemption is for callers who have
+        // no CREDENTIAL — it is not a route on which a bank employee's JWT is honoured.
+        String authorization = request.getHeader(jwtProperties.getBearerHeader());
+        if (authorization != null && authorization.startsWith(jwtProperties.getBearerPrefix())) {
+            log.info("A staff JWT was presented to the resume route");
+            writeUnauthorized(response);
+            return;
+        }
+
+        String presented = request.getHeader(SESSION_TOKEN_HEADER);
+
+        if (presented == null || presented.isBlank()) {
+            // No session token. This is the ordinary case for this route, and the route
+            // carries its own credential in its body.
+            filterChain.doFilter(request, response);
+            return;
+        }
+
+        Optional<SessionTokenResolver.ResolvedSession> resolved =
+                sessionTokenResolver.resolve(presented);
+
+        if (resolved.isEmpty()) {
+            // An unknown token. The route does not need one, so the request continues
+            // unauthenticated. The resume route's own answer is the useful one.
+            log.info("An unresolvable session token was presented to the resume route");
+            filterChain.doFilter(request, response);
+            return;
+        }
+
+        SessionTokenResolver.ResolvedSession session = resolved.get();
+
+        if (!"IN_PROGRESS".equals(session.status())) {
+            // The session is over. The token is dead — and the customer is here precisely
+            // because it is. The route does not need a live token, so it continues
+            // unauthenticated, and the resume flow decides what to do.
+            log.info("A session token for a {} session was presented to the resume route",
+                    session.status());
+            filterChain.doFilter(request, response);
+            return;
+        }
+
+        Environment environment = gatewayProperties.getEnvironment();
+        if (session.environment() != null && session.environment() != environment) {
+            log.info("A session token was issued for {} but this service serves {}",
+                    session.environment(), environment);
+            writeUnauthorized(response);
+            return;
+        }
+
+        // A LIVE session token. Authenticate it, so the tenant is on the request.
+        TenantIdentity identity = new TenantIdentity(session.clientId(), environment);
+
+        UsernamePasswordAuthenticationToken authentication =
+                new UsernamePasswordAuthenticationToken(identity, null,
+                        List.of(CredentialKind.SESSION_TOKEN.asAuthority()));
+        authentication.setDetails(session.sessionId());
+        SecurityContextHolder.getContext().setAuthentication(authentication);
+
+        try {
+            filterChain.doFilter(request, response);
+        } finally {
+            SecurityContextHolder.clearContext();
+        }
+    }
+
+    /**
+     * Whether a path under {@code /verify/v1/} is exempt from the session token.
+     *
+     * <p><strong>THE MATCH IS A PREFIX, AND THE LIST IS EXACTLY ONE ENTRY.</strong> A
+     * prefix that matched the whole namespace would exempt every customer route on the
+     * platform. A test asserts the list's size, so a future edit that widens it fails.
+     *
+     * @param path the request path
+     * @return true if the path needs no session token
+     */
+    static boolean isVerifyExempt(String path) {
+        if (path == null) {
+            return false;
+        }
+        for (String prefix : VERIFY_EXEMPT_PATH_PREFIXES) {
+            if (path.startsWith(prefix)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     // -------------------------------------------------------------------------

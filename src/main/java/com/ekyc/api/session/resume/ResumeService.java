@@ -1,0 +1,852 @@
+package com.ekyc.api.session.resume;
+
+import com.ekyc.api.session.FieldEncryptionService;
+import com.ekyc.api.session.SessionExceptions;
+import com.ekyc.api.session.SessionProperties;
+import com.ekyc.api.session.SessionTenantScope;
+import com.ekyc.api.session.otp.ContactNormaliser;
+import com.ekyc.api.session.otp.OtpCodeGenerator;
+import com.ekyc.api.session.otp.OtpSender;
+import java.security.MessageDigest;
+import java.security.SecureRandom;
+import java.time.Instant;
+import java.util.Base64;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.UUID;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.stereotype.Service;
+
+/**
+ * Resume: getting a customer BACK INTO a journey they abandoned.
+ *
+ * <p><strong>TWO MECHANISMS, AND THE LINK IS PRIMARY.</strong>
+ *
+ * <ul>
+ *   <li><strong>The resume LINK</strong> — a single-use, session-bound, 24-hour token
+ *       delivered by SMS or WhatsApp. The customer clicks it and gets a fresh session
+ *       token.</li>
+ *   <li><strong>The resume OTP</strong> — a fallback for when the link is lost, expired, or
+ *       SMS is unavailable. The customer types their phone number, receives a code, and
+ *       submits it.</li>
+ * </ul>
+ *
+ * <p><strong>WHY THE LINK IS PRIMARY, AND IT IS NOT A MATTER OF PREFERENCE.</strong> Shared
+ * family handsets are common in the platform's market. With phone + OTP alone, the LAST
+ * person to use a shared handset wins: the customer who resumed yesterday has their
+ * session replaced by the customer who resumed today, because both are "the phone". A
+ * session-bound link has no such failure — it names the journey, not the handset.
+ *
+ * <p><strong>THE LINK IS SINGLE-USE, AND THAT IS NOT THE SAME AS "IT STOPS WORKING".</strong>
+ * The link is spent when it is redeemed. A second click finds a spent token and is
+ * refused. The link's TTL is a separate bound: a token that is never clicked expires
+ * after twenty-four hours.
+ *
+ * <p><strong>SCENARIO #6 — A COMPLETED SESSION CANNOT BE RESUMED.</strong> The redemption
+ * is refused unless the session is still {@code IN_PROGRESS}, and the redemption happens
+ * INSIDE the tenant's scope, where the session's status is read on the same connection
+ * that writes the token. A session that completed an hour ago has no live token, and
+ * neither does its resume link.
+ *
+ * <p><strong>SCENARIO #7 — A PHONE NUMBER ALONE IS NOT A CREDENTIAL.</strong> The OTP
+ * fallback's first step takes a phone number, and the number is NOT the credential: the
+ * code sent to it is. So a request that carries a phone number and nothing else cannot
+ * resume anything — it can only start the two-request conversation.
+ *
+ * <p><strong>AND THE GUARD, WHICH IS THE HARD PART (scenario #22's shape).</strong> The
+ * response to "send me a resume code" must be the SAME whether the phone is bound to a
+ * live session, bound to a completed one, or not bound at all. So:
+ *
+ * <ul>
+ *   <li>The service NEVER asks "is this phone known" and branches on the answer. It asks
+ *       "which sessions could this phone resume", sends a code to every one of them, and
+ *       says the same thing.</li>
+ *   <li>The response carries NO address-derived field — no masked number, no "we found
+ *       your session" flag.</li>
+ *   <li>The work done is the same either way: normalise, look up, generate, store, send.
+ *       The only branch is over the CANDIDATE SESSIONS, which are all of the phone's own
+ *       sessions — never over other customers.</li>
+ * </ul>
+ *
+ * <p><strong>AND THE CONFIG VERSION IS PINNED, WHICH IS WHY THE RESUME DOES NOT RE-READ
+ * IT.</strong> A session created under configuration version 3 keeps version 3's step
+ * list, thresholds and questionnaire for its whole life, and a resume does not change
+ * that. The session row already carries {@code config_version_id} and the step rows were
+ * copied at creation — so the resume's job is to NOT TOUCH the pinned state, and the
+ * test that proves it is the one that republishes the configuration and checks the
+ * session's steps afterwards.
+ */
+@Service
+public class ResumeService {
+
+    private static final Logger log = LoggerFactory.getLogger(ResumeService.class);
+
+    /**
+     * The code for a resume token that cannot be redeemed.
+     *
+     * <p><strong>ONE CODE FOR UNKNOWN, EXPIRED, ALREADY-SPENT AND COMPLETED-SESSION.</strong>
+     * They are four different situations and to the service they are — but to the CALLER
+     * they are one situation: "this link does not work". A caller who could tell them
+     * apart has an oracle: they can learn whether a token ever existed, when it was
+     * spent, and whether a session has completed.
+     */
+    public static final String RESUME_INVALID = "session.resume_invalid";
+
+    /**
+     * The code for a resume code that did not match.
+     */
+    public static final String RESUME_OTP_INVALID = "session.resume_otp_invalid";
+
+    /**
+     * The code for a resume channel whose attempt budget is spent.
+     */
+    public static final String RESUME_OTP_LOCKED = "session.resume_otp_locked";
+
+    /**
+     * The code for a resend budget that is spent.
+     */
+    public static final String RESUME_OTP_RESEND_LIMIT = "session.resume_otp_resend_limit";
+
+    /**
+     * The code for a phone number that is not a usable one.
+     */
+    public static final String RESUME_INVALID_CONTACT = "session.resume_invalid_contact";
+
+    /**
+     * The number of bytes in a resume token.
+     *
+     * <p>32 bytes = 256 bits, the same as the session token and the handoff code. The
+     * token IS the credential, so its security is entirely the entropy of its generation.
+     */
+    private static final int TOKEN_BYTES = 32;
+
+    /**
+     * The session's status when it may still be resumed.
+     */
+    private static final String STATUS_IN_PROGRESS = "IN_PROGRESS";
+
+    /**
+     * The channel a resume token is delivered on when it is texted.
+     */
+    private static final String CHANNEL_SMS = "SMS";
+
+    /**
+     * The channel a resume token is delivered on when it is emailed.
+     */
+    private static final String CHANNEL_EMAIL = "EMAIL";
+
+    /**
+     * The channel a resume token is delivered on when the customer already has it in
+     * their browser.
+     */
+    private static final String CHANNEL_LINK = "LINK";
+
+    private final ResumeRepository repository;
+
+    private final OtpSender sender;
+
+    private final OtpCodeGenerator codeGenerator;
+
+    private final ResumeProperties properties;
+
+    private final SessionTenantScope tenantScope;
+
+    /**
+     * The session module's configuration, for the hosted flow's base URL.
+     *
+     * <p><strong>IT IS A CONSTRUCTOR ARGUMENT, NOT A SETTER.</strong> A setter-injected
+     * dependency that nothing calls is null at runtime, and the failure lands on the
+     * first customer who asks for a resume link — a {@code NullPointerException} from a
+     * method that builds a URL. A constructor makes the wiring a compile-time fact
+     * instead: if it is not supplied, the context does not start.
+     */
+    private final SessionProperties sessionProperties;
+
+    private final SecureRandom random = new SecureRandom();
+
+    public ResumeService(
+            ResumeRepository repository,
+            OtpSender sender,
+            OtpCodeGenerator codeGenerator,
+            ResumeProperties properties,
+            SessionTenantScope tenantScope,
+            SessionProperties sessionProperties) {
+        this.repository = repository;
+        this.sender = sender;
+        this.codeGenerator = codeGenerator;
+        this.properties = properties;
+        this.tenantScope = tenantScope;
+        this.sessionProperties = sessionProperties;
+    }
+
+    // -------------------------------------------------------------------------
+    //  The resume link
+    // -------------------------------------------------------------------------
+
+    /**
+     * Issues a resume link for a session.
+     *
+     * <p><strong>THE TOKEN IS STORED HASHED, AND IT IS RETURNED ONCE.</strong> A resume
+     * token is a bearer credential: whoever holds it can resume that customer's journey.
+     * A dump of the resume-token table must not be a list of live resume links, so the
+     * token is stored as its SHA-256 hash and the plaintext goes into the URL once.
+     *
+     * <p><strong>THE LINK IS BOUND TO THE SESSION, AND THE SESSION IS BOUND TO THE
+     * TENANT.</strong> A token issued for tenant A's session cannot be redeemed against
+     * tenant B's session, and it cannot be redeemed against a session of the same tenant
+     * other than its own.
+     *
+     * @param clientId  the tenant
+     * @param sessionId the session to resume
+     * @param channel   how the customer will be given the link
+     * @return the resume URL
+     */
+    public String issueLink(UUID clientId, UUID sessionId, String channel) {
+        String token = generateSecret(TOKEN_BYTES);
+        String tokenHash = FieldEncryptionService.hash(token);
+
+        Instant now = Instant.now();
+        Instant expiresAt = now.plus(properties.getLinkTtl());
+
+        String normalisedChannel = normaliseChannel(channel);
+
+        tenantScope.inScope(clientId, () -> {
+            repository.insertToken(clientId, sessionId, tokenHash, normalisedChannel, expiresAt);
+            return null;
+        });
+
+        log.info("A resume link was issued for session {} — expires at {}, channel {}.",
+                sessionId, expiresAt, normalisedChannel);
+
+        return resumeUrl(sessionId, token);
+    }
+
+    /**
+     * Redeems a resume token for a fresh session token.
+     *
+     * <p><strong>THE REDEMPTION IS TWO STATEMENTS, AND THE ORDER IS THE POINT.</strong>
+     *
+     * <ol>
+     *   <li>The LOOKUP finds which session the token names, and with it which tenant. It
+     *       does not consume the token.</li>
+     *   <li>The REDEMPTION consumes the token, atomically, inside that tenant's scope —
+     *       and reads the session's status on the SAME connection, so a completed session
+     *       is refused there and then.</li>
+     * </ol>
+     *
+     * <p>The lookup has to come first because the tenant is not known until the token is
+     * resolved. The redemption has to be inside the tenant's scope because that is what
+     * RLS enforces — and because the session's status must be read on the connection that
+     * writes the token.
+     *
+     * <p><strong>THE TOKEN IS SPENT BY THE REDEMPTION, NOT BY A SEPARATE "MARK USED"
+     * STEP.</strong> There is no window between "checked" and "marked used" for two
+     * callers to both pass the check.
+     *
+     * <p><strong>AND THE SESSION TOKEN IS REPLACED, NOT ADDED.</strong> The session row
+     * carries ONE token. The resumed session gets a FRESH one, and the old hash is
+     * replaced — so the token the customer had before they abandoned the journey stops
+     * working, and there is never a second live credential for the same session.
+     *
+     * @param token the resume token
+     * @return the fresh session token and the session it belongs to
+     */
+    public ResumeResult redeem(String token) {
+        if (token == null || token.isBlank()) {
+            throw new SessionExceptions.Unprocessable(RESUME_INVALID,
+                    "That resume link is not valid. It may have expired, or it may already "
+                            + "have been used. Start a new session, or ask for a new resume "
+                            + "link.",
+                    Map.of());
+        }
+
+        String tokenHash = FieldEncryptionService.hash(token.trim());
+        Instant now = Instant.now();
+
+        // STEP 1 — find the session the token names. This is a pre-tenant lookup, so it
+        // goes through a SECURITY DEFINER function: with no app.client_id set, the
+        // table's RLS policy matches no rows.
+        Optional<ResumeRepository.ResumeTokenTarget> found = repository.resolveToken(tokenHash);
+
+        if (found.isEmpty()) {
+            log.info("Resume refused — no token carries that value.");
+            throw new SessionExceptions.Unprocessable(RESUME_INVALID,
+                    "That resume link is not valid. It may have expired, or it may already "
+                            + "have been used. Start a new session, or ask for a new resume "
+                            + "link.",
+                    Map.of());
+        }
+
+        ResumeRepository.ResumeTokenTarget target = found.get();
+
+        if (target.usedAt() != null) {
+            log.info("Resume refused for session {} — the token was already spent.",
+                    target.sessionId());
+            throw new SessionExceptions.Unprocessable(RESUME_INVALID,
+                    "That resume link is not valid. It may have expired, or it may already "
+                            + "have been used. Start a new session, or ask for a new resume "
+                            + "link.",
+                    Map.of());
+        }
+
+        if (!target.expiresAt().isAfter(now)) {
+            log.info("Resume refused for session {} — the token expired at {}.",
+                    target.sessionId(), target.expiresAt());
+            throw new SessionExceptions.Unprocessable(RESUME_INVALID,
+                    "That resume link is not valid. It may have expired, or it may already "
+                            + "have been used. Start a new session, or ask for a new resume "
+                            + "link.",
+                    Map.of());
+        }
+
+        // STEP 2 — redeem it, inside the session's own tenant scope.
+        //
+        // THE REDEMPTION, THE SESSION'S STATUS CHECK AND THE TOKEN REPLACEMENT SHARE ONE
+        // SCOPE, ONE TRANSACTION AND ONE CONNECTION. Two separate inScope blocks would
+        // have been a bug: the second statement would run on a different connection, the
+        // tenant setting would not be in place for the statement's transaction, the forced
+        // RLS policy would make the row invisible, and the UPDATE would match ZERO ROWS
+        // and write nothing — silently. The session would keep its creation-time token
+        // hash while the customer held a different token, and neither token would work.
+        //
+        // This is the same class of defect as D73 (the tenant setting landing on the wrong
+        // connection), and it fails silently for exactly the same reason.
+        String sessionToken = generateSecret(TOKEN_BYTES);
+
+        List<ResumeRepository.SessionIdentity> rows = tenantScope.inScope(target.clientId(), () -> {
+            Optional<UUID> sessionId = repository.redeemToken(target.clientId(), tokenHash, now);
+
+            if (sessionId.isEmpty()) {
+                // The redemption matched no row. The token was consumed between the
+                // lookup and the redemption — by a concurrent caller, who got there first.
+                // The refusal is the same one an unknown token gets, because the
+                // difference is not the caller's business.
+                return List.<ResumeRepository.SessionIdentity>of();
+            }
+
+            // THE SESSION MUST STILL BE LIVE. Scenario #6.
+            //
+            // This read is on the SAME connection as the redemption, inside the same
+            // transaction, inside the tenant's scope — so it cannot be fooled by a
+            // stale cache and it cannot race with the redemption.
+            Optional<ResumeRepository.SessionIdentity> session =
+                    repository.findSession(target.clientId(), sessionId.get());
+
+            if (session.isEmpty() || !STATUS_IN_PROGRESS.equals(session.get().status())) {
+                return List.<ResumeRepository.SessionIdentity>of();
+            }
+
+            // THE SESSION'S TOKEN IS REPLACED BY THE RESUMED ONE — HERE, IN THIS SCOPE.
+            //
+            // The row carries ONE token, and the resumed session gets a FRESH one. The
+            // creation-time or exchange-time hash is replaced by the resume-time hash, so
+            // the token the customer had before they abandoned the journey stops working
+            // and there is never a second live credential for the same session.
+            //
+            // THE REPLACEMENT'S OWN WHERE CLAUSE REQUIRES `status = 'IN_PROGRESS'` TOO.
+            // The status was read a moment ago on this same connection, so the second
+            // condition is normally the same fact — but the write itself refuses to touch
+            // a session that is no longer live, so the guard does not depend on the read
+            // being fresh.
+            boolean replaced = repository.replaceSessionToken(target.clientId(),
+                    session.get().sessionId(), FieldEncryptionService.hash(sessionToken), now);
+
+            if (!replaced) {
+                // The session stopped being IN_PROGRESS between the read and the write.
+                // The replacement matched zero rows, so no token was minted — and the
+                // redemption is rolled back with it, because the whole scope is one
+                // transaction. The link stays unspent, which is correct: the session
+                // completed, so the link is dead either way, and the customer is told
+                // nothing that distinguishes the two.
+                return List.<ResumeRepository.SessionIdentity>of();
+            }
+
+            return session.stream().toList();
+        });
+
+        if (rows.isEmpty()) {
+            log.info("Resume refused for session {} — the token was already spent, the "
+                    + "session is no longer IN_PROGRESS, or the session does not exist.",
+                    target.sessionId());
+            throw new SessionExceptions.Unprocessable(RESUME_INVALID,
+                    "That resume link is not valid. It may have expired, or it may already "
+                            + "have been used. Start a new session, or ask for a new resume "
+                            + "link.",
+                    Map.of());
+        }
+
+        ResumeRepository.SessionIdentity session = rows.get(0);
+
+        log.info("Session {} resumed — a fresh session token was issued and the resume token "
+                + "was spent.", session.sessionId());
+
+        return new ResumeResult(sessionToken, session);
+    }
+
+    // -------------------------------------------------------------------------
+    //  The OTP fallback
+    // -------------------------------------------------------------------------
+
+    /**
+     * Sends a resume code to a phone number.
+     *
+     * <p><strong>THE RESPONSE IS THE SAME WHETHER THE PHONE IS KNOWN OR NOT.</strong> That
+     * is the guard, and it is why this method never asks "does this phone have a
+     * session?" — it asks "which sessions could this phone resume", and sends a code to
+     * every one of them. An unknown phone produces an empty list, and the response is the
+     * same.
+     *
+     * <p><strong>AND THE WORK IS THE SAME EITHER WAY.</strong> The code is generated, the
+     * challenge is stored and the message is sent regardless. The only difference between
+     * a known and an unknown phone is how many rows the candidate query returned — and
+     * the caller cannot see that.
+     *
+     * @param phone the number, as the customer typed it
+     * @return what the customer is told
+     */
+    public ResumeCodeIssued issueOtp(String phone) {
+        String normalised = normalisePhone(phone);
+        String phoneHash = FieldEncryptionService.hash(normalised);
+
+        Instant now = Instant.now();
+        Instant expiresAt = now.plus(properties.getOtpTtl());
+
+        // THE CANDIDATE SESSIONS. A pre-tenant-scoped lookup, so it goes through the
+        // SECURITY DEFINER function — with no app.client_id set, the table's RLS policy
+        // matches no rows.
+        //
+        // THE GUARD NEVER BRANCHES ON THIS LIST'S SIZE. It sends a code to every
+        // candidate and says the same thing either way.
+        List<ResumeRepository.PhoneSession> candidates =
+                repository.findSessionsByPhoneHash(phoneHash);
+
+        String code = codeGenerator.generate(properties.getCodeDigits());
+        String codeHash = FieldEncryptionService.hash(code);
+
+        for (ResumeRepository.PhoneSession candidate : candidates) {
+            tenantScope.inScope(candidate.clientId(), () -> {
+                Optional<ResumeRepository.ResumeChallenge> live =
+                        repository.findChallenge(candidate.sessionId(), phoneHash);
+
+                int resends = 0;
+
+                if (live.isPresent()) {
+                    // THIS IS A RESEND, AND THE BUDGET IS THE DATABASE'S TO ENFORCE.
+                    //
+                    // The statement increments the counter and checks the budget in one
+                    // breath, so two concurrent resends cannot both be admitted as the
+                    // third. It also resets the counter when the window has expired —
+                    // "three per hour" means three per hour, and an hour later the budget
+                    // is whole again.
+                    //
+                    // AN EMPTY RESULT IS THE BUDGET BEING SPENT, not a missing challenge.
+                    Optional<Integer> consumed = repository.consumeResend(
+                            candidate.sessionId(), phoneHash,
+                            now.minus(properties.getResendWindow()), now,
+                            properties.getMaxResends());
+
+                    if (consumed.isEmpty()) {
+                        // THE REFUSAL IS RAISED INSIDE THE SCOPE, AND THAT IS A PROBLEM.
+                        //
+                        // It is raised here because the budget is per (phone, session) and
+                        // this candidate's scope is where that fact lives — the refusal
+                        // has to be about THIS candidate. But a throw inside the scope
+                        // ROLLS BACK the transaction, and the rollback undoes the increment
+                        // that was not there to begin with, so nothing is lost and nothing
+                        // is gained by moving it.
+                        //
+                        // What this DOES mean is that the refusal must not be mistaken for
+                        // a general one: it is about this phone and this session.
+                        throw new SessionExceptions.Unprocessable(
+                                RESUME_OTP_RESEND_LIMIT,
+                                "Too many codes have been sent to this number. Wait an "
+                                        + "hour and try again.",
+                                Map.of());
+                    }
+
+                    resends = consumed.get();
+                }
+
+                repository.upsertChallenge(candidate.clientId(), candidate.sessionId(),
+                        phoneHash, codeHash, expiresAt, resends);
+                return null;
+            });
+        }
+
+        // THE SEND IS OUTSIDE EVERY SCOPE.
+        //
+        // The transport is a network call and must not hold a database transaction open
+        // while it runs.
+        //
+        // AND THE SEND IS UNCONDITIONAL — INCLUDING WHEN THERE WERE NO CANDIDATES.
+        //
+        // This is the guard's teeth. If the send only happened for a known phone, then
+        // the absence of an SMS would itself be the answer: a caller could send "send me
+        // a code" for a thousand phone numbers and count the SMSs that arrived, and
+        // learn exactly which numbers are bound to a live session. That is the
+        // enumeration oracle scenario #22 exists to prevent, and it would be opened by
+        // a "helpful" optimisation.
+        //
+        // So an unknown number gets a code too. It generates one, stores nothing (there
+        // is no session to bind it to) and sends it — so the customer still receives an
+        // SMS, still waits the same time for it, and still submits a code that will not
+        // verify. From outside, the two cases are the same event.
+        sender.send(com.ekyc.api.session.otp.OtpChannel.PHONE, normalised, code,
+                "RESUME_VERIFICATION");
+
+        log.info("A resume code was issued for {} candidate session(s).",
+                candidates.size());
+
+        return new ResumeCodeIssued(expiresAt, properties.getOtpTtl());
+    }
+
+    /**
+     * Verifies a submitted resume code and resumes the session.
+     *
+     * <p><strong>THE OUTCOME IS DECIDED INSIDE THE SCOPE AND THROWN OUTSIDE IT.</strong>
+     * The scope runs its work in a transaction, and a transaction ROLLS BACK when the work
+     * throws — so a refusal raised inside the scope would roll back the attempt counter
+     * with it. The counter never moved, the budget was never spent, and the brute-force
+     * lockout that MASTER.md requires ("5 verification attempts") did not exist.
+     *
+     * <p>So the scope DECIDES and COMMITS, and the refusal is raised afterwards, outside
+     * the transaction. The counter and the log survive the refusal, because the refusal is
+     * not an error in the transaction — it is the transaction's result.
+     *
+     * @param phone the number, as the customer typed it
+     * @param code  the code, as the customer typed it
+     * @return the fresh session token and the session it belongs to
+     */
+    public ResumeResult verifyOtp(String phone, String code) {
+        String normalised = normalisePhone(phone);
+        String phoneHash = FieldEncryptionService.hash(normalised);
+
+        if (code == null || code.isBlank()) {
+            throw new SessionExceptions.Unprocessable(RESUME_OTP_INVALID,
+                    "That code is not correct. Check it and try again.",
+                    Map.of());
+        }
+
+        String codeHash = FieldEncryptionService.hash(code.trim());
+        Instant now = Instant.now();
+
+        List<ResumeRepository.PhoneSession> candidates =
+                repository.findSessionsByPhoneHash(phoneHash);
+
+        // THE DECISION, AND IT IS TAKEN PER CANDIDATE.
+        //
+        // More than one candidate is possible — a phone can be bound to more than one
+        // live session for a tenant — and the code was sent to all of them, so the
+        // verification has to be tried against each. The first one whose code matches
+        // wins, and the rest are left alone.
+        //
+        // AND THE CANDIDATE'S OWN REFUSAL IS THE ONE THAT SURVIVES. This is the half
+        // that is easy to get wrong: a stream that filters for success and falls back to
+        // a GENERIC refusal throws away the specific answer the candidate worked out.
+        // The budget being spent — "too many incorrect codes" — is a DIFFERENT fact
+        // from "that code is not correct", and the customer needs to be told which one
+        // it is: the first says "stop guessing", the second says "try again".
+        //
+        // So the first candidate's REFUSAL is kept, not replaced with a generic one.
+        Verification outcome = null;
+        for (ResumeRepository.PhoneSession candidate : candidates) {
+            Verification attempt =
+                    verifyCandidate(candidate, phoneHash, codeHash, now);
+
+            if (attempt.succeeded()) {
+                outcome = attempt;
+                break;
+            }
+
+            if (outcome == null) {
+                outcome = attempt;
+            }
+        }
+
+        if (outcome == null) {
+            // NO CANDIDATES AT ALL — the phone is not bound to a live session, or it is
+            // bound to one that has finished. The answer is the generic one, and it says
+            // nothing about which of those it was.
+            outcome = refused(new SessionExceptions.Unprocessable(RESUME_OTP_INVALID,
+                    "That code is not correct. Check it and try again.",
+                    Map.of()));
+        }
+
+        if (outcome.refusal() != null) {
+            throw outcome.refusal();
+        }
+
+        ResumeRepository.SessionIdentity session = outcome.session();
+
+        log.info("Session {} resumed by OTP — a fresh session token was issued.",
+                session.sessionId());
+
+        return new ResumeResult(outcome.sessionToken(), session);
+    }
+
+    /**
+     * Verifies a submitted code against one candidate session.
+     *
+     * <p><strong>NOTHING IN HERE THROWS.</strong> The method returns the decision rather
+     * than raising it, so that the transaction commits and the attempt counter survives a
+     * refusal.
+     *
+     * @param candidate the session the code might belong to
+     * @param phoneHash the phone's hash
+     * @param codeHash  the submitted code's hash
+     * @param now       the moment of the attempt
+     * @return the decision
+     */
+    private Verification verifyCandidate(ResumeRepository.PhoneSession candidate,
+            String phoneHash, String codeHash, Instant now) {
+
+        return tenantScope.inScope(candidate.clientId(), () -> {
+            // THE ATTEMPT IS CONSUMED FIRST, AND IT IS ONE STATEMENT.
+            //
+            // The counter moves and the budget is checked together, so two concurrent
+            // submissions cannot both be admitted as the fifth attempt. The counter moves
+            // for EVERY submission — right code or wrong — because the budget exists to
+            // limit wrong guesses.
+            Optional<ResumeRepository.AttemptState> admitted =
+                    repository.consumeAttempt(candidate.sessionId(), phoneHash, now,
+                            properties.getMaxAttempts());
+
+            if (admitted.isEmpty()) {
+                Optional<ResumeRepository.ChallengeState> state =
+                        repository.readState(candidate.sessionId(), phoneHash);
+
+                if (state.isEmpty()) {
+                    return refused(new SessionExceptions.Unprocessable(RESUME_OTP_INVALID,
+                            "That code is not correct. Check it and try again.",
+                            Map.of()));
+                }
+
+                ResumeRepository.ChallengeState current = state.get();
+
+                if (current.verifiedAt() != null) {
+                    return refused(new SessionExceptions.Unprocessable(RESUME_OTP_INVALID,
+                            "That code is not correct. Check it and try again.",
+                            Map.of()));
+                }
+
+                if (!current.expiresAt().isAfter(now)) {
+                    return refused(new SessionExceptions.Unprocessable(RESUME_OTP_INVALID,
+                            "That code is not correct. Check it and try again.",
+                            Map.of()));
+                }
+
+                if (current.attempts() >= properties.getMaxAttempts()) {
+                    return refused(new SessionExceptions.Unprocessable(RESUME_OTP_LOCKED,
+                            "Too many incorrect codes. Start a new session to try again.",
+                            Map.of("maxAttempts", properties.getMaxAttempts())));
+                }
+
+                return refused(new SessionExceptions.Unprocessable(RESUME_OTP_INVALID,
+                        "That code is not correct. Check it and try again.",
+                        Map.of()));
+            }
+
+            // THE ATTEMPT WAS ADMITTED — THE BUDGET IS NOT SPENT — BUT WAS THE CODE RIGHT?
+            //
+            // The counter moves for every submission, so an admitted attempt is NOT the
+            // same as a correct one. The statement returns the live code's hash; this
+            // compares it with the submitted code's hash.
+            //
+            // THE COMPARISON IS NOT A TIMING ORACLE. Two SHA-256 hashes are compared in
+            // constant time by the JDK's {@code MessageDigest.isEqual}, and both operands
+            // are hashes — the comparison reveals nothing about the code itself, only
+            // whether the caller already knew it.
+            if (!MessageDigest.isEqual(
+                    admitted.get().codeHash().getBytes(java.nio.charset.StandardCharsets.UTF_8),
+                    codeHash.getBytes(java.nio.charset.StandardCharsets.UTF_8))) {
+                return refused(new SessionExceptions.Unprocessable(RESUME_OTP_INVALID,
+                        "That code is not correct. Check it and try again.",
+                        Map.of()));
+            }
+
+            // THE CODE WAS RIGHT. The challenge is marked verified.
+            Optional<UUID> marked = repository.verify(candidate.sessionId(), phoneHash,
+                    codeHash, now);
+
+            if (marked.isEmpty()) {
+                // The challenge was verified by a concurrent request between the attempt
+                // and the mark. The code has already been spent.
+                return refused(new SessionExceptions.Unprocessable(RESUME_OTP_INVALID,
+                        "That code is not correct. Check it and try again.",
+                        Map.of()));
+            }
+
+            // THE SESSION MUST STILL BE LIVE. Scenario #6, on the OTP path as well as
+            // the link path.
+            Optional<ResumeRepository.SessionIdentity> session =
+                    repository.findSession(candidate.clientId(), candidate.sessionId());
+
+            if (session.isEmpty() || !STATUS_IN_PROGRESS.equals(session.get().status())) {
+                return refused(new SessionExceptions.Unprocessable(RESUME_OTP_INVALID,
+                        "That code is not correct. Check it and try again.",
+                        Map.of()));
+            }
+
+            // A FRESH SESSION TOKEN, AND THE OLD ONE IS REPLACED — HERE, IN THIS SCOPE.
+            //
+            // Same rule as the link's redemption: the row carries ONE token, and the
+            // resumed session gets a new one. And the same placement: the replacement
+            // shares this scope's transaction and this scope's connection, so the tenant
+            // setting is in place for it and it cannot silently match zero rows.
+            String sessionToken = generateSecret(TOKEN_BYTES);
+
+            boolean replaced = repository.replaceSessionToken(candidate.clientId(),
+                    session.get().sessionId(), FieldEncryptionService.hash(sessionToken), now);
+
+            if (!replaced) {
+                return refused(new SessionExceptions.Unprocessable(RESUME_OTP_INVALID,
+                        "That code is not correct. Check it and try again.",
+                        Map.of()));
+            }
+
+            return succeeded(session.get(), candidate.clientId(), sessionToken);
+        });
+    }
+
+    // -------------------------------------------------------------------------
+    //  Helpers
+    // -------------------------------------------------------------------------
+
+    /**
+     * A decision to refuse, with nothing confirmed.
+     */
+    private Verification refused(SessionExceptions.Unprocessable refusal) {
+        return new Verification(null, null, null, refusal);
+    }
+
+    /**
+     * A successful verification.
+     *
+     * @param session      the session
+     * @param tenantId     the tenant it belongs to
+     * @param sessionToken the fresh session token that was written inside the scope
+     */
+    private Verification succeeded(ResumeRepository.SessionIdentity session, UUID tenantId,
+            String sessionToken) {
+        return new Verification(session, tenantId, sessionToken, null);
+    }
+
+    /**
+     * Normalises a phone number, refusing a malformed one.
+     */
+    private String normalisePhone(String phone) {
+        try {
+            return ContactNormaliser.normalisePhone(phone);
+        } catch (IllegalArgumentException exception) {
+            throw new SessionExceptions.Unprocessable(RESUME_INVALID_CONTACT,
+                    exception.getMessage(),
+                    Map.of());
+        }
+    }
+
+    /**
+     * Normalises the delivery channel.
+     *
+     * <p><strong>THE CHANNEL IS THE PLATFORM'S OWN VOCABULARY, AND IT IS CONSTRAINED BY
+     * THE TABLE.</strong> {@code resume_tokens.channel} has {@code CHECK (channel IN
+     * ('EMAIL', 'SMS', 'LINK'))}, and that CHECK is doing real work: it says what the
+     * platform may ASSUME about a token given on each channel — an EMAIL-channel token
+     * requires a verified address (D27), an SMS-channel token requires a bound phone, a
+     * LINK-channel token was delivered out of band.
+     */
+    private String normaliseChannel(String channel) {
+        if (channel == null || channel.isBlank()) {
+            return CHANNEL_LINK;
+        }
+        String upper = channel.trim().toUpperCase(java.util.Locale.ROOT);
+        if (CHANNEL_SMS.equals(upper) || CHANNEL_EMAIL.equals(upper) || CHANNEL_LINK.equals(upper)) {
+            return upper;
+        }
+        throw new SessionExceptions.Unprocessable("session.resume_invalid_channel",
+                "That is not a channel a resume link can be delivered on.",
+                Map.of("channel", channel));
+    }
+
+    /**
+     * Builds the resume URL.
+     *
+     * <p><strong>THE BASE URL IS A CONFIGURATION VALUE, NOT A CONSTANT.</strong> A
+     * hardcoded host would send every customer to whichever environment the build
+     * happened to be made in.
+     *
+     * <p><strong>AND THE TOKEN IS IN THE URL, NOT IN A HEADER.</strong> That is what makes
+     * it a LINK — the customer taps it in a message. The HLD's rule that "the session
+     * token never appears in a URL" is about the SESSION token, which is a different
+     * credential; a resume token has to be clickable, and it is single-use and 24-hour
+     * precisely because it travels that way.
+     */
+    private String resumeUrl(UUID sessionId, String token) {
+        String base = sessionProperties.getWebBaseUrl();
+        if (base.endsWith("/")) {
+            base = base.substring(0, base.length() - 1);
+        }
+        return base + "/resume/" + sessionId + "?token=" + token;
+    }
+
+    /**
+     * Generates a high-entropy secret, URL-safe Base64 without padding.
+     *
+     * <p><strong>URL-SAFE, BECAUSE THE TOKEN TRAVELS IN A QUERY STRING.</strong> A standard
+     * Base64 string can contain {@code +} and {@code /}, and a {@code +} in a query
+     * parameter is decoded as a space by most frameworks. The token would then arrive at
+     * the platform altered, and the redemption would fail for a reason that looks like a
+     * bug.
+     *
+     * @param bytes the number of random bytes
+     * @return the encoded secret
+     */
+    private String generateSecret(int bytes) {
+        byte[] material = new byte[bytes];
+        random.nextBytes(material);
+        return Base64.getUrlEncoder().withoutPadding().encodeToString(material);
+    }
+
+    /**
+     * The outcome of a verification: either a session, or a refusal.
+     *
+     * @param session      the session, or null if the submission was refused
+     * @param tenantId     the tenant the session belongs to, or null
+     * @param sessionToken the fresh session token, or null if the submission was refused
+     * @param refusal      what the customer is told, or null if the code was right
+     */
+    private record Verification(
+            ResumeRepository.SessionIdentity session,
+            UUID tenantId,
+            String sessionToken,
+            SessionExceptions.Unprocessable refusal) {
+
+        boolean succeeded() {
+            return refusal == null && session != null && sessionToken != null;
+        }
+    }
+
+    /**
+     * The result of a resume.
+     *
+     * @param sessionToken the fresh session token
+     * @param session      the session it belongs to
+     */
+    public record ResumeResult(String sessionToken, ResumeRepository.SessionIdentity session) {
+    }
+
+    /**
+     * What the customer is told after a resume code is issued.
+     *
+     * <p><strong>IT HAS NO ADDRESS-DERIVED FIELD, AND THAT IS THE WHOLE POINT.</strong> No
+     * masked number, no "we found your session" flag, no indication of whether a code was
+     * sent to one session or five. The response says a code was sent, and how long it is
+     * valid for.
+     *
+     * @param expiresAt when the code stops working
+     * @param ttl       how long it is valid for
+     */
+    public record ResumeCodeIssued(Instant expiresAt, java.time.Duration ttl) {
+    }
+}

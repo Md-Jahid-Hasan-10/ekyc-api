@@ -42,6 +42,16 @@ import org.springframework.security.core.context.SecurityContextHolder;
  * <p><strong>WHY EVERY FAILURE IS ONE 401.</strong> A caller who can distinguish "expired"
  * from "wrong signature" from "revoked user" from "session already complete" can enumerate.
  * The reason goes to the log; the caller gets one answer.
+ *
+ * <p><strong>THE VERIFY-ROUTE TESTS USE {@code /verify/v1/otp/verify}, AND THAT IS NOT
+ * COSMETIC.</strong> They used to use {@code /verify/v1/resume} — which was an arbitrary
+ * customer route at the time, chosen because nothing was on it. The resume endpoint now
+ * EXISTS and has its own rules (task 8.4): it is the one customer route that does not
+ * demand a session token, because it is how a customer who has lost theirs gets a new
+ * one. So the path stopped being a neutral example, and the tests about "the verify
+ * route demands a live session token" now point at a route that actually demands one.
+ *
+ * <p>The resume route's own rules are asserted separately, in the block below.
  */
 @ExtendWith(MockitoExtension.class)
 class JwtAuthenticationFilterTest {
@@ -347,7 +357,7 @@ class JwtAuthenticationFilterTest {
     void aStaffJwtOnTheVerifyRouteIsAFourOhOne() throws Exception {
         givenActiveStoredUser();
 
-        MockHttpServletRequest request = request("/verify/v1/resume");
+        MockHttpServletRequest request = request("/verify/v1/otp/verify");
         request.addHeader("Authorization", "Bearer " + staffToken(USER_ID, 0));
         MockHttpServletResponse response = new MockHttpServletResponse();
 
@@ -363,7 +373,7 @@ class JwtAuthenticationFilterTest {
                 .thenReturn(Optional.of(new SessionTokenResolver.ResolvedSession(
                         SESSION_ID, CLIENT_ID, "IN_PROGRESS", null)));
 
-        MockHttpServletRequest request = request("/verify/v1/resume");
+        MockHttpServletRequest request = request("/verify/v1/otp/verify");
         request.addHeader("X-Session-Token", "live-session-token");
         MockHttpServletResponse response = new MockHttpServletResponse();
 
@@ -381,7 +391,7 @@ class JwtAuthenticationFilterTest {
                 .thenReturn(Optional.of(new SessionTokenResolver.ResolvedSession(
                         SESSION_ID, CLIENT_ID, "ACCEPTED", null)));
 
-        MockHttpServletRequest request = request("/verify/v1/resume");
+        MockHttpServletRequest request = request("/verify/v1/otp/verify");
         request.addHeader("X-Session-Token", "done-session-token");
         MockHttpServletResponse response = new MockHttpServletResponse();
 
@@ -397,7 +407,7 @@ class JwtAuthenticationFilterTest {
                 .thenReturn(Optional.of(new SessionTokenResolver.ResolvedSession(
                         SESSION_ID, CLIENT_ID, "ABANDONED", null)));
 
-        MockHttpServletRequest request = request("/verify/v1/resume");
+        MockHttpServletRequest request = request("/verify/v1/otp/verify");
         request.addHeader("X-Session-Token", "abandoned-session-token");
         MockHttpServletResponse response = new MockHttpServletResponse();
 
@@ -411,7 +421,7 @@ class JwtAuthenticationFilterTest {
     void anUnknownSessionTokenIsAFourOhOne() throws Exception {
         lenient().when(sessionTokenResolver.resolve(anyString())).thenReturn(Optional.empty());
 
-        MockHttpServletRequest request = request("/verify/v1/resume");
+        MockHttpServletRequest request = request("/verify/v1/otp/verify");
         request.addHeader("X-Session-Token", "no-such-token");
         MockHttpServletResponse response = new MockHttpServletResponse();
 
@@ -425,12 +435,12 @@ class JwtAuthenticationFilterTest {
     void everyFailureProducesTheSameBody() throws Exception {
         lenient().when(sessionTokenResolver.resolve(anyString())).thenReturn(Optional.empty());
 
-        MockHttpServletRequest expired = request("/verify/v1/resume");
+        MockHttpServletRequest expired = request("/verify/v1/otp/verify");
         expired.addHeader("X-Session-Token", "anything");
         MockHttpServletResponse expiredResponse = new MockHttpServletResponse();
         filter().doFilter(expired, expiredResponse, chain);
 
-        MockHttpServletRequest none = request("/verify/v1/resume");
+        MockHttpServletRequest none = request("/verify/v1/otp/verify");
         MockHttpServletResponse noneResponse = new MockHttpServletResponse();
         filter().doFilter(none, noneResponse, chain);
 
@@ -438,6 +448,119 @@ class JwtAuthenticationFilterTest {
         assertThat(expiredResponse.getStatus()).isEqualTo(noneResponse.getStatus());
         assertThat(stripRequestId(expiredResponse.getContentAsString()))
                 .isEqualTo(stripRequestId(noneResponse.getContentAsString()));
+    }
+
+    // -------------------------------------------------------------------------
+    //  The resume route — the exemption, and what it does NOT exempt
+    // -------------------------------------------------------------------------
+
+    @Test
+    @DisplayName("the resume route is reachable with NO credential at all")
+    void theResumeRouteIsReachableWithNoCredential() throws Exception {
+        // THE ORDINARY CASE. The customer has a phone number and nothing else, and the
+        // route is how they get a session token.
+        MockHttpServletRequest request = request("/verify/v1/resume");
+        MockHttpServletResponse response = new MockHttpServletResponse();
+
+        filter().doFilter(request, response, chain);
+
+        assertThat(response.getStatus()).isEqualTo(200);
+    }
+
+    @Test
+    @DisplayName("a staff JWT on the RESUME route is a 401 — the exemption is not 'anything goes'")
+    void aStaffJwtOnTheResumeRouteIsAFourOhOne() throws Exception {
+        // THE EXEMPTION IS NOT A BLANKET PASS. A bank employee's JWT is not a customer's
+        // credential, and the resume route is a customer route.
+        givenActiveStoredUser();
+
+        MockHttpServletRequest request = request("/verify/v1/resume");
+        request.addHeader("Authorization", "Bearer " + staffToken(USER_ID, 0));
+        MockHttpServletResponse response = new MockHttpServletResponse();
+
+        filter().doFilter(request, response, chain);
+
+        assertThat(response.getStatus()).isEqualTo(401);
+    }
+
+    @Test
+    @DisplayName("a DEAD session token on the resume route is ALLOWED — that is the point")
+    void aDeadSessionTokenOnTheResumeRouteIsAllowed() throws Exception {
+        // THE CUSTOMER IS HERE BECAUSE THEIR TOKEN DIED. Refusing them with a 401 would
+        // answer a question they did not ask; the resume route's own refusal is the
+        // useful one.
+        lenient().when(sessionTokenResolver.resolve(anyString()))
+                .thenReturn(Optional.of(new SessionTokenResolver.ResolvedSession(
+                        SESSION_ID, CLIENT_ID, "COMPLETED", null)));
+
+        MockHttpServletRequest request = request("/verify/v1/resume");
+        request.addHeader("X-Session-Token", "dead-session-token");
+        MockHttpServletResponse response = new MockHttpServletResponse();
+
+        filter().doFilter(request, response, chain);
+
+        assertThat(response.getStatus()).isEqualTo(200);
+    }
+
+    @Test
+    @DisplayName("an UNKNOWN session token on the resume route is ALLOWED")
+    void anUnknownSessionTokenOnTheResumeRouteIsAllowed() throws Exception {
+        lenient().when(sessionTokenResolver.resolve(anyString())).thenReturn(Optional.empty());
+
+        MockHttpServletRequest request = request("/verify/v1/resume");
+        request.addHeader("X-Session-Token", "no-such-token");
+        MockHttpServletResponse response = new MockHttpServletResponse();
+
+        filter().doFilter(request, response, chain);
+
+        assertThat(response.getStatus()).isEqualTo(200);
+    }
+
+    @Test
+    @DisplayName("a LIVE session token on the resume route is AUTHENTICATED")
+    void aLiveSessionTokenOnTheResumeRouteIsAuthenticated() throws Exception {
+        lenient().when(sessionTokenResolver.resolve(anyString()))
+                .thenReturn(Optional.of(new SessionTokenResolver.ResolvedSession(
+                        SESSION_ID, CLIENT_ID, "IN_PROGRESS", null)));
+
+        MockHttpServletRequest request = request("/verify/v1/resume");
+        request.addHeader("X-Session-Token", "live-session-token");
+        MockHttpServletResponse response = new MockHttpServletResponse();
+
+        // THE PRINCIPAL IS CAPTURED INSIDE THE CHAIN, because the filter clears the
+        // security context in its `finally` — by the time the filter returns, the
+        // context is empty and the assertion would see a null.
+        java.util.concurrent.atomic.AtomicReference<Object> captured =
+                new java.util.concurrent.atomic.AtomicReference<>();
+
+        FilterChain capturingChain = (req, res) -> {
+            captured.set(SecurityContextHolder.getContext().getAuthentication().getPrincipal());
+        };
+
+        filter().doFilter(request, response, capturingChain);
+
+        assertThat(response.getStatus()).isEqualTo(200);
+        assertThat(captured.get()).isInstanceOf(TenantIdentity.class);
+        assertThat(((TenantIdentity) captured.get()).clientId()).isEqualTo(CLIENT_ID);
+    }
+
+    @Test
+    @DisplayName("the exemption list holds EXACTLY the resume route")
+    void theExemptionListHoldsExactlyTheResumeRoute() {
+        // A prefix that matched the whole /verify/v1/ namespace would exempt every
+        // customer route on the platform, and the session token would become optional
+        // across the hosted flow. The list's SIZE is the guard.
+        assertThat(JwtAuthenticationFilter.VERIFY_EXEMPT_PATH_PREFIXES).hasSize(1);
+        assertThat(JwtAuthenticationFilter.VERIFY_EXEMPT_PATH_PREFIXES)
+                .containsExactly("/verify/v1/resume");
+    }
+
+    @Test
+    @DisplayName("the exemption does NOT cover the other verify routes")
+    void theExemptionDoesNotCoverTheOtherVerifyRoutes() {
+        assertThat(JwtAuthenticationFilter.isVerifyExempt("/verify/v1/otp/verify")).isFalse();
+        assertThat(JwtAuthenticationFilter.isVerifyExempt("/verify/v1/otp/phone")).isFalse();
+        assertThat(JwtAuthenticationFilter.isVerifyExempt("/verify/v1/sessions")).isFalse();
     }
 
     /**
