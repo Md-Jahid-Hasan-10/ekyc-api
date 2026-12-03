@@ -1,0 +1,105 @@
+-- =====================================================================
+--  db/migration/session/V16__drop_session_idempotency_key.sql
+--
+--  REMOVE THE RESERVED IDEMPOTENCY COLUMN FROM THE SESSION TABLE.
+--
+--  -------------------------------------------------------------------
+--  WHAT THIS REMOVES, AND WHY IT WAS EVER THERE
+--
+--  V2 added two things to session.kyc_sessions for task 8.5:
+--
+--      ADD COLUMN idempotency_key text;
+--
+--      CREATE UNIQUE INDEX idx_kyc_sessions_idempotency
+--          ON session.kyc_sessions (client_id, idempotency_key)
+--          WHERE idempotency_key IS NOT NULL;
+--
+--  V2's own comment says what they were FOR: "the idempotency lookup:
+--  'has this tenant already created a session under this key?' ... The
+--  unique index is what makes the answer correct under concurrency, and
+--  it is PARTIAL so that a row with no key — the overwhelming majority —
+--  is not constrained."
+--
+--  That was the design as it was understood when V2 was written: the key
+--  lives ON the session row, and the session row's own partial unique
+--  index is the mutex.
+--
+--  -------------------------------------------------------------------
+--  WHY IT WAS NOT BUILT THAT WAY
+--
+--  The replay has to hand the bank back the ORIGINAL HANDOFF CODE.
+--
+--  The session row stores the handoff code as a HASH
+--  (handoff_code_hash), because that copy is a LOOKUP — a lookup does
+--  not need the value back. But a replay needs the value.
+--
+--  So the session row alone cannot answer a repeat: it can say WHICH
+--  session the key produced, but not what the handoff code was. A
+--  separate replay buffer is needed, and that buffer needs the
+--  handoff code stored ENCRYPTED rather than hashed — which is what
+--  V15's session.idempotency_keys table is.
+--
+--  So the rule ends up with TWO parts, and they belong together:
+--
+--    * V15's table — the CLAIM and the REPLAY BUFFER. It holds the
+--      fingerprint, the encrypted handoff code, the captured base URL
+--      and the session's expiry, and its unique constraint on
+--      (client_id, idempotency_key) is the mutex.
+--
+--    * The session row — the thing the claim points AT.
+--
+--  And once V15's table exists, the session row's OWN idempotency_key
+--  column has no writer. Nothing in the session module ever set it,
+--  and nothing ever read it.
+--
+--  -------------------------------------------------------------------
+--  WHY A DEAD COLUMN IS A DEFECT AND NOT MERELY UNTIDY
+--
+--  Because a dead unique index is a LIVE trap. The column is nullable,
+--  so the index matches no rows today and the constraint never fires.
+--  But the index is a standing invitation: a future change that writes
+--  the key onto the session row would activate a SECOND, INDEPENDENT
+--  mutex for the same rule — one on the session table and one on the
+--  idempotency table.
+--
+--  And the two would not agree. The session table's index is PARTIAL
+--  and does not expire: it covers a row whether the record has expired
+--  or not, exactly like V15's constraint. But the session table has no
+--  TTL column at all, so nothing would ever release the key there. A
+--  key used once would be permanently unusable on the session side,
+--  while V15's table would have released it after twenty-four hours.
+--
+--  Two mechanisms for one rule, with different lifetimes, is a defect
+--  waiting to be triggered by whoever writes the next feature.
+--
+--  -------------------------------------------------------------------
+--  WHY THIS IS A NEW MIGRATION AND NOT AN EDIT TO V2
+--
+--  D88: an applied migration is immutable. V2 has been applied to every
+--  environment, and its checksum is recorded in Flyway's history table.
+--  Editing it would make every subsequent migration run fail with a
+--  checksum mismatch, and the only fixes would be a repair (which
+--  rewrites history) or a manual UPDATE of the history table (which
+--  lies about what ran). So the removal grows forward, as V16.
+--
+--  -------------------------------------------------------------------
+--  AND WHY THIS IS SAFE
+--
+--  The column has never been written. There is no data to lose, and no
+--  query that can break: no statement anywhere in the codebase
+--  references kyc_sessions.idempotency_key.
+--
+--  The index goes with it, because an index on a dropped column goes
+--  with it automatically — and leaving the name behind would be a
+--  mystery for whoever next reads the schema.
+-- =====================================================================
+
+-- The partial unique index. It goes first because it references the
+-- column that is about to go.
+DROP INDEX IF EXISTS session.idempotency_key_client_id_idx;
+
+DROP INDEX IF EXISTS session.idx_kyc_sessions_idempotency;
+
+-- And the column itself.
+ALTER TABLE session.kyc_sessions
+    DROP COLUMN IF EXISTS idempotency_key;

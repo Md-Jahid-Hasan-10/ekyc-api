@@ -303,26 +303,54 @@ class SessionMigrationsIT {
     }
 
     @Test
-    @DisplayName("an IDEMPOTENCY key is unique per tenant")
+    @DisplayName("an IDEMPOTENCY key is unique per tenant, and the SAME key in another tenant "
+            + "is a different request")
     void anIdempotencyKeyIsUniquePerTenant() throws SQLException {
         Tenants tenants = tenants();
         seed(tenants.a(), tenants.b());
 
+        // THE MECHANISM MOVED.
+        //
+        // This test used to assert the rule against session.kyc_sessions.idempotency_key
+        // and V2's partial unique index idx_kyc_sessions_idempotency. Those were reserved
+        // for task 8.5 before the shape of the task was settled, and they were never
+        // written to by any code.
+        //
+        // The rule now lives in session.idempotency_keys (V15), for a reason the session
+        // table could not serve: a replay has to hand back the ORIGINAL handoff code, and
+        // the session row stores that code as a HASH — because the session's copy is a
+        // LOOKUP, and a lookup does not need the value back. A replay buffer does need
+        // the value, so it needs a separate row with the code ENCRYPTED. That is V15's
+        // table, and its unique constraint on (client_id, idempotency_key) is the mutex.
+        //
+        // V16 removes the reserved column and its index, so that there is ONE mechanism
+        // for this rule and not two with different lifetimes.
         executeAsAppRole(
-                "INSERT INTO session.kyc_sessions (client_id, customer_reference, status, "
-                        + "session_token_hash, expires_at, config_version_id, idempotency_key) "
-                        + "VALUES ('" + tenants.a() + "', 'REF-3', 'IN_PROGRESS', 'tok-idem-1', "
-                        + "now() + interval '1 hour', '" + UUID.randomUUID() + "', 'key-abc')");
+                "INSERT INTO session.idempotency_keys (client_id, idempotency_key, "
+                        + "request_fingerprint, expires_at) VALUES ('" + tenants.a()
+                        + "', 'key-abc', 'fp-1', now() + interval '24 hours')");
 
+        // THE SAME TENANT, THE SAME KEY: refused. This is the mutex.
         assertThatThrownBy(() -> executeAsAppRole(
-                "INSERT INTO session.kyc_sessions (client_id, customer_reference, status, "
-                        + "session_token_hash, expires_at, config_version_id, idempotency_key) "
-                        + "VALUES ('" + tenants.a() + "', 'REF-4', 'IN_PROGRESS', 'tok-idem-2', "
-                        + "now() + interval '1 hour', '" + UUID.randomUUID() + "', 'key-abc')"))
+                "INSERT INTO session.idempotency_keys (client_id, idempotency_key, "
+                        + "request_fingerprint, expires_at) VALUES ('" + tenants.a()
+                        + "', 'key-abc', 'fp-2', now() + interval '24 hours')"))
                 .isInstanceOf(SQLException.class)
                 .satisfies(e -> assertThat(e.getMessage())
                         .as("the failure must be the UNIQUE constraint")
                         .contains("duplicate key"));
+
+        // ANOTHER TENANT, THE SAME KEY: accepted. The key is scoped to (tenant, key), so
+        // one bank's "key-abc" must not make another bank's request idempotent.
+        //
+        // The statement is scoped to tenant B explicitly, because the forced RLS policy
+        // refuses a row whose client_id is somebody else's — which is the platform
+        // working correctly, not a failure to work around.
+        executeAsAppRoleAsTenant(
+                "INSERT INTO session.idempotency_keys (client_id, idempotency_key, "
+                        + "request_fingerprint, expires_at) VALUES ('" + tenants.b()
+                        + "', 'key-abc', 'fp-3', now() + interval '24 hours')",
+                tenants.b());
     }
 
     @Test

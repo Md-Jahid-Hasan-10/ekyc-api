@@ -253,6 +253,46 @@ public class SessionService {
     public SessionResponses.CreatedSession create(UUID clientId,
             SessionRequests.CreateSession request) {
 
+        return tenantScope.inScope(clientId, () -> createWithinScope(clientId, request));
+    }
+
+    /**
+     * Creates a session WITHOUT opening a tenant scope.
+     *
+     * <p><strong>THIS EXISTS BECAUSE TASK 8.5'S IDEMPOTENCY RECORD MUST BE WRITTEN IN THE
+     * SAME TRANSACTION AS THE SESSION.</strong> The idempotency record stores the created
+     * session's id, so the two writes are one unit of work. If the session were created
+     * inside its own scope and the record inside another, then:
+     *
+     * <ul>
+     *   <li>The session's transaction would commit first, and the record's transaction
+     *       second — so a failure between them would leave a session with no record, and
+     *       a retry would create a SECOND session. That is precisely the failure the
+     *       idempotency rule exists to prevent.</li>
+     *   <li>And the two scopes would be two connections, so the record's write would land
+     *       on a connection whose tenant setting was not in place — the D73-class defect,
+     *       failing silently.</li>
+     * </ul>
+     *
+     * <p><strong>SO THE CALLER OWNS THE SCOPE, AND THIS METHOD DOES NOT OPEN ONE.</strong>
+     * Calling this outside a scope means the writes land on a connection with no tenant
+     * set, and the forced RLS policy refuses them — loudly, for a write, which is the
+     * correct outcome. The method is public because the idempotency module lives in
+     * {@code com.ekyc.api.session.idempotency}, and package-private would not reach it.
+     *
+     * <p><strong>THE CONFIGURATION LOOKUPS STILL RUN IN THEIR OWN SCOPES.</strong> The
+     * published-configuration read is on the CLIENT pool, and the client pool has its own
+     * scope and its own connection — that is a read of a different schema, not part of
+     * this transaction. What is shared with the caller is the SESSION pool's transaction:
+     * the session row, its step rows and the idempotency record.
+     *
+     * @param clientId the tenant
+     * @param request  the creation request
+     * @return the created session
+     */
+    public SessionResponses.CreatedSession createWithinScope(UUID clientId,
+            SessionRequests.CreateSession request) {
+
         UUID configVersionId = publishedConfigVersionId(clientId);
 
         // THE PINNED STEP ORDER IS READ FROM THE CONFIGURATION, ON THE CLIENT POOL.
@@ -294,55 +334,23 @@ public class SessionService {
         // have no answer, and the step engine would refuse every step as "not in this
         // session". Writing them together means a session row cannot exist without its
         // steps, and a half-written journey cannot survive a failure halfway through.
-        UUID sessionId = tenantScope.inScope(clientId, () -> {
-            UUID id = sessionJdbcTemplate.queryForObject(
-                    INSERT_SESSION_SQL,
-                    UUID.class,
-                    clientId,
-                    request.customerReference(),
-                    STATUS_IN_PROGRESS,
-                    FieldEncryptionService.hash(sessionToken),
-                    configVersionId,
-                    FieldEncryptionService.hash(handoffCode),
-                    Timestamp.from(handoffExpiresAt),
-                    Timestamp.from(expiresAt),
-                    Timestamp.from(now),
-                    Timestamp.from(now),
-                    finalCiphertext,
-                    finalEmailHash,
-                    finalEmailMasked);
-
-            if (id == null) {
-                // The INSERT has a RETURNING clause, so a null id means the insert did not
-                // happen. That cannot happen without an exception — but if it ever does, a
-                // session that does not exist must not be reported as one that does.
-                throw new IllegalStateException(
-                        "The session was not created. The insert returned no id.");
-            }
-
-            // THE STEP ROWS ARE COPIED FROM THE CONFIGURATION.
-            //
-            // The copy is the PINNED order (task 8.14's reason for the table existing at
-            // all): the customer is judged by the configuration they started under, not by
-            // whatever the bank publishes while they are halfway through.
-            for (PinnedStep step : finalPinnedSteps) {
-                sessionJdbcTemplate.update("""
-                        INSERT INTO session.session_steps
-                            (client_id, session_id, step_type, position, required, enabled,
-                             status, depends_on, attempts)
-                        VALUES (?, ?, ?, ?, ?, ?, 'PENDING', ?::jsonb, 0)
-                        """,
-                        clientId,
-                        id,
-                        step.stepType().name(),
-                        step.position(),
-                        step.required(),
-                        step.enabled(),
-                        step.dependsOnJson());
-            }
-
-            return id;
-        });
+        //
+        // AND THE SCOPE IS NOT OPENED HERE — THE CALLER OWNS IT.
+        //
+        // The transaction belongs to whoever opened it: {@link #create} opens one, and
+        // task 8.5's idempotency service opens one that spans the session AND the
+        // idempotency record. Opening a SECOND scope here would put these writes on a
+        // second connection, and the tenant setting would not be in place for them —
+        // the forced RLS policy would make the session row invisible to its own INSERT's
+        // WITH CHECK and refuse it, or worse, let the write land with no tenant at all.
+        //
+        // This is the D73-class defect: the tenant setting landing on the wrong
+        // connection. It is avoided here by construction, because the scope is opened
+        // exactly once, by the caller, and every write in this transaction uses that
+        // connection.
+        UUID sessionId = insertSessionAndSteps(clientId, request, configVersionId, sessionToken,
+                handoffCode, handoffExpiresAt, expiresAt, now, finalCiphertext, finalEmailHash,
+                finalEmailMasked, finalPinnedSteps);
 
         log.info("Session {} created for tenant {} — status {}, config version {}, {} pinned "
                         + "steps, handoff expires at {}",
@@ -354,6 +362,80 @@ public class SessionService {
                 handoffUrl(sessionId, handoffCode),
                 handoffCode,
                 expiresAt);
+    }
+
+    /**
+     * Writes the session row and its pinned step rows.
+     *
+     * <p><strong>IT OPENS NO SCOPE — THE CALLER'S SCOPE IS ALREADY OPEN.</strong> See
+     * {@link #createWithinScope} for why the scope belongs to the caller.
+     *
+     * @param clientId      the tenant
+     * @param request       the creation request
+     * @param configVersionId the pinned configuration version
+     * @param sessionToken  the plaintext session token, which is stored hashed
+     * @param handoffCode   the plaintext handoff code, which is stored hashed
+     * @param handoffExpiresAt when the code stops working
+     * @param expiresAt     when the session expires
+     * @param now           the moment of the creation
+     * @param emailCiphertext the customer's email, encrypted, or null
+     * @param emailHash     the customer's email's hash, or null
+     * @param emailMasked   the customer's masked email, or null
+     * @param pinnedSteps   the steps copied from the configuration
+     * @return the session's id
+     */
+    private UUID insertSessionAndSteps(UUID clientId, SessionRequests.CreateSession request,
+            UUID configVersionId, String sessionToken, String handoffCode,
+            Instant handoffExpiresAt, Instant expiresAt, Instant now, byte[] emailCiphertext,
+            String emailHash, String emailMasked, List<PinnedStep> pinnedSteps) {
+
+        UUID id = sessionJdbcTemplate.queryForObject(
+                INSERT_SESSION_SQL,
+                UUID.class,
+                clientId,
+                request.customerReference(),
+                STATUS_IN_PROGRESS,
+                FieldEncryptionService.hash(sessionToken),
+                configVersionId,
+                FieldEncryptionService.hash(handoffCode),
+                Timestamp.from(handoffExpiresAt),
+                Timestamp.from(expiresAt),
+                Timestamp.from(now),
+                Timestamp.from(now),
+                emailCiphertext,
+                emailHash,
+                emailMasked);
+
+        if (id == null) {
+            // The INSERT has a RETURNING clause, so a null id means the insert did not
+            // happen. That cannot happen without an exception — but if it ever does, a
+            // session that does not exist must not be reported as one that does.
+            throw new IllegalStateException(
+                    "The session was not created. The insert returned no id.");
+        }
+
+        // THE STEP ROWS ARE COPIED FROM THE CONFIGURATION.
+        //
+        // The copy is the PINNED order (task 8.14's reason for the table existing at
+        // all): the customer is judged by the configuration they started under, not by
+        // whatever the bank publishes while they are halfway through.
+        for (PinnedStep step : pinnedSteps) {
+            sessionJdbcTemplate.update("""
+                    INSERT INTO session.session_steps
+                        (client_id, session_id, step_type, position, required, enabled,
+                         status, depends_on, attempts)
+                    VALUES (?, ?, ?, ?, ?, ?, 'PENDING', ?::jsonb, 0)
+                    """,
+                    clientId,
+                    id,
+                    step.stepType().name(),
+                    step.position(),
+                    step.required(),
+                    step.enabled(),
+                    step.dependsOnJson());
+        }
+
+        return id;
     }
 
     /**

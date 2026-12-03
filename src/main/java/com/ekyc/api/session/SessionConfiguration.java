@@ -19,6 +19,7 @@ import org.springframework.context.annotation.Configuration;
 @Configuration
 @EnableConfigurationProperties({SessionProperties.class, EncryptionProperties.class,
         com.ekyc.api.session.otp.OtpProperties.class,
-        com.ekyc.api.session.resume.ResumeProperties.class})
+        com.ekyc.api.session.resume.ResumeProperties.class,
+        com.ekyc.api.session.idempotency.IdempotencyProperties.class})
 public class SessionConfiguration {
 }

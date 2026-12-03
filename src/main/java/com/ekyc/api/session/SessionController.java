@@ -14,6 +14,7 @@ import org.springframework.security.core.Authentication;
 import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
+import org.springframework.web.bind.annotation.RequestHeader;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
 
@@ -56,8 +57,13 @@ public class SessionController {
 
     private final SessionService sessionService;
 
-    public SessionController(SessionService sessionService) {
+    private final com.ekyc.api.session.idempotency.IdempotencyService idempotencyService;
+
+    public SessionController(
+            SessionService sessionService,
+            com.ekyc.api.session.idempotency.IdempotencyService idempotencyService) {
         this.sessionService = sessionService;
+        this.idempotencyService = idempotencyService;
     }
 
     /**
@@ -69,14 +75,31 @@ public class SessionController {
      *
      * <p><strong>THE SESSION TOKEN IS NOT IN THIS RESPONSE, AND MUST NOT BE.</strong> The
      * token authorises the customer. A bank that held it could act as its own customer.
+     *
+     * <p><strong>THE {@code Idempotency-Key} HEADER IS OPTIONAL, AND IT CHANGES WHAT A
+     * RETRY MEANS.</strong> With no key, the request creates a session — and a retry of
+     * that request creates a second one. With a key, a repeated request returns the
+     * ORIGINAL session, unchanged: the same sessionId, the same handoff code, the same
+     * response. The bank sends the key so that a request whose response it never received
+     * can be retried without starting the customer's journey twice.
+     *
+     * <p><strong>THE HEADER IS READ AS AN OPTIONAL REQUEST PARAMETER, NOT AS A HEADER
+     * BINDING.</strong> The key is bound as a request parameter so that the endpoint's
+     * signature shows the whole contract in one place, and so that a missing header is
+     * simply null rather than an empty string.
      */
     @PostMapping("/kyc-sessions")
     public ResponseEntity<ApiResponse<SessionResponses.CreatedSession>> createSession(
-            @Valid @RequestBody SessionRequests.CreateSession request) {
+            @Valid @RequestBody SessionRequests.CreateSession request,
+            @RequestHeader(
+                    name = com.ekyc.api.session.idempotency.IdempotencyService.HEADER,
+                    required = false) String idempotencyKey) {
 
         UUID clientId = currentClientId();
 
-        SessionResponses.CreatedSession created = sessionService.create(clientId, request);
+        SessionResponses.CreatedSession created = idempotencyService
+                .create(clientId, idempotencyKey, request)
+                .session();
 
         return ResponseEntity.status(201).body(ApiResponse.success(
                 created, CorrelationIdHolder.getOrCreate()));
