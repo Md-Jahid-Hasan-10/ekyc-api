@@ -44,13 +44,68 @@ public class SchemaDataSourceProperties {
      *
      * <p>These are the API's four capability schemas plus {@code shared}. The API's half of
      * the platform.
+     *
+     * <p><strong>AND {@code record}, WHICH IS NOT A SCHEMA.</strong> The sixth entry is the
+     * merged-records reader (task 9.8). It is a ROLE, not a schema: {@code ekyc_record_view}
+     * is granted USAGE on {@code session} and {@code workflow} and SELECT on two tables, and
+     * it is the only thing that may read {@code workflow.kyc_record_view}. It appears in
+     * this list because a pool is what a role needs, and because a pool that is not built
+     * here would have to be built somewhere else — and a second place that builds a pool is
+     * a second place that can get it wrong.
+     *
+     * <p>Its {@code currentSchema} is {@code workflow}, because that is where the merged
+     * view lives. It is a convenience, not the boundary — the boundary is the role's grants.
      */
     public static final List<String> API_SCHEMAS = List.of(
             "auth",
             "client",
             "session",
             "workflow",
+            "shared",
+            "record");
+
+    /**
+     * The schemas the API runs MIGRATIONS for.
+     *
+     * <p><strong>THIS IS A SUBSET OF {@link #API_SCHEMAS}, AND THE DIFFERENCE IS THE
+     * {@code record} ROLE.</strong> The merged-records reader owns no schema and runs no
+     * DDL: it is granted SELECT on two tables and nothing more. It does not need an owner
+     * pool — an owner pool for it would connect as the superuser and hold DDL rights the
+     * reader has no business having.
+     *
+     * <p>So the pools are built for every role, and the migrations are built only for the
+     * schemas that have migrations.
+     */
+    public static final List<String> MIGRATED_SCHEMAS = List.of(
+            "auth",
+            "client",
+            "session",
+            "workflow",
             "shared");
+
+    /**
+     * The migration LOCATION that creates the cross-schema merged view.
+     *
+     * <p><strong>THIS IS NOT A SCHEMA AND NOT A ROLE — IT IS A MIGRATION LOCATION.</strong>
+     * The merged view (task 9.8) reads {@code session.kyc_sessions} AND
+     * {@code workflow.kyc_applications}, and PostgreSQL resolves a view's references when
+     * the view is CREATED. So the view's migration can only run once BOTH schemas have
+     * their tables — which means it cannot live in either schema's migration series. A
+     * workflow-only test that migrated {@code workflow} alone would fail on it with
+     * {@code relation "session.kyc_sessions" does not exist}.
+     *
+     * <p>So the DDL that creates the view has its own location, and it is applied LAST —
+     * after {@code session} and after {@code workflow}. The view still LIVES in the
+     * {@code workflow} schema and is still owned by the workflow owner; what changed is
+     * only which series creates it, and that is precisely what had to change.
+     */
+    public static final String RECORD_MIGRATION_LOCATION = "record";
+
+    /**
+     * The schema the merged view LIVES in, and therefore the schema the record
+     * migration runs against.
+     */
+    public static final String RECORD_VIEW_SCHEMA = "workflow";
 
     /**
      * The base JDBC URL. Every datasource differs from this only by nothing at all — the same
@@ -252,9 +307,40 @@ public class SchemaDataSourceProperties {
     }
 
     /**
+     * Returns the schema a pool's connections pin their search path to.
+     *
+     * <p><strong>FOR EVERY ROLE EXCEPT {@code record}, THIS IS THE ROLE'S OWN SCHEMA.</strong>
+     * The {@code record} role is the exception: it owns no schema, and the merged view it
+     * reads — {@code workflow.kyc_record_view} — LIVES in {@code workflow}. So its search
+     * path points there.
+     *
+     * <p>This is a convenience, not the boundary. The boundary is the role's grants: the
+     * {@code record} role has no grant on any schema except {@code session} and
+     * {@code workflow}, so pinning its search path elsewhere would let it read nothing more.
+     *
+     * @param schema the pool's name
+     * @return the schema to pin the search path to
+     */
+    public String currentSchemaFor(String schema) {
+        if ("record".equals(schema)) {
+            return "workflow";
+        }
+        return schema;
+    }
+
+    /**
      * Returns the schemas the API owns, in declaration order.
      */
     public List<String> resolvedSchemas() {
         return new ArrayList<>(API_SCHEMAS);
+    }
+
+    /**
+     * Returns the schemas the API runs MIGRATIONS for, in declaration order.
+     *
+     * <p>A strict subset of {@link #resolvedSchemas()} — see {@link #MIGRATED_SCHEMAS}.
+     */
+    public List<String> resolvedMigratedSchemas() {
+        return new ArrayList<>(MIGRATED_SCHEMAS);
     }
 }

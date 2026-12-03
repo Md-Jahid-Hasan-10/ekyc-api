@@ -71,11 +71,16 @@ public class SchemaDataSourceConfig {
      * <p>The owner role is the superuser that {@code init/01-schemas.sql} creates the
      * database with. It is used for DDL only; no application code ever receives one of these
      * DataSources.
+     *
+     * <p><strong>AND THE {@code record} ROLE GETS NO OWNER POOL.</strong> It owns no schema
+     * and runs no DDL — it is granted SELECT on two tables and nothing more. Building an
+     * owner pool for it would connect as the superuser and hand a read-only role DDL rights
+     * it has no business having.
      */
     @Bean
     public Map<String, DataSource> schemaOwnerDataSources(SchemaDataSourceProperties properties) {
         Map<String, DataSource> sources = new LinkedHashMap<>();
-        for (String schema : properties.resolvedSchemas()) {
+        for (String schema : properties.resolvedMigratedSchemas()) {
             sources.put(schema, createOwnerDataSource(properties, schema));
         }
         return sources;
@@ -93,7 +98,7 @@ public class SchemaDataSourceConfig {
         // The currentSchema pins the search path for every connection in the pool. It is a
         // convenience, not the boundary — the boundary is the role's grants. The search path
         // only decides which schema an unqualified table name resolves to.
-        dataSource.setSchema(schema);
+        dataSource.setSchema(properties.currentSchemaFor(schema));
         return dataSource;
     }
 
@@ -180,5 +185,22 @@ public class SchemaDataSourceConfig {
     @Bean
     public JdbcTemplate workflowJdbcTemplate(Map<String, DataSource> schemaDataSources) {
         return new JdbcTemplate(schemaDataSources.get("workflow"));
+    }
+
+    /**
+     * The merged-records reader's template — the {@code ekyc_record_view} role.
+     *
+     * <p><strong>THIS IS THE SIXTH POOL, AND IT IS THE ONLY ONE THAT CROSSES A SCHEMA
+     * BOUNDARY.</strong> Every other template's role holds USAGE on exactly one schema. This
+     * one holds USAGE on {@code session} and {@code workflow} and SELECT on two tables, and
+     * it is the only role that may read {@code workflow.kyc_record_view}.
+     *
+     * <p>It exists because the merged view cannot be read by the {@code workflow} role —
+     * that role has no grant on the {@code session} schema, which is the boundary working.
+     * The view is the sanctioned way across it, and this pool is the only way to the view.
+     */
+    @Bean
+    public JdbcTemplate recordJdbcTemplate(Map<String, DataSource> schemaDataSources) {
+        return new JdbcTemplate(schemaDataSources.get("record"));
     }
 }

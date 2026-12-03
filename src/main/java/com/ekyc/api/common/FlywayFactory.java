@@ -92,6 +92,20 @@ public class FlywayFactory {
     public static final String TEST_FIXTURE_HISTORY_TABLE = "flyway_test_fixture_history";
 
     /**
+     * The schema history table for a CROSS-SCHEMA migration location.
+     *
+     * <p>Same reasoning as {@link #TEST_FIXTURE_HISTORY_TABLE}, and for the same reason: two
+     * Flyway instances cannot share one history table. The {@code record} location's
+     * migration is version 1, and so is the workflow schema's own first migration, so they
+     * cannot share the workflow schema's {@code flyway_schema_history}.
+     *
+     * <p>The table lives in the SCHEMA the migration writes into — {@code workflow} — so the
+     * workflow owner role can create it. It is named after the LOCATION, so it is obvious
+     * in {@code psql} which series a row belongs to.
+     */
+    public static final String RECORD_HISTORY_TABLE_PATTERN = "flyway_%s_history";
+
+    /**
      * The bean name for the per-schema Flyway instances.
      */
     public static final String FLYWAY_PREFIX = "schemaFlyway";
@@ -101,6 +115,17 @@ public class FlywayFactory {
      *
      * <p>Each instance is bound to the schema's OWNER datasource, because the migration needs
      * DDL rights that the application role deliberately does not have.
+     *
+     * <p><strong>AND THERE IS ONE MORE, WHICH IS NOT A SCHEMA.</strong> The merged view
+     * (task 9.8) spans two schemas, and PostgreSQL resolves a view's references when the
+     * view is CREATED — so the view's migration can only run once BOTH {@code session} and
+     * {@code workflow} have their tables. It therefore gets its own migration LOCATION
+     * ({@code db/migration/record}) and is applied LAST.
+     *
+     * <p><strong>THE {@code record} ROLE STILL GETS NO OWNER POOL.</strong> The migration
+     * creates the view in the {@code workflow} schema, so it runs against the WORKFLOW
+     * owner. The record role is granted SELECT on the finished view and on the two tables
+     * it reads; it never runs DDL and never holds a pool with DDL rights.
      */
     @Bean
     public Map<String, Flyway> schemaFlyways(
@@ -108,7 +133,7 @@ public class FlywayFactory {
             SchemaDataSourceProperties properties) {
 
         Map<String, Flyway> flyways = new LinkedHashMap<>();
-        for (String schema : properties.resolvedSchemas()) {
+        for (String schema : properties.resolvedMigratedSchemas()) {
             DataSource ownerDataSource = schemaOwnerDataSources.get(schema);
             if (ownerDataSource == null) {
                 throw new IllegalStateException(
@@ -117,6 +142,23 @@ public class FlywayFactory {
             }
             flyways.put(schema, buildFlyway(ownerDataSource, schema));
         }
+
+        // The cross-schema view. LAST, because it needs both of the schemas above.
+        DataSource workflowOwner = schemaOwnerDataSources.get(
+                SchemaDataSourceProperties.RECORD_VIEW_SCHEMA);
+
+        if (workflowOwner == null) {
+            throw new IllegalStateException(
+                    "No owner DataSource configured for schema '"
+                            + SchemaDataSourceProperties.RECORD_VIEW_SCHEMA
+                            + "'. The merged view cannot be created without it.");
+        }
+
+        flyways.put(SchemaDataSourceProperties.RECORD_MIGRATION_LOCATION,
+                buildFlyway(workflowOwner,
+                        SchemaDataSourceProperties.RECORD_VIEW_SCHEMA,
+                        SchemaDataSourceProperties.RECORD_MIGRATION_LOCATION));
+
         return flyways;
     }
 
@@ -137,6 +179,74 @@ public class FlywayFactory {
                 .createSchemas(false)
                 .validateOnMigrate(true)
                 .outOfOrder(false)
+                .load();
+    }
+
+    /**
+     * Builds a Flyway instance for a migration LOCATION that is not a schema.
+     *
+     * <p>The location and the schema are different things. The merged view's DDL lives in
+     * {@code db/migration/record}, because it spans two schemas and so cannot belong to
+     * either of their migration series. But the view is CREATED IN {@code workflow}, so
+     * that is the schema the instance writes into, and that is the schema whose owner
+     * role the DDL runs as.
+     *
+     * <p><strong>AND IT GETS ITS OWN HISTORY TABLE, FOR THE SAME REASON THE TEST FIXTURES
+     * DO.</strong> Two Flyway instances cannot share one history table: the record
+     * location's migration is version 1, and the workflow schema's own migrations start
+     * at version 1 too. Sharing the table would make Flyway read the workflow schema's
+     * version-1 row, see a different checksum, and refuse with "Migrations have failed
+     * validation" — and it would make the workflow schema's own Flyway think a version-1
+     * migration was already applied when it was not.
+     *
+     * <p>So the record location has its own history, and the workflow schema's own
+     * history is untouched by the view's creation. Two histories, two series, no
+     * ambiguity about which version-1 belongs to which.
+     *
+     * @param dataSource the datasource the DDL runs against
+     * @param schema     the schema the DDL writes into
+     * @param location   the migration location
+     * @return the Flyway instance
+     */
+    private Flyway buildFlyway(DataSource dataSource, String schema, String location) {
+        return Flyway.configure()
+                .dataSource(dataSource)
+                .locations(String.format(MIGRATION_LOCATION_PATTERN, location))
+                .schemas(schema)
+                .defaultSchema(schema)
+                // ITS OWN HISTORY TABLE — see RECORD_HISTORY_TABLE_PATTERN.
+                .table(String.format(RECORD_HISTORY_TABLE_PATTERN, location))
+                .createSchemas(false)
+                .validateOnMigrate(true)
+                .outOfOrder(false)
+                // Baseline on migrate, because the schema it writes into is ALREADY
+                // NON-EMPTY.
+                //
+                // The record location's DDL runs against the `workflow` schema, and the
+                // workflow schema's own migrations have already filled it with tables. The
+                // record location has its OWN history table, so Flyway finds the schema
+                // non-empty with no history and refuses:
+                //
+                //   Found non-empty schema(s) "workflow" but no schema history table.
+                //
+                // The refusal is correct in general — it stops a migration from running
+                // against a database whose state it does not know. Here the state IS
+                // known: the workflow schema was migrated by its own instance, and the
+                // record location is not migrating the schema, it is adding ONE VIEW to
+                // it.
+                //
+                // THE BASELINE VERSION IS 0, AND THAT IS LOAD-BEARING.
+                //
+                // Flyway's default baseline version is 1. A baseline at version 1 says
+                // "version 1 is already applied" — and the record location's migration IS
+                // version 1. Flyway would therefore skip it, the view would never be
+                // created, and every merged-records query would fail with
+                // "relation workflow.kyc_record_view does not exist".
+                //
+                // A baseline at version 0 says "nothing from this series has been applied
+                // yet", so the location's version 1 is the first thing to run.
+                .baselineOnMigrate(true)
+                .baselineVersion("0")
                 .load();
     }
 
@@ -301,14 +411,49 @@ public class FlywayFactory {
         /**
          * Migrates every schema.
          *
+         * <p><strong>THE ORDER IS THE DECLARATION ORDER, AND ONE SCHEMA DEPENDS ON
+         * ANOTHER.</strong> The map is a {@link LinkedHashMap}, so the iteration order is
+         * {@code SchemaDataSourceProperties.API_SCHEMAS}'s order: auth, client, session,
+         * workflow, shared — and then the cross-schema {@code record} location, which is
+         * LAST.
+         *
+         * <p><strong>{@code session} MUST COME BEFORE {@code workflow}, AND BOTH MUST COME
+         * BEFORE {@code record}.</strong> The merged-records view (task 9.8,
+         * {@code record/V1__create_kyc_record_view.sql}) joins
+         * {@code session.kyc_sessions} with {@code workflow.kyc_applications}, and Postgres
+         * resolves a view's references when the view is CREATED. So the view's migration
+         * fails with {@code relation "session.kyc_sessions" does not exist} if the session
+         * schema has not been migrated yet.
+         *
+         * <p>That failure is loud — the migration aborts and the startup fails — so it
+         * cannot pass silently. But it is a failure that reads like a typo rather than
+         * like an ordering constraint, so the constraint is stated here, where the order
+         * is decided.
+         *
          * @return the schemas that migrated successfully, in order
          */
         public List<String> migrateAll() {
             List<String> migrated = new ArrayList<>();
+
             for (Map.Entry<String, Flyway> entry : schemaFlyways.entrySet()) {
+                // The cross-schema location runs LAST — see the javadoc.
+                if (SchemaDataSourceProperties.RECORD_MIGRATION_LOCATION
+                        .equals(entry.getKey())) {
+                    continue;
+                }
+
                 entry.getValue().migrate();
                 migrated.add(entry.getKey());
             }
+
+            Flyway record = schemaFlyways.get(
+                    SchemaDataSourceProperties.RECORD_MIGRATION_LOCATION);
+
+            if (record != null) {
+                record.migrate();
+                migrated.add(SchemaDataSourceProperties.RECORD_MIGRATION_LOCATION);
+            }
+
             return migrated;
         }
     }

@@ -297,6 +297,12 @@ ekyc:
       # would create the outbox table owned by the superuser and break the grant model the
       # worker depends on.
       shared: ${EKYC_DB_USER_SHARED:ekyc_shared_owner}
+      # The merged-records reader (task 9.8). NOT the `ekyc_<schema>_app` convention, and
+      # deliberately NOT named `_app`: it is a pure reader that owns no schema and holds no
+      # write privilege anywhere. It is the only role that may read
+      # `workflow.kyc_record_view`, and it is the only pool whose search path points at a
+      # schema it does not own (`workflow`).
+      record: ${EKYC_DB_USER_RECORD:ekyc_record_view}
     # The owner of `shared`, used for DDL only. The other four schemas are owned by the
     # administrative role, which is the default.
     owner-usernames:

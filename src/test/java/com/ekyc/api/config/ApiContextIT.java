@@ -116,16 +116,20 @@ class ApiContextIT {
     @DisplayName("one Flyway instance per API schema")
     void oneFlywayInstancePerSchema() {
         assertThat(schemaFlyways.keySet())
-                .as("one Flyway instance per API schema")
-                .containsExactlyInAnyOrder("auth", "client", "session", "workflow", "shared");
+                .as("one Flyway instance per API schema — plus the cross-schema `record` "
+                        + "location, which creates the merged view and is applied LAST")
+                .containsExactlyInAnyOrder("auth", "client", "session", "workflow", "shared",
+                        "record");
     }
 
     @Test
     @DisplayName("one datasource per API schema, each bound to that schema's own role")
     void oneDataSourcePerSchema() {
         assertThat(schemaDataSources.keySet())
-                .as("one DataSource per API schema")
-                .containsExactlyInAnyOrder("auth", "client", "session", "workflow", "shared");
+                .as("one DataSource per API schema — plus the `record` pool, which "
+                        + "connects as the merged-records READER role")
+                .containsExactlyInAnyOrder("auth", "client", "session", "workflow", "shared",
+                        "record");
 
         for (String schema : schemaDataSources.keySet()) {
             String username = usernameOf(schemaDataSources.get(schema));
@@ -157,8 +161,10 @@ class ApiContextIT {
         // context, not just from a hand-built factory.
         var runner = context.getBean(com.ekyc.api.common.FlywayFactory.ApiMigrationRunner.class);
         assertThat(runner.migrateAll())
-                .as("every API schema must migrate")
-                .containsExactlyInAnyOrder("auth", "client", "session", "workflow", "shared");
+                .as("every API schema must migrate — and the cross-schema `record` "
+                        + "location, which creates the merged view, must migrate LAST")
+                .containsExactlyInAnyOrder("auth", "client", "session", "workflow", "shared",
+                        "record");
     }
 
     private String usernameOf(DataSource dataSource) {

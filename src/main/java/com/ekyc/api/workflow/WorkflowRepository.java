@@ -1,5 +1,6 @@
 package com.ekyc.api.workflow;
 
+import com.ekyc.api.workflow.model.CaseAuditEvent;
 import com.ekyc.api.workflow.model.CaseComment;
 import com.ekyc.api.workflow.model.CaseLock;
 import com.ekyc.api.workflow.model.CaseReview;
@@ -308,6 +309,29 @@ public class WorkflowRepository {
             ORDER BY decided_at ASC, created_at ASC
             """;
 
+    /**
+     * The decision trail for a case — task 5.13's read half.
+     *
+     * <p><strong>THE TRAIL IS READ HERE, ON THE WORKFLOW POOL, AND NOT ON THE RECORD
+     * POOL.</strong> `workflow.case_audit_view` is granted to `ekyc_workflow_app`, which
+     * owns the schema it lives in. The `ekyc_record_view` role is granted SELECT on
+     * exactly TWO tables — the session and the application — and on the merged view. It
+     * holds no grant on the audit projection's view.
+     *
+     * <p>That is deliberate. The record role exists to be a reader of ONE object; every
+     * grant it holds is a grant the merged view needs and nothing else. A role whose
+     * grants grow is a role whose boundary is one migration away from being gone. So the
+     * trail — which the workflow role can already read — is read by the workflow role.
+     */
+    private static final String FIND_TRAIL_SQL = """
+            SELECT event_id, sequence_number, event_type, action, resource_type,
+                   resource_id, actor_type, actor_id, occurred_at, recorded_at,
+                   correlation_id
+            FROM workflow.case_audit_view
+            WHERE application_id = ?
+            ORDER BY sequence_number ASC
+            """;
+
     private final JdbcTemplate workflowJdbcTemplate;
 
     /**
@@ -407,6 +431,31 @@ public class WorkflowRepository {
                     CaseComment.CommentType.fromValue(resultSet.getString("comment_type")),
                     resultSet.getBoolean("internal"),
                     resultSet.getTimestamp("created_at").toInstant());
+
+    /**
+     * The decision trail's mapper — NAMED, not an inline lambda.
+     *
+     * <p><strong>THE PAYLOAD AND THE HASHES ARE NOT READ.</strong> The projection carries
+     * the payload — which can hold the provider's raw answer, the threshold that was
+     * applied and the score that was computed — and the chain's hashes, which are the
+     * tamper-evidence artefact rather than the bank's operational view. Reading them here
+     * would put them in a Java object that something might later serialise. So they are
+     * not selected, and the omission is in the STATEMENT rather than in a filter
+     * afterwards.
+     */
+    private final RowMapper<CaseAuditEvent> auditEventMapper = (resultSet, rowNumber) ->
+            new CaseAuditEvent(
+                    resultSet.getObject("event_id", UUID.class),
+                    resultSet.getLong("sequence_number"),
+                    resultSet.getString("event_type"),
+                    resultSet.getString("action"),
+                    resultSet.getString("resource_type"),
+                    resultSet.getString("resource_id"),
+                    resultSet.getString("actor_type"),
+                    resultSet.getString("actor_id"),
+                    resultSet.getTimestamp("occurred_at").toInstant(),
+                    resultSet.getTimestamp("recorded_at").toInstant(),
+                    resultSet.getString("correlation_id"));
 
     /**
      * @param workflowJdbcTemplate the workflow template
@@ -789,6 +838,25 @@ public class WorkflowRepository {
      */
     public List<CaseComment> findComments(UUID applicationId) {
         return workflowJdbcTemplate.query(FIND_COMMENTS_SQL, commentMapper, applicationId);
+    }
+
+    // -------------------------------------------------------------------------
+    //  The decision trail
+    // -------------------------------------------------------------------------
+
+    /**
+     * Reads a case's decision trail.
+     *
+     * <p><strong>THE ORDER IS THE CHAIN'S ORDER.</strong> The sequence number is the
+     * tenant's chain position, and it is the only ordering that means anything — the
+     * timestamps could tie, and the chain cannot, because the chain is the tamper-evident
+     * artefact and a chain with two events at the same position is not a chain.
+     *
+     * @param applicationId the case
+     * @return the trail, oldest first
+     */
+    public List<CaseAuditEvent> findTrail(UUID applicationId) {
+        return workflowJdbcTemplate.query(FIND_TRAIL_SQL, auditEventMapper, applicationId);
     }
 
     // -------------------------------------------------------------------------

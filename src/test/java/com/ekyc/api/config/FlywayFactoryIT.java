@@ -262,8 +262,10 @@ class FlywayFactoryIT {
     @DisplayName("there is one Flyway instance per schema, not one for all of them")
     void oneInstancePerSchema() {
         assertThat(flyways.keySet())
-                .as("one Flyway instance per API schema")
-                .containsExactlyInAnyOrder("auth", "client", "session", "workflow", "shared");
+                .as("one Flyway instance per API schema — plus the cross-schema `record` "
+                        + "location, which creates the merged view")
+                .containsExactlyInAnyOrder("auth", "client", "session", "workflow", "shared",
+                        "record");
     }
 
     @Test
@@ -283,6 +285,22 @@ class FlywayFactoryIT {
     }
 
     @Test
+    @DisplayName("the cross-schema `record` location targets the WORKFLOW schema")
+    void theRecordLocationTargetsTheWorkflowSchema() {
+        Flyway record = flyways.get("record");
+
+        assertThat(record.getConfiguration().getDefaultSchema())
+                .as("the merged view LIVES in the workflow schema — the record location is a "
+                        + "migration LOCATION, not a schema of its own, so it writes into "
+                        + "workflow")
+                .isEqualTo("workflow");
+        assertThat(record.getConfiguration().getTable())
+                .as("the record location has its OWN history table — two Flyway instances "
+                        + "cannot share one, and both series start at version 1")
+                .isEqualTo("flyway_record_history");
+    }
+
+    @Test
     @DisplayName("createSchemas is false — Flyway must never create a schema")
     void createSchemasIsDisabled() {
         for (Map.Entry<String, Flyway> entry : flyways.entrySet()) {
@@ -299,6 +317,14 @@ class FlywayFactoryIT {
     void eachInstanceTargetsItsOwnSchema() {
         for (Map.Entry<String, Flyway> entry : flyways.entrySet()) {
             String schema = entry.getKey();
+
+            // The `record` LOCATION is the one exception: it is a location, not a
+            // schema, and it writes into `workflow` — where the merged view lives. It
+            // has its own assertion above.
+            if ("record".equals(schema)) {
+                continue;
+            }
+
             assertThat(entry.getValue().getConfiguration().getDefaultSchema())
                     .as("the Flyway instance for '%s' must default to that schema", schema)
                     .isEqualTo(schema);
