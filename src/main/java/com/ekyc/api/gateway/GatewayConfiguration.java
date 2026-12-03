@@ -1,6 +1,7 @@
 package com.ekyc.api.gateway;
 
 import com.ekyc.api.common.TenantContextInterceptor;
+import com.ekyc.api.observability.ApiMetrics;
 import jakarta.servlet.http.HttpServletRequest;
 import java.util.List;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
@@ -210,6 +211,8 @@ public class GatewayConfiguration implements WebMvcConfigurer {
 
     private final UrlBasedCorsConfigurationSource corsConfigurationSource;
 
+    private final ApiMetrics apiMetrics;
+
     public GatewayConfiguration(
             TenantContextInterceptor tenantContextInterceptor,
             FrameAncestorsInterceptor frameAncestorsInterceptor,
@@ -222,7 +225,8 @@ public class GatewayConfiguration implements WebMvcConfigurer {
             @org.springframework.beans.factory.annotation.Qualifier("sessionJdbcTemplate")
             org.springframework.jdbc.core.JdbcTemplate sessionJdbcTemplate,
             org.springframework.data.redis.core.StringRedisTemplate redisTemplate,
-            UrlBasedCorsConfigurationSource corsConfigurationSource) {
+            UrlBasedCorsConfigurationSource corsConfigurationSource,
+            ApiMetrics apiMetrics) {
         this.tenantContextInterceptor = tenantContextInterceptor;
         this.frameAncestorsInterceptor = frameAncestorsInterceptor;
         this.apiKeyResolver = apiKeyResolver;
@@ -233,6 +237,7 @@ public class GatewayConfiguration implements WebMvcConfigurer {
         this.sessionJdbcTemplate = sessionJdbcTemplate;
         this.redisTemplate = redisTemplate;
         this.corsConfigurationSource = corsConfigurationSource;
+        this.apiMetrics = apiMetrics;
     }
 
     // -------------------------------------------------------------------------
@@ -508,7 +513,7 @@ public class GatewayConfiguration implements WebMvcConfigurer {
             rateLimitFilterRegistration() {
         var registration = new org.springframework.boot.web.servlet.FilterRegistrationBean<>(
                 new RateLimitFilter(redisTemplate, gatewayProperties, apiKeyResolver,
-                        sessionTokenResolver));
+                        sessionTokenResolver, apiMetrics));
         registration.addUrlPatterns("/*");
         registration.setOrder(Ordered.HIGHEST_PRECEDENCE + 30);
         return registration;

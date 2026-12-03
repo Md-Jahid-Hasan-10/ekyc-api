@@ -1,6 +1,7 @@
 package com.ekyc.api.gateway;
 
 import com.ekyc.api.common.TenantContextInterceptor.TenantIdentity;
+import com.ekyc.api.observability.ApiMetrics;
 import jakarta.servlet.FilterChain;
 import jakarta.servlet.ServletException;
 import jakarta.servlet.http.HttpServletRequest;
@@ -108,12 +109,39 @@ public class RateLimitFilter extends OncePerRequestFilter {
 
     private final SessionTokenResolver sessionTokenResolver;
 
+    /**
+     * The platform's meters. Optional, because this filter is constructed directly in
+     * tests with no Spring context.
+     *
+     * <p>When it is absent the metrics are simply not recorded. That is the right
+     * behaviour for a test, and it is why the null check is on the METRICS and not on
+     * the limiting: a missing metrics object must never stop a request being served
+     * or refused.
+     */
+    private final ApiMetrics metrics;
+
     public RateLimitFilter(StringRedisTemplate redisTemplate, GatewayProperties properties,
             ApiKeyResolver apiKeyResolver, SessionTokenResolver sessionTokenResolver) {
+        this(redisTemplate, properties, apiKeyResolver, sessionTokenResolver, null);
+    }
+
+    /**
+     * Creates a filter that records what it refuses.
+     *
+     * @param redisTemplate       the counter store
+     * @param properties          the gateway's configuration
+     * @param apiKeyResolver      resolves an API key to its tenant
+     * @param sessionTokenResolver resolves a session token to its tenant
+     * @param metrics             the platform's meters; may be null in tests
+     */
+    public RateLimitFilter(StringRedisTemplate redisTemplate, GatewayProperties properties,
+            ApiKeyResolver apiKeyResolver, SessionTokenResolver sessionTokenResolver,
+            ApiMetrics metrics) {
         this.redisTemplate = redisTemplate;
         this.properties = properties;
         this.apiKeyResolver = apiKeyResolver;
         this.sessionTokenResolver = sessionTokenResolver;
+        this.metrics = metrics;
     }
 
     @Override
@@ -138,12 +166,39 @@ public class RateLimitFilter extends OncePerRequestFilter {
                 continue;
             }
             if (count > limit.requestsPerMinute()) {
+                // THE REJECTION IS COUNTED BEFORE THE RESPONSE IS WRITTEN.
+                //
+                // The counter is about what the limiter DID, and the limiter refuses the
+                // request whether or not the response body can be written. Counting it
+                // after the write would lose the rejection in the case where the client
+                // has already disconnected — which is exactly the case an operator most
+                // wants to see, because a burst of them is an attack.
+                recordRejection(limit);
                 writeRateLimited(response, limit);
                 return;
             }
         }
 
         filterChain.doFilter(request, response);
+    }
+
+    /**
+     * Records that the rate limiter refused a request.
+     *
+     * <p>The limit's NAME is the label, not its dimension and not its subject. The
+     * dimension would say "ip" for the general limit and for the resume limit, so two
+     * different limits would be indistinguishable; the subject is a tenant id or an IP
+     * address, and a label carrying an unbounded set of high-cardinality values is a
+     * label that will eventually take the Prometheus instance down with it. The limit's
+     * name is a small, fixed set that says exactly which limit fired.
+     *
+     * @param limit the limit that was exceeded
+     */
+    private void recordRejection(Limit limit) {
+        if (metrics == null) {
+            return;
+        }
+        metrics.recordRateLimitRejection(limit.name());
     }
 
     /**
@@ -208,6 +263,21 @@ public class RateLimitFilter extends OncePerRequestFilter {
 
         // The tenant-scoped limit, when the request carries a credential that resolves.
         UUID_holder tenant = resolveTenant(request);
+
+        // THE TENANT'S REQUEST IS COUNTED HERE, WHERE THE TENANT IS ALREADY KNOWN.
+        //
+        // The tenant-activity dashboard asks "which tenant is using the platform, and
+        // how much?" — and the answer has to be counted at the edge, where the tenant
+        // is resolved, because by the time a request reaches a controller the tenant is
+        // a thread-local that a different request may have overwritten.
+        //
+        // The count is of REQUESTS, and a refused request is still a request the tenant
+        // made. It is counted here rather than after the limiting, so that a tenant
+        // hammering the API is visible even when every one of its requests is refused.
+        if (tenant != null) {
+            recordTenantRequest(tenant.clientId());
+        }
+
         if (tenant != null) {
             String clientId = tenant.clientId();
             if (isResume) {
@@ -232,6 +302,18 @@ public class RateLimitFilter extends OncePerRequestFilter {
                 "ip"));
 
         return limits;
+    }
+
+    /**
+     * Records that a tenant made a request.
+     *
+     * @param clientId the tenant
+     */
+    private void recordTenantRequest(String clientId) {
+        if (metrics == null) {
+            return;
+        }
+        metrics.recordTenantRequest(clientId);
     }
 
     /**

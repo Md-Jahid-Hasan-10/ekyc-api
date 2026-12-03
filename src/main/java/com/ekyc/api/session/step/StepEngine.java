@@ -1,5 +1,6 @@
 package com.ekyc.api.session.step;
 
+import com.ekyc.api.observability.ApiMetrics;
 import com.ekyc.api.session.SessionExceptions;
 import com.ekyc.api.session.SessionTenantScope;
 import com.ekyc.contracts.domain.ReasonCode;
@@ -94,11 +95,42 @@ public class StepEngine {
 
     private final SessionTenantScope tenantScope;
 
+    /**
+     * The platform's meters. Optional, because this class is constructed directly in
+     * tests with no Spring context — a required dependency here would mean every test
+     * that exercises the step engine had to build a MeterRegistry first.
+     *
+     * <p>When it is absent the metrics are simply not recorded. That is the right
+     * behaviour for a test, and it is why the null check is on the METRICS and not on
+     * the attempt: a missing metrics object must never stop a customer from taking a
+     * step. Losing a metric is worse than losing a step.
+     */
+    private final ApiMetrics metrics;
+
     public StepEngine(StepRegistry registry, SessionStepRepository repository,
             SessionTenantScope tenantScope) {
+        this(registry, repository, tenantScope, null);
+    }
+
+    /**
+     * Creates a step engine that records what it does.
+     *
+     * <p>This is the constructor Spring uses — it is the only one it can satisfy, and
+     * the {@link Autowired} annotation says so explicitly, because a class with two
+     * constructors and no annotation is a class Spring refuses to instantiate.
+     *
+     * @param registry    the platform's step registry
+     * @param repository  the step rows
+     * @param tenantScope the tenant scope
+     * @param metrics     the platform's meters
+     */
+    @org.springframework.beans.factory.annotation.Autowired
+    public StepEngine(StepRegistry registry, SessionStepRepository repository,
+            SessionTenantScope tenantScope, ApiMetrics metrics) {
         this.registry = registry;
         this.repository = repository;
         this.tenantScope = tenantScope;
+        this.metrics = metrics;
     }
 
     /**
@@ -117,6 +149,39 @@ public class StepEngine {
      * @return the recorded outcome
      */
     public StepAttempt attempt(UUID clientId, UUID sessionId, StepType stepType,
+            StepOutcome outcome) {
+
+        if (metrics == null) {
+            return attemptWithoutMetrics(clientId, sessionId, stepType, outcome);
+        }
+
+        // THE TIMER WRAPS THE WHOLE ATTEMPT, INCLUDING A REFUSED ONE.
+        //
+        // A refused attempt is still an attempt, and the step-latency dashboard is
+        // asking "how long does this step take" — which includes the time spent
+        // discovering that the step was out of order. Timing only the attempts that
+        // succeed would make the panel answer a different question than the one asked.
+        return metrics.timeStep(stepType.name(), () -> {
+            StepAttempt attempt = attemptWithoutMetrics(clientId, sessionId, stepType, outcome);
+
+            // THE COMPLETION IS RECORDED AFTER THE ATTEMPT IS RECORDED.
+            //
+            // A counter that incremented before the write would report a completion the
+            // database does not have, and the funnel panel would show a customer past a
+            // step they never passed.
+            metrics.recordStepCompletion(stepType.name(), attempt.status().name());
+            return attempt;
+        });
+    }
+
+    /**
+     * The attempt itself, without the metrics.
+     *
+     * <p>Split out so that the timer wraps the whole attempt and the completion counter
+     * fires only after the write — which is not expressible if the two are interleaved
+     * in one method body.
+     */
+    private StepAttempt attemptWithoutMetrics(UUID clientId, UUID sessionId, StepType stepType,
             StepOutcome outcome) {
 
         StepDefinition definition = registry.find(stepType)
