@@ -12,6 +12,9 @@ import io.jsonwebtoken.Jwts;
 import io.jsonwebtoken.security.Keys;
 import jakarta.servlet.FilterChain;
 import java.nio.charset.StandardCharsets;
+import java.time.Clock;
+import java.time.Instant;
+import java.time.ZoneOffset;
 import java.util.Date;
 import java.util.List;
 import java.util.Optional;
@@ -102,6 +105,17 @@ class JwtAuthenticationFilterTest {
     private JwtAuthenticationFilter filter() {
         return new JwtAuthenticationFilter(jwtProperties, gatewayProperties, authJdbcTemplate,
                 sessionJdbcTemplate, sessionTokenResolver);
+    }
+
+    /**
+     * The filter under test, with a clock the test controls.
+     *
+     * @param now the instant the filter believes it is
+     * @return the filter
+     */
+    private JwtAuthenticationFilter filterAt(Instant now) {
+        return new JwtAuthenticationFilter(jwtProperties, gatewayProperties, authJdbcTemplate,
+                sessionJdbcTemplate, sessionTokenResolver, Clock.fixed(now, ZoneOffset.UTC));
     }
 
     /**
@@ -414,6 +428,97 @@ class JwtAuthenticationFilterTest {
         filter().doFilter(request, response, chain);
 
         assertThat(response.getStatus()).isEqualTo(401);
+    }
+
+    @Test
+    @DisplayName("an EXPIRED session's token is a 401 — scenario #5's third case")
+    void anExpiredSessionsTokenIsAFourOhOne() throws Exception {
+        // THE THIRD CASE OF SCENARIO #5.
+        //
+        // "A reused, expired, or completed session token is refused" — and the EXPIRED
+        // case is the one that was missing. The status vocabulary has no EXPIRED value
+        // (PRD §13.2), so an expired session still reads IN_PROGRESS and the status check
+        // cannot catch it. Only the expiry can.
+        Instant now = Instant.parse("2026-12-03T10:00:00Z");
+        lenient().when(sessionTokenResolver.resolve(anyString()))
+                .thenReturn(Optional.of(new SessionTokenResolver.ResolvedSession(
+                        SESSION_ID, CLIENT_ID, "IN_PROGRESS", now.minusSeconds(1))));
+
+        MockHttpServletRequest request = request("/verify/v1/otp/verify");
+        request.addHeader("X-Session-Token", "expired-session-token");
+        MockHttpServletResponse response = new MockHttpServletResponse();
+
+        filterAt(now).doFilter(request, response, chain);
+
+        assertThat(response.getStatus()).isEqualTo(401);
+    }
+
+    @Test
+    @DisplayName("an expiry that is EXACTLY now has closed the window")
+    void anExpiryThatIsExactlyNowHasClosedTheWindow() throws Exception {
+        // THE BOUNDARY.
+        //
+        // The comparison is `<=`, so a session whose expiry is exactly now has no time
+        // left. A filter that used `<` would be off by an instant at the boundary, and
+        // the boundary is where a customer's last request lands.
+        Instant now = Instant.parse("2026-12-03T10:00:00Z");
+        lenient().when(sessionTokenResolver.resolve(anyString()))
+                .thenReturn(Optional.of(new SessionTokenResolver.ResolvedSession(
+                        SESSION_ID, CLIENT_ID, "IN_PROGRESS", now)));
+
+        MockHttpServletRequest request = request("/verify/v1/otp/verify");
+        request.addHeader("X-Session-Token", "boundary-session-token");
+        MockHttpServletResponse response = new MockHttpServletResponse();
+
+        filterAt(now).doFilter(request, response, chain);
+
+        assertThat(response.getStatus()).isEqualTo(401);
+    }
+
+    @Test
+    @DisplayName("a session that has NOT expired still authenticates")
+    void aSessionThatHasNotExpiredStillAuthenticates() throws Exception {
+        // THE CONTROL CASE.
+        //
+        // The expiry check must refuse an expired session and NOT refuse a live one. A
+        // filter that refused everything would pass every refusal test above and lock
+        // every customer out of their own journey.
+        Instant now = Instant.parse("2026-12-03T10:00:00Z");
+        lenient().when(sessionTokenResolver.resolve(anyString()))
+                .thenReturn(Optional.of(new SessionTokenResolver.ResolvedSession(
+                        SESSION_ID, CLIENT_ID, "IN_PROGRESS", now.plusSeconds(1))));
+
+        MockHttpServletRequest request = request("/verify/v1/otp/verify");
+        request.addHeader("X-Session-Token", "live-session-token");
+        MockHttpServletResponse response = new MockHttpServletResponse();
+
+        filterAt(now).doFilter(request, response, chain);
+
+        assertThat(response.getStatus()).isEqualTo(200);
+    }
+
+    @Test
+    @DisplayName("a session with NO expiry is not treated as expired")
+    void aSessionWithNoExpiryIsNotTreatedAsExpired() throws Exception {
+        // THE DEFENSIVE DIRECTION.
+        //
+        // The column is NOT NULL, so this branch is not reachable through the database —
+        // but a null expiry must not be read as "expired", because a session whose expiry
+        // could not be read would lock every customer out. The failure direction here is
+        // the one that keeps the customer IN, and the status check is what keeps dead
+        // sessions out.
+        Instant now = Instant.parse("2026-12-03T10:00:00Z");
+        lenient().when(sessionTokenResolver.resolve(anyString()))
+                .thenReturn(Optional.of(new SessionTokenResolver.ResolvedSession(
+                        SESSION_ID, CLIENT_ID, "IN_PROGRESS", null)));
+
+        MockHttpServletRequest request = request("/verify/v1/otp/verify");
+        request.addHeader("X-Session-Token", "no-expiry-session-token");
+        MockHttpServletResponse response = new MockHttpServletResponse();
+
+        filterAt(now).doFilter(request, response, chain);
+
+        assertThat(response.getStatus()).isEqualTo(200);
     }
 
     @Test

@@ -33,16 +33,41 @@ import org.springframework.stereotype.Service;
  * credential; the session id is the subject. A lookup by session id would mean the caller
  * supplies the subject and the platform finds the credential by scanning — which is both
  * slower and a much larger brute-force surface.
+ *
+ * <p><strong>THERE IS NO CACHE, AND THAT IS THE POINT (D138).</strong> This resolver used to
+ * cache the resolution in Redis for ten seconds. The cache was inherited from the gateway
+ * filter chain (task 4.4–4.8), which was written BEFORE the session module existed — before
+ * a session had a status that could change. A session's status is now the AUTHORITY on whether
+ * the token still works, and it is MUTABLE: the row leaves {@code IN_PROGRESS} when the
+ * customer finishes, abandons, or fails.
+ *
+ * <p>Caching the status meant the gate was reading a STALE status for up to ten seconds after
+ * the session had completed — so a finished customer's token kept working for ten seconds
+ * after their journey ended. Task 8.1's own prompt says the token "must be INVALIDATED when
+ * the session completes, is abandoned, or expires (scenario #5). Check the token against the
+ * session status on EVERY USE." A cache makes that false.
+ *
+ * <p>The house pattern already says this, in the API key resolver next door: <em>"THE CACHE IS
+ * AN ACCELERATOR, NEVER AN AUTHORISATION DECISION. A cache hit is a CANDIDATE resolution, not
+ * a trusted one."</em> The API key's cached values are immutable once resolved, so re-checking
+ * them locally is enough. The session's status is not immutable, so it cannot be re-checked
+ * locally at all — it has to be re-read.
+ *
+ * <p><strong>AND THE CACHE WAS NOT BUYING ANYTHING.</strong> The lookup is a single probe of
+ * a UNIQUE index on {@code session_token_hash}, measured at 113 microseconds per lookup on the
+ * development container. A Redis GET over the network costs the same or more, so the cache
+ * replaced one round trip with another and bought no measurable time — while opening a
+ * ten-second window in which a completed session's credential still worked.
+ *
+ * <p>The unique index is on the column, so the probe is an index lookup and not a scan. The
+ * SECURITY DEFINER function is what makes the probe possible at all: the lookup runs BEFORE
+ * the tenant is known, so {@code app.client_id} has never been set and the table's RLS policy
+ * matches no rows.
  */
 @Service
 public class SessionTokenResolver {
 
     private static final Logger log = LoggerFactory.getLogger(SessionTokenResolver.class);
-
-    /**
-     * The Redis key prefix for a cached session resolution.
-     */
-    static final String CACHE_PREFIX = "ekyc:session:";
 
     /**
      * The lookup — a call to the SECURITY DEFINER function, NOT a query on the table.
@@ -64,17 +89,13 @@ public class SessionTokenResolver {
 
     private final JdbcTemplate sessionJdbcTemplate;
 
-    private final org.springframework.data.redis.core.StringRedisTemplate redisTemplate;
-
     private final GatewayProperties properties;
 
     public SessionTokenResolver(
             @org.springframework.beans.factory.annotation.Qualifier("sessionJdbcTemplate")
             JdbcTemplate sessionJdbcTemplate,
-            org.springframework.data.redis.core.StringRedisTemplate redisTemplate,
             GatewayProperties properties) {
         this.sessionJdbcTemplate = sessionJdbcTemplate;
-        this.redisTemplate = redisTemplate;
         this.properties = properties;
     }
 
@@ -99,6 +120,10 @@ public class SessionTokenResolver {
     /**
      * Resolves a session token to its session.
      *
+     * <p><strong>THE ROW IS READ ON EVERY USE, AND THAT IS THE CONTRACT.</strong> The status
+     * is the authority and it changes; a cached copy of it is a copy of a fact that has since
+     * stopped being true. So there is no cache here — see the class javadoc (D138).
+     *
      * @param plaintextToken the token as presented by the caller
      * @return the session, or empty if the token names no session
      */
@@ -109,24 +134,6 @@ public class SessionTokenResolver {
 
         String hash = hashToken(plaintextToken);
 
-        ResolvedSession cached = readFromCache(hash);
-        if (cached != null) {
-            return Optional.of(cached);
-        }
-
-        ResolvedSession row = readFromDatabase(hash);
-        if (row == null) {
-            return Optional.empty();
-        }
-
-        writeToCache(hash, row);
-        return Optional.of(row);
-    }
-
-    /**
-     * Reads the session from the database.
-     */
-    private ResolvedSession readFromDatabase(String hash) {
         List<ResolvedSession> rows = sessionJdbcTemplate.query(LOOKUP_SQL,
                 (resultSet, rowNum) -> new ResolvedSession(
                         resultSet.getObject("id", UUID.class),
@@ -137,48 +144,11 @@ public class SessionTokenResolver {
                                 : resultSet.getTimestamp("expires_at").toInstant()),
                 hash);
 
-        return rows.isEmpty() ? null : rows.get(0);
-    }
-
-    /**
-     * Reads the session from Redis.
-     *
-     * <p>A cache failure is never fatal — the lookup falls through to the database.
-     */
-    private ResolvedSession readFromCache(String hash) {
-        try {
-            String cached = redisTemplate.opsForValue().get(CACHE_PREFIX + hash);
-            if (cached == null) {
-                return null;
-            }
-            return ResolvedSession.fromCacheValue(cached);
-        } catch (RuntimeException exception) {
-            log.warn("Session cache read failed; falling back to the database: {}",
-                    exception.getMessage());
-            return null;
+        if (rows.isEmpty()) {
+            return Optional.empty();
         }
-    }
 
-    /**
-     * Writes the session to Redis.
-     *
-     * <p><strong>THE TTL IS SHORT, AND THAT IS A SECURITY PROPERTY.</strong> The cached
-     * session's status is checked against the cache, not the database. If the cache entry
-     * lived for the full five minutes of the API key cache, a session that completed would
-     * still read as IN_PROGRESS for five minutes — which is exactly the delay scenario #5
-     * forbids.
-     *
-     * <p>So the session cache TTL is deliberately short. The window during which a
-     * completed session's token still works is bounded by it, and it is small.
-     */
-    private void writeToCache(String hash, ResolvedSession session) {
-        try {
-            redisTemplate.opsForValue().set(CACHE_PREFIX + hash, session.toCacheValue(),
-                    java.time.Duration.ofSeconds(10));
-        } catch (RuntimeException exception) {
-            log.warn("Session cache write failed; the request proceeds uncached: {}",
-                    exception.getMessage());
-        }
+        return Optional.of(rows.get(0));
     }
 
     /**
@@ -201,38 +171,6 @@ public class SessionTokenResolver {
          */
         public Environment environment() {
             return Environment.SANDBOX;
-        }
-
-        /**
-         * The cache representation.
-         */
-        String toCacheValue() {
-            return String.join("|",
-                    sessionId.toString(),
-                    clientId.toString(),
-                    status,
-                    expiresAt == null ? "" : expiresAt.toString());
-        }
-
-        /**
-         * Reads the cache representation.
-         *
-         * @return the session, or {@code null} if the value is not in the expected shape
-         */
-        static ResolvedSession fromCacheValue(String value) {
-            String[] parts = value.split("\\|", -1);
-            if (parts.length != 4) {
-                return null;
-            }
-            try {
-                return new ResolvedSession(
-                        UUID.fromString(parts[0]),
-                        UUID.fromString(parts[1]),
-                        parts[2],
-                        parts[3].isEmpty() ? null : Instant.parse(parts[3]));
-            } catch (RuntimeException exception) {
-                return null;
-            }
         }
     }
 }

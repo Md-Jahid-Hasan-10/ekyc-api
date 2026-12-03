@@ -12,6 +12,8 @@ import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
 import java.io.IOException;
 import java.security.Key;
+import java.time.Clock;
+import java.time.Instant;
 import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
@@ -146,17 +148,76 @@ public class JwtAuthenticationFilter extends OncePerRequestFilter {
 
     private final SessionTokenResolver sessionTokenResolver;
 
+    /**
+     * The clock the expiry check reads.
+     *
+     * <p><strong>A CLOCK, NOT {@code Instant.now()}, BECAUSE "EXPIRED" IS A FACT ABOUT
+     * TIME AND A TEST HAS TO BE ABLE TO PLACE IT.</strong> The check is
+     * {@code expiresAt <= now}, and the boundary is the interesting case: a session whose
+     * expiry is exactly now is expired, because the window has closed. A test that asserts
+     * "an hour ago is expired" proves only that an hour ago is expired; a test that asserts
+     * "exactly now is expired" and "one second from now is not" pins the boundary.
+     */
+    private final Clock clock;
+
     public JwtAuthenticationFilter(JwtProperties jwtProperties, GatewayProperties gatewayProperties,
             @org.springframework.beans.factory.annotation.Qualifier("authJdbcTemplate")
             JdbcTemplate authJdbcTemplate,
             @org.springframework.beans.factory.annotation.Qualifier("sessionJdbcTemplate")
             JdbcTemplate sessionJdbcTemplate,
             SessionTokenResolver sessionTokenResolver) {
+        this(jwtProperties, gatewayProperties, authJdbcTemplate, sessionJdbcTemplate,
+                sessionTokenResolver, Clock.systemUTC());
+    }
+
+    /**
+     * The filter with an explicit clock.
+     *
+     * @param jwtProperties        the JWT configuration
+     * @param gatewayProperties    the gateway configuration
+     * @param authJdbcTemplate     the auth pool
+     * @param sessionJdbcTemplate  the session pool
+     * @param sessionTokenResolver the token resolver
+     * @param clock                the clock the expiry check reads
+     */
+    public JwtAuthenticationFilter(JwtProperties jwtProperties, GatewayProperties gatewayProperties,
+            @org.springframework.beans.factory.annotation.Qualifier("authJdbcTemplate")
+            JdbcTemplate authJdbcTemplate,
+            @org.springframework.beans.factory.annotation.Qualifier("sessionJdbcTemplate")
+            JdbcTemplate sessionJdbcTemplate,
+            SessionTokenResolver sessionTokenResolver,
+            Clock clock) {
         this.jwtProperties = jwtProperties;
         this.gatewayProperties = gatewayProperties;
         this.authJdbcTemplate = authJdbcTemplate;
         this.sessionJdbcTemplate = sessionJdbcTemplate;
         this.sessionTokenResolver = sessionTokenResolver;
+        this.clock = clock;
+    }
+
+    /**
+     * Whether the session's own window has closed.
+     *
+     * <p><strong>THE COMPARISON IS {@code <=}, AND THE BOUNDARY BELONGS TO THE EXPIRY.</strong>
+     * A session whose {@code expires_at} is exactly now has no time left — the window is
+     * closed, not "about to close". So the expiry is not after now, and the session is
+     * expired.
+     *
+     * <p><strong>A SESSION WITH NO EXPIRY IS NOT EXPIRED.</strong> The column is NOT NULL, so
+     * this is a defensive branch rather than a live one — but a null expiry must not be read
+     * as "expired", because a session whose expiry could not be read would lock every
+     * customer out of their own journey. The failure direction here is the one that keeps
+     * the customer in, and the status check above is what keeps dead sessions out.
+     *
+     * @param session the resolved session
+     * @param now     the current instant
+     * @return true if the session's window has closed
+     */
+    static boolean isExpired(SessionTokenResolver.ResolvedSession session, Instant now) {
+        if (session == null || session.expiresAt() == null) {
+            return false;
+        }
+        return !session.expiresAt().isAfter(now);
     }
 
     @Override
@@ -258,6 +319,22 @@ public class JwtAuthenticationFilter extends OncePerRequestFilter {
             // unauthenticated, and the resume flow decides what to do.
             log.info("A session token for a {} session was presented to the resume route",
                     session.status());
+            filterChain.doFilter(request, response);
+            return;
+        }
+
+        // AN EXPIRED SESSION IS NOT A LIVE ONE ON THIS ROUTE EITHER.
+        //
+        // The route continues unauthenticated for a dead session — it decides for itself
+        // what to answer. But an EXPIRED session is not dead, it is out of time, and the
+        // resume flow must not be handed a session whose window has closed: it would
+        // re-open a journey the platform had already given up on.
+        //
+        // So the token is not authenticated here either, and the route's own logic decides
+        // — which is the same shape as the status branch above, and for the same reason.
+        if (isExpired(session, clock.instant())) {
+            log.info("A session token for a session that expired at {} was presented to "
+                    + "the resume route", session.expiresAt());
             filterChain.doFilter(request, response);
             return;
         }
@@ -442,6 +519,27 @@ public class JwtAuthenticationFilter extends OncePerRequestFilter {
         if (!"IN_PROGRESS".equals(session.status())) {
             log.info("Session token presented for a session whose status is {}",
                     session.status());
+            writeUnauthorized(response);
+            return;
+        }
+
+        // AND THE SESSION'S OWN EXPIRY IS A SEPARATE AUTHORITY.
+        //
+        // The status vocabulary has NO `EXPIRED` value — PRD §13.2's unified enum does not
+        // carry one, and a session that simply runs out of time is still `IN_PROGRESS` in
+        // the row. So the status check above cannot catch expiry, and without this check
+        // an expired session's token keeps working for as long as the row is left alone.
+        //
+        // The two checks are separate because they are separate facts: the STATUS says the
+        // journey is over (the customer finished, or abandoned it, or it failed), and the
+        // EXPIRY says the window closed (the customer ran out of time). A session can be
+        // live and expired at the same time, and a session can be finished and unexpired.
+        //
+        // Scenario #5 names all three — "a REUSED, EXPIRED, or COMPLETED session token is
+        // refused" — and the expiry is the one that was missing.
+        if (isExpired(session, clock.instant())) {
+            log.info("Session token presented for a session that expired at {}",
+                    session.expiresAt());
             writeUnauthorized(response);
             return;
         }
