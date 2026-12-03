@@ -109,39 +109,11 @@ class SessionModuleIT {
 
     @BeforeEach
     void setUp() {
-        com.ekyc.api.gateway.GatewayProperties gatewayProperties =
-                new com.ekyc.api.gateway.GatewayProperties();
-        gatewayProperties.setEnvironment(Environment.SANDBOX);
+        SessionTestFixture.Wiring wiring =
+                SessionTestFixture.build(sessionDataSource, clientDataSource);
 
-        // ONE JdbcTemplate per pool, and the scope's transaction manager is built from
-        // the SESSION pool's own DataSource — so the transaction and the queries share one
-        // connection BY CONSTRUCTION (decision D73).
-        JdbcTemplate sessionTemplate = new JdbcTemplate(sessionDataSource);
-        JdbcTemplate clientTemplate = new JdbcTemplate(clientDataSource);
-
-        SessionTenantScope tenantScope =
-                new SessionTenantScope(sessionTemplate, gatewayProperties);
-
-        // The CLIENT pool's own scope, for the configuration-version lookup.
-        //
-        // The tenant setting has to be on the connection the CLIENT pool hands out, and
-        // the session scope applies it to the SESSION pool. Using the session scope for a
-        // client-pool query leaves that connection with no tenant, and the RLS policy
-        // hides the row — so the lookup returns empty and every session creation fails
-        // with "no published configuration version".
-        com.ekyc.api.client.ClientTenantScope clientTenantScope =
-                new com.ekyc.api.client.ClientTenantScope(clientTemplate, gatewayProperties);
-
-        EncryptionProperties encryptionProperties = new EncryptionProperties();
-        encryptionProperties.setMasterKey(Base64.getEncoder().encodeToString(
-                "0123456789abcdef0123456789abcdef".getBytes(java.nio.charset.StandardCharsets.UTF_8)));
-        encryption = new FieldEncryptionService(encryptionProperties);
-
-        SessionProperties sessionProperties = new SessionProperties();
-        sessionProperties.setWebBaseUrl("http://localhost:3000");
-
-        sessionService = new SessionService(sessionTemplate, clientTemplate, tenantScope,
-                clientTenantScope, sessionProperties, encryption);
+        sessionService = wiring.sessionService();
+        encryption = wiring.encryption();
     }
 
     // -------------------------------------------------------------------------

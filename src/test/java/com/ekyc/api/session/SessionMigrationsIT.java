@@ -493,7 +493,7 @@ class SessionMigrationsIT {
     }
 
     @Test
-    @DisplayName("a national ID is unique PER TENANT")
+    @DisplayName("a national ID's CANONICAL row is unique per tenant — and a duplicate is FLAGGED, not refused")
     void aNationalIdIsUniquePerTenant() throws SQLException {
         Tenants tenants = tenants();
         seed(tenants.a(), tenants.b());
@@ -502,6 +502,12 @@ class SessionMigrationsIT {
                 "INSERT INTO session.national_id_index (client_id, national_id_hash) VALUES ('"
                         + tenants.a() + "', 'nid-hash-1')");
 
+        // A SECOND UNFLAGGED ROW FOR THE SAME IDENTITY IS REFUSED.
+        //
+        // This is V18's partial unique index — the one that constrains the CANONICAL
+        // rows. It is what makes "one canonical row per (tenant, identity)" a fact about
+        // the DATABASE rather than a fact about the application's discipline: two
+        // concurrent submissions of the same identity cannot both write a canonical row.
         assertThatThrownBy(() -> executeAsAppRole(
                 "INSERT INTO session.national_id_index (client_id, national_id_hash) VALUES ('"
                         + tenants.a() + "', 'nid-hash-1')"))
@@ -509,6 +515,27 @@ class SessionMigrationsIT {
                 .satisfies(e -> assertThat(e.getMessage())
                         .as("the failure must be the UNIQUE constraint")
                         .contains("duplicate key"));
+
+        // BUT A FLAGGED DUPLICATE IS ACCEPTED.
+        //
+        // THIS IS THE R17 BEHAVIOUR, AT THE SCHEMA LEVEL. The old constraint made the
+        // duplicate a hard refusal of the customer's journey, and a refusal over what may
+        // be a typo locks a legitimate customer out of the product. Now the duplicate is
+        // a row of its own, FLAGGED, and a reviewer decides.
+        executeAsAppRole(
+                "INSERT INTO session.national_id_index (client_id, national_id_hash, flagged) "
+                        + "VALUES ('" + tenants.a() + "', 'nid-hash-1', true)");
+
+        // AND THE FLAGGED ROW IS A ROW OF ITS OWN.
+        //
+        // If the duplicate were turned away at the door, a reviewer could never learn that
+        // two journeys claimed the same identity — the second was never recorded. The
+        // flag is only useful if the flagged rows EXIST.
+        assertThat(queryAsAppRole(
+                "SELECT count(*) FROM session.national_id_index WHERE client_id = '"
+                        + tenants.a() + "' AND national_id_hash = 'nid-hash-1'"))
+                .as("both the canonical row and the flagged duplicate must exist")
+                .isEqualTo(2);
 
         // The SAME person may be a customer of TWO banks — each bank's index is its own
         // business, so tenant B must be able to hold the same identity.
@@ -519,6 +546,31 @@ class SessionMigrationsIT {
         executeAsAppRoleAsTenant(
                 "INSERT INTO session.national_id_index (client_id, national_id_hash) VALUES ('"
                         + tenants.b() + "', 'nid-hash-1')", tenants.b());
+    }
+
+    @Test
+    @DisplayName("the idempotency record carries the RESPONSE URL — the replay returns the ORIGINAL url")
+    void theIdempotencyRecordCarriesTheResponseUrl() throws SQLException {
+        Tenants tenants = tenants();
+        seed(tenants.a(), tenants.b());
+
+        // The column exists, and it is NULLABLE — a record written before V17 has no
+        // response url, and the replay falls back to reconstructing one from the handoff
+        // code.
+        assertThat(columnNames("session", "idempotency_keys"))
+                .as("the response_url column must exist")
+                .contains("response_url");
+
+        executeAsAppRole(
+                "INSERT INTO session.idempotency_keys (client_id, idempotency_key, "
+                        + "request_fingerprint, expires_at, created_at, response_url) VALUES ('"
+                        + tenants.a() + "', 'key-1', 'fp-1', now() + interval '1 hour', now(), "
+                        + "'http://localhost:3000/resume/abc?token=xyz')");
+
+        assertThat(queryAsAppRoleString(
+                "SELECT response_url FROM session.idempotency_keys WHERE client_id = '"
+                        + tenants.a() + "' AND idempotency_key = 'key-1'"))
+                .isEqualTo("http://localhost:3000/resume/abc?token=xyz");
     }
 
     @Test
@@ -693,8 +745,25 @@ class SessionMigrationsIT {
         }
     }
 
-    private static boolean queryAsAppRoleBoolean(String sql) throws SQLException {
+    /**
+     * Reads a string as the APP ROLE, with the current tenant stated.
+     */
+    private static String queryAsAppRoleString(String sql) throws SQLException {
         try (Connection connection = DriverManager.getConnection(
+                POSTGRES.getJdbcUrl(), APP_ROLE, APP_ROLE_PASSWORD);
+                Statement statement = connection.createStatement()) {
+
+            statement.execute("SELECT set_config('app.client_id', '"
+                    + CURRENT_TENANT.get() + "', false)");
+
+            try (ResultSet resultSet = statement.executeQuery(sql)) {
+                resultSet.next();
+                return resultSet.getString(1);
+            }
+        }
+    }
+
+    private static boolean queryAsAppRoleBoolean(String sql) throws SQLException {        try (Connection connection = DriverManager.getConnection(
                 POSTGRES.getJdbcUrl(), APP_ROLE, APP_ROLE_PASSWORD);
                 Statement statement = connection.createStatement()) {
 

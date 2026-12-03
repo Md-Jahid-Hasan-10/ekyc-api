@@ -204,6 +204,38 @@ public class ResumeService {
      * @return the resume URL
      */
     public String issueLink(UUID clientId, UUID sessionId, String channel) {
+        return tenantScope.inScope(clientId, () -> issueLinkWithinScope(clientId, sessionId, channel))
+                .url();
+    }
+
+    /**
+     * Issues a resume link for a session, WITHOUT opening a tenant scope.
+     *
+     * <p><strong>THIS EXISTS BECAUSE TASK 8.6's UNIQUENESS REFUSAL MUST MINT ITS RESUME LINK
+     * ON THE SAME CONNECTION AS THE REFUSAL ITSELF.</strong> The uniqueness rule is decided
+     * inside a transaction — the session insert and the step rows are one unit of work, and
+     * for the idempotent path the idempotency record shares that transaction too. A resume
+     * link minted on a SECOND connection would be a write outside the transaction that
+     * decided to return it: if that transaction rolled back, the link would survive and
+     * point at a session that does not exist.
+     *
+     * <p>That is the D73-class defect in a new costume — the tenant setting landing on the
+     * wrong connection, and the write landing outside the transaction that reasoned about
+     * it. And it is the same defect task 8.4 found when the resumed session's token was
+     * replaced on a different connection from the one that redeemed the token: the write
+     * matched zero rows and failed SILENTLY.
+     *
+     * <p><strong>SO THE CALLER OWNS THE SCOPE, AND THIS METHOD DOES NOT OPEN ONE.</strong>
+     * Calling this outside a scope means the write lands on a connection with no tenant
+     * set, and the forced RLS policy refuses it — loudly, for a write, which is the correct
+     * outcome.
+     *
+     * @param clientId  the tenant
+     * @param sessionId the session to resume
+     * @param channel   how the customer will be given the link
+     * @return the resume URL and the token it carries
+     */
+    public ResumeLink issueLinkWithinScope(UUID clientId, UUID sessionId, String channel) {
         String token = generateSecret(TOKEN_BYTES);
         String tokenHash = FieldEncryptionService.hash(token);
 
@@ -212,15 +244,29 @@ public class ResumeService {
 
         String normalisedChannel = normaliseChannel(channel);
 
-        tenantScope.inScope(clientId, () -> {
-            repository.insertToken(clientId, sessionId, tokenHash, normalisedChannel, expiresAt);
-            return null;
-        });
+        repository.insertToken(clientId, sessionId, tokenHash, normalisedChannel, expiresAt);
 
         log.info("A resume link was issued for session {} — expires at {}, channel {}.",
                 sessionId, expiresAt, normalisedChannel);
 
-        return resumeUrl(sessionId, token);
+        return new ResumeLink(resumeUrl(sessionId, token), token, expiresAt);
+    }
+
+    /**
+     * A resume link, with the token it carries.
+     *
+     * <p><strong>THE TOKEN IS RETURNED BESIDE THE URL AND NOT ONLY INSIDE IT.</strong> The
+     * URL is what the customer opens. The token is what the bank's own integration may
+     * need to hand to the customer through a channel of its own — a message, a screen, a
+     * printed form. Task 8.6's uniqueness refusal puts both into the session-creation
+     * response, and a response whose "code" field were empty would be a response with a
+     * different SHAPE from a normal creation — which is exactly what the task forbids.
+     *
+     * @param url       the resume URL
+     * @param token     the resume token, in the clear
+     * @param expiresAt when the token stops working
+     */
+    public record ResumeLink(String url, String token, Instant expiresAt) {
     }
 
     /**

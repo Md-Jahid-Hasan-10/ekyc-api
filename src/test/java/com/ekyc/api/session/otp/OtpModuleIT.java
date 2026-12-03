@@ -9,6 +9,7 @@ import com.ekyc.api.common.SchemaDataSourceConfig;
 import com.ekyc.api.common.SchemaDataSourceProperties;
 import com.ekyc.api.gateway.GatewayProperties;
 import com.ekyc.api.session.EncryptionProperties;
+import com.ekyc.api.session.SessionTestFixture;
 import com.ekyc.api.session.FieldEncryptionService;
 import com.ekyc.api.session.SessionExceptions;
 import com.ekyc.api.session.SessionProperties;
@@ -126,23 +127,14 @@ class OtpModuleIT {
         GatewayProperties gatewayProperties = new GatewayProperties();
         gatewayProperties.setEnvironment(Environment.SANDBOX);
 
-        JdbcTemplate sessionTemplate = new JdbcTemplate(sessionDataSource);
-        JdbcTemplate clientTemplate = new JdbcTemplate(clientDataSource);
+        SessionTestFixture.Wiring wiring =
+                SessionTestFixture.build(sessionDataSource, clientDataSource);
 
-        SessionTenantScope tenantScope = new SessionTenantScope(sessionTemplate, gatewayProperties);
-        ClientTenantScope clientTenantScope = new ClientTenantScope(clientTemplate, gatewayProperties);
+        JdbcTemplate sessionTemplate = wiring.sessionTemplate();
+        SessionTenantScope tenantScope = wiring.tenantScope();
+        FieldEncryptionService encryption = wiring.encryption();
 
-        EncryptionProperties encryptionProperties = new EncryptionProperties();
-        encryptionProperties.setMasterKey(Base64.getEncoder().encodeToString(
-                "0123456789abcdef0123456789abcdef"
-                        .getBytes(java.nio.charset.StandardCharsets.UTF_8)));
-        FieldEncryptionService encryption = new FieldEncryptionService(encryptionProperties);
-
-        SessionProperties sessionProperties = new SessionProperties();
-        sessionProperties.setWebBaseUrl("http://localhost:3000");
-
-        sessionService = new SessionService(sessionTemplate, clientTemplate, tenantScope,
-                clientTenantScope, sessionProperties, encryption);
+        sessionService = wiring.sessionService();
 
         OtpProperties otpProperties = new OtpProperties();
         otpProperties.setTtl(Duration.ofMinutes(5));

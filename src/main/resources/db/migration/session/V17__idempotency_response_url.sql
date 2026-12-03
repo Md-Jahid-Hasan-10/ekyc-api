@@ -1,0 +1,82 @@
+-- =====================================================================
+--  db/migration/session/V17__idempotency_response_url.sql
+--
+--  GIVES THE IDEMPOTENCY RECORD THE URL IT ACTUALLY REPLAYED.
+--
+--  -------------------------------------------------------------------
+--  WHAT WAS WRONG, AND WHY IT ONLY SHOWED UP IN TASK 8.6
+--
+--  V15 created `session.idempotency_keys` with three columns that
+--  together reproduce a creation response:
+--
+--      session_id             the session the request created
+--      handoff_code_ciphertext the handoff code, ENCRYPTED
+--      handoff_base_url        the hosted flow's BASE url
+--
+--  The replay rebuilt the URL from the base:
+--
+--      base + "/flow/" + sessionId + "?code=" + handoffCode
+--
+--  And that was correct — for every response that existed when V15 was
+--  written, because every creation response WAS a handoff response.
+--  The base URL plus the session id plus the code reconstructs it
+--  exactly.
+--
+--  Task 8.6 broke that assumption. The uniqueness rule answers a second
+--  creation request for an already-active customer reference with the
+--  EXISTING session's RESUME PATH:
+--
+--      base + "/resume/" + sessionId + "?token=" + resumeToken
+--
+--  That is a different PATH and a different PARAMETER. Replaying it
+--  through the old reconstruction would produce
+--
+--      base + "/flow/" + sessionId + "?code=" + resumeToken
+--
+--  — a URL that names the flow route, carries a resume token in the
+--  handoff code's place, and is redeemed at the wrong endpoint. The
+--  bank would hand a customer a link that does not work, and the
+--  failure would look like a broken hosted flow rather than a wrong
+--  replay.
+--
+--  -------------------------------------------------------------------
+--  WHY A NEW COLUMN AND NOT A REPURPOSED ONE
+--
+--  `handoff_base_url` holds a BASE URL — a deployment setting — and
+--  its name says so. Overwriting it with a full URL would make the
+--  name a lie, and the next reader would have to work out which of
+--  the two meanings the column currently holds.
+--
+--  So the full URL gets its OWN column, and the old one keeps its
+--  meaning. The replay prefers the full URL and falls back to the
+--  base-URL reconstruction for records written before this migration —
+--  which is the same shape as the V15 code itself, and is what makes
+--  the change safe to apply to a database that already has records.
+--
+--  -------------------------------------------------------------------
+--  WHY THIS IS A NEW MIGRATION AND NOT AN EDIT TO V15
+--
+--  D88: an applied migration is immutable. V15 has been applied to
+--  every environment, and its checksum is recorded in Flyway's history
+--  table. Editing it would make every subsequent migration run fail
+--  with a checksum mismatch, and the only fixes would be a repair
+--  (which rewrites history) or a manual UPDATE of the history table
+--  (which lies about what ran). So the change grows forward, as V17.
+--
+--  -------------------------------------------------------------------
+--  WHY IT IS NULLABLE
+--
+--  The same reason `session_id` and `handoff_code_ciphertext` are: a
+--  record is WRITTEN TWICE. The claim is written first, before the
+--  session exists, and the completion fills in the response columns
+--  afterwards. A claim carries no URL, and it must be able to say so.
+-- =====================================================================
+
+ALTER TABLE session.idempotency_keys
+    ADD COLUMN IF NOT EXISTS response_url text;
+
+-- The replay reads this column first and falls back to the base-URL
+-- reconstruction when it is null. A partial index is not warranted —
+-- the column is read for EVERY replay of a live record, and the table
+-- is indexed on (client_id, idempotency_key) already, which is how
+-- the replay finds the row in the first place.

@@ -1,0 +1,132 @@
+-- =====================================================================
+--  db/migration/session/V18__national_id_flag_not_block.sql
+--
+--  MAKES THE NATIONAL ID INDEX FLAG A DUPLICATE INSTEAD OF REFUSING
+--  IT. This is risk R17, made structural.
+--
+--  -------------------------------------------------------------------
+--  WHAT V7 DID, AND WHY IT WAS WRONG
+--
+--  V7 created `session.national_id_index` with:
+--
+--      CONSTRAINT uq_national_id_index_client_hash
+--          UNIQUE (client_id, national_id_hash)
+--
+--  and its own header said what that means:
+--
+--      "THE CONSEQUENCE, AND IT IS THE IMPORTANT ONE: the UNIQUE
+--       constraint means a duplicate CANNOT BE INSERTED. So the 'flag'
+--       is not a column this table waits to be told about — it is a
+--       column the insert path SETS on the FIRST row when it finds a
+--       duplicate, and the duplicate attempt itself is REFUSED by the
+--       database."
+--
+--  So V7's table REFUSED the duplicate. And that is exactly what
+--  MASTER.md's task 8.6 forbids:
+--
+--      "Also create the national_id_index table's uniqueness FLAG
+--       behaviour (not a hard block): a duplicate NID is a FLAG for
+--       review, not an automatic refusal. Uniqueness rules that block
+--       legitimate customers are a known risk (R17)."
+--
+--  And it is exactly what V7's OWN header argues against, four
+--  paragraphs above the constraint:
+--
+--      "A TRANSCRIPTION ERROR looks exactly like a duplicate... an
+--       automatic block would refuse a legitimate customer over a typo
+--       — with the customer told nothing about why."
+--
+--  So V7's header and V7's constraint contradicted each other. The
+--  constraint won, because a constraint is the thing the database
+--  enforces. This migration makes the constraint agree with the
+--  argument.
+--
+--  -------------------------------------------------------------------
+--  WHY A PARTIAL UNIQUE INDEX AND NOT NO CONSTRAINT AT ALL
+--
+--  The rule being enforced is "ONE CANONICAL ROW PER (TENANT,
+--  NATIONAL ID)". The canonical row is the FIRST sighting — the one
+--  that is not a duplicate. Every LATER sighting is a duplicate, and
+--  a duplicate is RECORDED and FLAGGED.
+--
+--  So the constraint has to say: at most one row per (tenant, hash)
+--  that is NOT flagged. That is exactly a partial unique index:
+--
+--      UNIQUE (client_id, national_id_hash) WHERE flagged = false
+--
+--  The canonical row is unique, so there is exactly one of it. The
+--  flagged rows are NOT constrained, so a second, third and fourth
+--  sighting of the same identity can all be recorded — each one
+--  flagged, each one pointing at the session that produced it.
+--
+--  This is strictly better than dropping the constraint:
+--
+--    * The reviewer can SEE the duplicates. A table with one row per
+--      identity and a boolean on it cannot show a reviewer that three
+--      customers claimed the same NID — the second and third were
+--      refused at the door and never recorded. The flag is only
+--      useful if the flagged rows EXIST.
+--    * The canonical row is still unique, so "which session first
+--      used this identity" is a single-row answer.
+--    * The uniqueness is still the DATABASE's, not the application's
+--      discipline. Two concurrent submissions of the same NID cannot
+--      both write a canonical row.
+--
+--  -------------------------------------------------------------------
+--  WHY A NEW MIGRATION AND NOT AN EDIT TO V7
+--
+--  D88: an applied migration is immutable. V7 has been applied to
+--  every environment, and its checksum is recorded in Flyway's history
+--  table. Editing it would make every subsequent migration run fail
+--  with a checksum mismatch, and the only fixes would be a repair
+--  (which rewrites history) or a manual UPDATE of the history table
+--  (which lies about what ran). So the change grows forward, as V18.
+--
+--  -------------------------------------------------------------------
+--  AND WHY IT IS SAFE ON A DATABASE THAT ALREADY HAS ROWS
+--
+--  The old constraint is UNIQUE over (client_id, national_id_hash),
+--  so the table already holds AT MOST ONE row per pair. Replacing it
+--  with a partial unique index over the same pair cannot fail on
+--  existing data: the existing rows are already distinct, and the
+--  new index is strictly weaker than the constraint it replaces.
+--
+--  The one thing that IS a change is which rows the new index
+--  constrains: rows that are ALREADY flagged. There are none — the
+--  old constraint made a flagged row impossible, because a flagged
+--  row would have been the second row for its pair. So the new index
+--  is created over a set that is already distinct, and the creation
+--  succeeds.
+-- =====================================================================
+
+-- The old constraint. It goes first, because the new index covers the
+-- same columns.
+ALTER TABLE session.national_id_index
+    DROP CONSTRAINT IF EXISTS uq_national_id_index_client_hash;
+
+-- THE NEW CONSTRAINT: ONE CANONICAL ROW PER (TENANT, NATIONAL ID).
+--
+-- The canonical row is the one that is NOT flagged. A flagged row is a
+-- recorded duplicate, and there may be many of them — one for every
+-- later sighting of the same identity — because each one is the
+-- evidence a reviewer needs.
+--
+-- The WHERE clause is what makes the difference between a block and a
+-- flag. With the constraint unconditional, a duplicate could not be
+-- written at all and the flag could never be set on a row of its own.
+-- With it partial, the duplicate IS written, and the write says
+-- "flagged" — which is what R17 asks for.
+CREATE UNIQUE INDEX IF NOT EXISTS uq_national_id_index_canonical
+    ON session.national_id_index (client_id, national_id_hash)
+    WHERE flagged = false;
+
+-- The review queue's index already exists and already covers the
+-- flagged rows (V7's `idx_national_id_index_flagged`). It is left
+-- alone — an index that already answers the question needs no second
+-- copy, and D88 forbids editing V7 to say so.
+
+-- The duplicate check's own index (V7's `idx_national_id_index_hash`)
+-- is NOT unique, and never was — it is the lookup path for "does this
+-- tenant already hold this identity?", and the answer it now gives is
+-- "yes, here are the rows", including the flagged ones. A reviewer
+-- asking that question wants ALL of them.

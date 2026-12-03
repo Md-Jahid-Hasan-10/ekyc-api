@@ -46,7 +46,8 @@ public class IdempotencyRepository {
      */
     private static final String FIND_SQL = """
             SELECT id, client_id, idempotency_key, request_fingerprint, session_id,
-                   handoff_code_ciphertext, handoff_base_url, session_expires_at, expires_at
+                   handoff_code_ciphertext, handoff_base_url, response_url,
+                   session_expires_at, expires_at
             FROM session.idempotency_keys
             WHERE client_id = ? AND idempotency_key = ? AND expires_at > ?
             """;
@@ -66,7 +67,8 @@ public class IdempotencyRepository {
      */
     private static final String FIND_ANY_SQL = """
             SELECT id, client_id, idempotency_key, request_fingerprint, session_id,
-                   handoff_code_ciphertext, handoff_base_url, session_expires_at, expires_at
+                   handoff_code_ciphertext, handoff_base_url, response_url,
+                   session_expires_at, expires_at
             FROM session.idempotency_keys
             WHERE client_id = ? AND idempotency_key = ?
             """;
@@ -118,6 +120,7 @@ public class IdempotencyRepository {
             SET session_id = ?,
                 handoff_code_ciphertext = ?,
                 handoff_base_url = ?,
+                response_url = ?,
                 session_expires_at = ?
             WHERE client_id = ? AND idempotency_key = ? AND session_id IS NULL
             """;
@@ -218,15 +221,17 @@ public class IdempotencyRepository {
      * @param sessionId    the session this request created
      * @param codeCipher   the handoff code, encrypted
      * @param handoffBase  the hosted flow's base URL, as it was when the session was made
+     * @param responseUrl  the URL the caller was given, verbatim — the FULL URL
      * @param sessionUntil when the session expires
      * @return true if the record was completed, false if it was already completed
      */
     public boolean complete(UUID clientId, String key, UUID sessionId, byte[] codeCipher,
-            String handoffBase, Instant sessionUntil) {
+            String handoffBase, String responseUrl, Instant sessionUntil) {
         int rows = sessionJdbcTemplate.update(COMPLETE_SQL,
                 sessionId,
                 codeCipher,
                 handoffBase,
+                responseUrl,
                 Timestamp.from(sessionUntil),
                 clientId,
                 key);
@@ -251,6 +256,7 @@ public class IdempotencyRepository {
                 resultSet.getObject("session_id", UUID.class),
                 resultSet.getBytes("handoff_code_ciphertext"),
                 resultSet.getString("handoff_base_url"),
+                resultSet.getString("response_url"),
                 resultSet.getTimestamp("session_expires_at") == null
                         ? null
                         : resultSet.getTimestamp("session_expires_at").toInstant(),
@@ -269,6 +275,8 @@ public class IdempotencyRepository {
      * @param codeCiphertext the handoff code, encrypted, or null if not yet completed
      * @param handoffBaseUrl the hosted flow's base URL, as it was when the session was
      *                       made, or null if not yet completed
+     * @param responseUrl    the URL the caller was given, verbatim, or null if the record
+     *                       was written before V17 or is not yet completed
      * @param sessionExpiresAt when the session expires, or null if not yet completed
      * @param expiresAt      when the record stops being replayable
      */
@@ -280,6 +288,7 @@ public class IdempotencyRepository {
             UUID sessionId,
             byte[] codeCiphertext,
             String handoffBaseUrl,
+            String responseUrl,
             Instant sessionExpiresAt,
             Instant expiresAt) {
 

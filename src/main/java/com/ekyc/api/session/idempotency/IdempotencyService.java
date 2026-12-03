@@ -230,6 +230,7 @@ public class IdempotencyService {
                         created.sessionId(),
                         encryption.encrypt(created.handoffCode()),
                         baseUrl(),
+                        created.handoffUrl(),
                         created.expiresAt());
 
                 return CreatedSession.fresh(created);
@@ -337,6 +338,7 @@ public class IdempotencyService {
                         created.sessionId(),
                         encryption.encrypt(created.handoffCode()),
                         baseUrl(),
+                        created.handoffUrl(),
                         created.expiresAt());
 
                 return CreatedSession.fresh(created);
@@ -393,10 +395,38 @@ public class IdempotencyService {
         return new CreatedSession(
                 new SessionResponses.CreatedSession(
                         record.sessionId(),
-                        handoffUrl(record.sessionId(), handoffCode, record.handoffBaseUrl()),
+                        replayUrl(record, handoffCode),
                         handoffCode,
                         record.sessionExpiresAt()),
                 true);
+    }
+
+    /**
+     * The URL a replay hands back.
+     *
+     * <p><strong>THE STORED URL IS USED VERBATIM, AND IT IS NOT REBUILT.</strong> A replay
+     * must return the response the bank was given the FIRST time. Rebuilding the URL from
+     * the base URL and the session id was correct while every response was a handoff
+     * response — but task 8.6's uniqueness refusal answers with the existing session's
+     * RESUME PATH, which is a different route and a different parameter. Rebuilding that
+     * one from the handoff shape would produce a URL naming the flow route and carrying a
+     * resume token in the handoff code's place — a link that does not work, and a failure
+     * that looks like a broken hosted flow rather than a wrong replay.
+     *
+     * <p><strong>AND THE FALLBACK IS THE OLD RECONSTRUCTION, FOR RECORDS WRITTEN BEFORE
+     * V17.</strong> A record written before the column existed has no stored URL, and its
+     * response was a handoff response — so the old reconstruction is exactly right for it.
+     *
+     * @param record      the stored record
+     * @param handoffCode the code, in the clear
+     * @return the URL to hand back
+     */
+    private String replayUrl(IdempotencyRecord record, String handoffCode) {
+        if (record.responseUrl() != null && !record.responseUrl().isBlank()) {
+            return record.responseUrl();
+        }
+
+        return handoffUrl(record.sessionId(), handoffCode, record.handoffBaseUrl());
     }
 
     /**
