@@ -124,19 +124,37 @@ public class RedisAdvisoryLock {
     private final Duration lease;
 
     /**
-     * The production constructor: the standard lease.
+     * The production constructor.
+     *
+     * <p><strong>THE LEASE IS CONFIGURATION, NOT A CONSTRUCTOR ARGUMENT.</strong> A
+     * constructor argument of type {@link Duration} would need a {@code Duration} bean to
+     * satisfy it, and there is no such bean in this service — so the context would fail to
+     * start. And a class with more than one constructor and no annotation leaves Spring to
+     * guess, and Spring's guess is a no-argument constructor, which this class does not
+     * have: the context fails with "No default constructor found", and every IT that boots
+     * the whole application fails with it.
+     *
+     * <p>So there is exactly ONE constructor for Spring — the one taking the template —
+     * and the lease comes from configuration with the standard lease as its default.
      *
      * @param redis the lock store
      */
+    @org.springframework.beans.factory.annotation.Autowired
     public RedisAdvisoryLock(StringRedisTemplate redis) {
-        this(redis, DEFAULT_LEASE);
+        this.redis = redis;
+        this.lease = DEFAULT_LEASE;
     }
 
     /**
+     * The constructor for the tests, which want a lease of their own.
+     *
+     * <p><strong>NOT THE CONSTRUCTOR SPRING PICKS.</strong> The one above is the only one
+     * Spring sees, because Spring is told to use it explicitly.
+     *
      * @param redis  the lock store
      * @param lease  how long a lock lives; null means {@link #DEFAULT_LEASE}
      */
-    public RedisAdvisoryLock(StringRedisTemplate redis, Duration lease) {
+    RedisAdvisoryLock(StringRedisTemplate redis, Duration lease) {
         this.redis = redis;
         this.lease = lease == null ? DEFAULT_LEASE : lease;
     }

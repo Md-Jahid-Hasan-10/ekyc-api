@@ -415,6 +415,21 @@ public class WorkflowRepository {
         this.workflowJdbcTemplate = workflowJdbcTemplate;
     }
 
+    /**
+     * The template this repository works through.
+     *
+     * <p><strong>EXPOSED FOR THE TESTS THAT NEED TO WATCH THE DATABASE.</strong> The
+     * Redis fast path and the database lock refuse with the same exception type, so the
+     * type cannot tell them apart — only whether the database was consulted can. A test
+     * that wraps this repository needs the same template, so that the wrapper and the
+     * repository it delegates to are talking to the same pool.
+     *
+     * @return the workflow template
+     */
+    public JdbcTemplate workflowJdbcTemplate() {
+        return workflowJdbcTemplate;
+    }
+
     // -------------------------------------------------------------------------
     //  Applications
     // -------------------------------------------------------------------------

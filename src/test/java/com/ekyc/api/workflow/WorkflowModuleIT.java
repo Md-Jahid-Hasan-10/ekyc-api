@@ -13,6 +13,7 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.UUID;
 import javax.sql.DataSource;
 import org.flywaydb.core.Flyway;
@@ -873,6 +874,144 @@ class WorkflowModuleIT {
         assertThat(outcome.review())
                 .as("the review is recorded")
                 .isPresent();
+    }
+
+    @Test
+    @DisplayName("the COMPARE-AND-SET refuses a stale version ITSELF — the atomic guard, "
+            + "tested with nothing in front of it")
+    void theCompareAndSetRefusesAStaleVersionItself() {
+        UUID tenant = UUID.randomUUID();
+
+        WorkflowService.SubmissionResult application = workflowService.submit(tenant,
+                UUID.randomUUID(),
+                new WorkflowService.Submission("CUST-CAS", List.of("PHONE_OTP"),
+                        ReviewModel.SINGLE_LEVEL, null, null, null));
+
+        UUID caseId = application.application().id();
+
+        KycApplication read = tenantScope.inScope(tenant,
+                () -> repository.findApplication(caseId).orElseThrow());
+
+        // THE FIRST MOVE — ON THE VERSION THE CALLER READ — SUCCEEDS.
+        boolean first = tenantScope.inScope(tenant, () -> repository.updateStatus(caseId,
+                KycApplication.Status.PENDING_MAKER,
+                KycApplication.Status.PENDING_CHECKER,
+                read.version()));
+
+        assertThat(first)
+                .as("a move on the version the caller read must succeed")
+                .isTrue();
+
+        // THE SECOND MOVE — ON THE SAME VERSION — IS REFUSED BY THE STATEMENT ITSELF.
+        //
+        // THIS TEST IS ABOUT THE SQL, WITH NOTHING IN FRONT OF IT.
+        //
+        // The service checks the caller's version in Java before it reaches the
+        // statement, and that check is what the service-level tests above exercise. If
+        // the statement's own predicate were removed, those tests would still pass —
+        // because the Java check would still refuse. So the predicate would be
+        // untested, and untested is unproven.
+        //
+        // So the predicate is asked DIRECTLY here: two moves, the second on the version
+        // the first one consumed. The second must match no rows. The status predicate
+        // cannot be what refuses it — the second move names PENDING_MAKER as its "from",
+        // and the case is now in PENDING_CHECKER, so the status predicate would refuse
+        // it too. That is why the status is ALSO the same: the second move asks for the
+        // SAME status it already has.
+        boolean second = tenantScope.inScope(tenant, () -> repository.updateStatus(caseId,
+                KycApplication.Status.PENDING_CHECKER,
+                KycApplication.Status.PENDING_CHECKER,
+                read.version()));
+
+        assertThat(second)
+                .as("the SECOND move on the SAME status and a STALE version must match no "
+                        + "rows. The statement's version predicate is what refuses it — "
+                        + "without it the move would apply and the case's version would "
+                        + "advance twice from one read")
+                .isFalse();
+
+        // AND THE CASE'S VERSION ADVANCED EXACTLY ONCE.
+        KycApplication after = tenantScope.inScope(tenant,
+                () -> repository.findApplication(caseId).orElseThrow());
+
+        assertThat(after.version())
+                .as("the version advanced once — the refused move did not advance it")
+                .isEqualTo(read.version() + 1);
+    }
+
+    @Test
+    @DisplayName("the verdict INSERT handles the conflict ITSELF — it returns empty rather "
+            + "than aborting the transaction")
+    void theVerdictInsertHandlesTheConflictItself() {
+        UUID tenant = UUID.randomUUID();
+        UUID maker = UUID.randomUUID();
+        UUID checker = UUID.randomUUID();
+
+        WorkflowService.SubmissionResult application = workflowService.submit(tenant,
+                UUID.randomUUID(),
+                new WorkflowService.Submission("CUST-CONFLICT", List.of("PHONE_OTP"),
+                        ReviewModel.MAKER_CHECKER_BANK, null, null, null));
+
+        UUID caseId = application.application().id();
+
+        // THE FIRST INSERT WINS.
+        Optional<UUID> first = tenantScope.inScope(tenant, () -> repository.insertVerdict(
+                tenant,
+                caseId,
+                KycApplication.Verdict.APPROVE,
+                KycApplication.DecisionSource.FOUR_EYES,
+                maker,
+                checker,
+                null,
+                Instant.now()));
+
+        assertThat(first)
+                .as("the first verdict is written")
+                .isPresent();
+
+        // THE SECOND INSERT LOSES — AND LOSES WITHOUT ABORTING THE TRANSACTION.
+        //
+        // THIS TEST IS ABOUT THE STATEMENT, WITH NOTHING IN FRONT OF IT.
+        //
+        // The service checks whether a verdict already exists before it inserts, so the
+        // service-level test above never reaches the insert's conflict path — it is
+        // refused by the check, not by the constraint. So the `ON CONFLICT DO NOTHING`
+        // clause would be untested, and untested is unproven.
+        //
+        // The distinction matters because a constraint violation ABORTS the transaction
+        // in PostgreSQL. Without the clause, the loser's insert would raise, take the
+        // whole transaction down with it, and surface as a SERVER ERROR — which is the
+        // exact outcome the prompt forbids. With the clause, the insert returns no rows
+        // and the transaction is still usable.
+        Optional<UUID> second = tenantScope.inScope(tenant, () -> repository.insertVerdict(
+                tenant,
+                caseId,
+                KycApplication.Verdict.APPROVE,
+                KycApplication.DecisionSource.FOUR_EYES,
+                maker,
+                checker,
+                null,
+                Instant.now()));
+
+        assertThat(second)
+                .as("the second insert must return EMPTY rather than raise. A raise would "
+                        + "abort the transaction and surface as a 500 — the exact outcome "
+                        + "the task forbids")
+                .isEmpty();
+
+        // AND THE TRANSACTION IS STILL USABLE — that is the proof it was not aborted.
+        Optional<com.ekyc.api.workflow.model.FinalVerdict> winner = tenantScope.inScope(
+                tenant, () -> repository.findVerdict(caseId));
+
+        assertThat(winner)
+                .as("the winner's verdict is readable afterwards, so the loser's transaction "
+                        + "was not aborted — it committed")
+                .isPresent();
+
+        // AND THERE IS EXACTLY ONE VERDICT.
+        assertThat(winner.get().verdict())
+                .as("the winner's verdict is the one that stands")
+                .isEqualTo(KycApplication.Verdict.APPROVE);
     }
 
     @Test

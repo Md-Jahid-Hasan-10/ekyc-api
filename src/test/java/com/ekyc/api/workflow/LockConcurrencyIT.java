@@ -3,9 +3,11 @@ package com.ekyc.api.workflow;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import java.time.Duration;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CyclicBarrier;
@@ -89,6 +91,8 @@ class LockConcurrencyIT {
 
     private static RedisAdvisoryLock advisoryLock;
 
+    private static StringRedisTemplate redisTemplateHolder;
+
     @BeforeAll
     static void wire() {
         SchemaDataSourceProperties properties = new SchemaDataSourceProperties();
@@ -135,8 +139,14 @@ class LockConcurrencyIT {
         var redisTemplate = new StringRedisTemplate(factory);
         redisTemplate.afterPropertiesSet();
 
+        redisTemplateHolder = redisTemplate;
+
         advisoryLock = new RedisAdvisoryLock(redisTemplate, Duration.ofMinutes(5));
         lockService = new LockService(repository, tenantScope, advisoryLock);
+    }
+
+    private static StringRedisTemplate redisTemplate() {
+        return redisTemplateHolder;
     }
 
     private static com.ekyc.api.gateway.GatewayProperties gatewayProperties() {
@@ -268,6 +278,55 @@ class LockConcurrencyIT {
     }
 
     @Test
+    @DisplayName("THE ADVISORY LOCK IS GIVEN BACK when the DATABASE refuses — otherwise the "
+            + "fast path deadlocks a case nobody holds")
+    void theAdvisoryLockIsGivenBackWhenTheDatabaseRefuses() {
+        UUID tenant = UUID.randomUUID();
+        UUID holder = UUID.randomUUID();
+        UUID other = UUID.randomUUID();
+
+        WorkflowService.SubmissionResult application = workflowService.submit(tenant,
+                UUID.randomUUID(),
+                new WorkflowService.Submission("CUST-GIVEBACK", List.of("PHONE_OTP"),
+                        ReviewModel.SINGLE_LEVEL, null, null, null));
+
+        UUID caseId = application.application().id();
+
+        // A LOCK SERVICE WITH NO REDIS — so the DATABASE lock is the only thing that can
+        // refuse, and the Redis lock is free for the second reviewer to take.
+        //
+        // The holder takes the database lock without touching Redis, so the Redis key is
+        // still free when the second reviewer arrives.
+        LockService databaseOnly = new LockService(repository, tenantScope);
+        databaseOnly.acquire(tenant, caseId, holder, Duration.ofMinutes(30));
+
+        // THE SECOND REVIEWER TAKES THE REDIS LOCK — AND THE DATABASE REFUSES.
+        //
+        // The fast path granted the advisory lock, and the database then refused. The
+        // caller never got the case, so it must not keep the advisory lock either.
+        assertThat(org.assertj.core.api.Assertions.catchThrowable(() ->
+                lockService.acquire(tenant, caseId, other, Duration.ofMinutes(30))))
+                .isInstanceOf(WorkflowExceptions.CaseLocked.class);
+
+        // AND THE ADVISORY LOCK WAS GIVEN BACK — so the next reviewer is not refused at
+        // the fast path for a lock nobody holds.
+        //
+        // Without the give-back, the case would stay refused at the fast path until the
+        // advisory lease expired — while the holder's DATABASE lock was the only real
+        // lock. That is a deadlock the Redis lock would have caused, and it would have
+        // looked like a busy queue.
+        var third = new RedisAdvisoryLock(
+                redisTemplate(), Duration.ofMinutes(5));
+
+        assertThat(third.tryAcquire(caseId).outcome())
+                .as("the advisory lock must have been given back when the database refused. "
+                        + "If it was not, the case would stay refused at the fast path until "
+                        + "the lease expired — a deadlock caused by the lock that was "
+                        + "supposed to make things faster")
+                .isEqualTo(RedisAdvisoryLock.Outcome.ACQUIRED);
+    }
+
+    @Test
     @DisplayName("THE CONTROL — two reviewers on DIFFERENT cases BOTH succeed, so the "
             + "concurrency test above is not passing because the harness serialises them")
     void twoReviewersOnDifferentCasesBothSucceed() throws Exception {
@@ -339,8 +398,8 @@ class LockConcurrencyIT {
     }
 
     @Test
-    @DisplayName("THE REDIS FAST PATH REFUSES THE SECOND REVIEWER WITHOUT TOUCHING THE "
-            + "DATABASE")
+    @DisplayName("THE REDIS FAST PATH REFUSES WITHOUT THE DATABASE — and that is what "
+            + "distinguishes it from the database lock")
     void theRedisFastPathRefusesWithoutTouchingTheDatabase() {
         UUID tenant = UUID.randomUUID();
         UUID holder = UUID.randomUUID();
@@ -358,20 +417,77 @@ class LockConcurrencyIT {
         // THE SECOND REVIEWER IS REFUSED AT THE FAST PATH.
         //
         // The refusal is the SAME type as the database lock's — the reviewer is told the
-        // case is busy either way — but the MECHANISM is different, and the difference is
-        // observable: the database lock's refusal is what a check-then-insert would look
-        // like if the insert lost the race, whereas the fast path refuses before the
-        // database is consulted at all.
+        // case is busy either way — so the TYPE proves nothing about which mechanism
+        // refused. What distinguishes them is whether the DATABASE WAS CONSULTED AT ALL.
+        //
+        // And that is observable. The fast path refuses before the transaction opens, so
+        // no lock row is written, no case_locks row is read, and the refusal costs one
+        // Redis round trip instead of a transaction. The database lock's refusal, by
+        // contrast, is what a check-then-insert looks like when the insert loses the
+        // race — and it has already read and tried to write by then.
+        //
+        // SO THE DATABASE IS COUNTED. The repository below records every call, and the
+        // refusal must arrive with the counter untouched.
+        CountingWorkflowRepository counting = new CountingWorkflowRepository(repository);
+        LockService counted = new LockService(counting, tenantScope, advisoryLock);
+
         assertThat(org.assertj.core.api.Assertions.catchThrowable(() ->
-                lockService.acquire(tenant, application.application().id(), other,
+                counted.acquire(tenant, application.application().id(), other,
                         Duration.ofMinutes(30))))
                 .isInstanceOf(WorkflowExceptions.CaseLocked.class);
+
+        assertThat(counting.lockCalls())
+                .as("the fast path must refuse WITHOUT touching the database. If the "
+                        + "database was consulted, then the Redis lock is not the fast "
+                        + "path at all — it is a second lock behind the first, and the "
+                        + "contention it was added to avoid is still there")
+                .isZero();
 
         // AND THE DATABASE LOCK STILL REFUSES — so the fast path is an OPTIMISATION, and
         // removing it would not let the second reviewer in.
         assertThat(lockService.liveLock(tenant, application.application().id()))
                 .as("the holder still holds the lock, and the second reviewer never got it")
                 .isPresent();
+    }
+
+    /**
+     * A repository that counts the calls the locking path makes.
+     *
+     * <p><strong>THE COUNT IS THE ASSERTION.</strong> The fast path and the database
+     * lock refuse with the same exception type, so the type cannot tell them apart — only
+     * whether the database was consulted can.
+     */
+    private static final class CountingWorkflowRepository extends WorkflowRepository {
+
+        private final java.util.concurrent.atomic.AtomicInteger lockCalls =
+                new java.util.concurrent.atomic.AtomicInteger();
+
+        private final WorkflowRepository delegate;
+
+        CountingWorkflowRepository(WorkflowRepository delegate) {
+            // The superclass needs a template; the delegate is what actually does the
+            // work. The template is the delegate's own, obtained from the pool it was
+            // built over — so nothing here reaches the database on its own.
+            super(delegate.workflowJdbcTemplate());
+            this.delegate = delegate;
+        }
+
+        int lockCalls() {
+            return lockCalls.get();
+        }
+
+        @Override
+        public Optional<UUID> insertLock(UUID clientId, UUID applicationId,
+                UUID reviewerId, Instant expiresAt) {
+            lockCalls.incrementAndGet();
+            return delegate.insertLock(clientId, applicationId, reviewerId, expiresAt);
+        }
+
+        @Override
+        public int deleteExpiredLock(UUID applicationId) {
+            lockCalls.incrementAndGet();
+            return delegate.deleteExpiredLock(applicationId);
+        }
     }
 
     @Test
