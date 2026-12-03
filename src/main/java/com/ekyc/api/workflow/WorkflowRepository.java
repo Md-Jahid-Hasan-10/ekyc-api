@@ -77,7 +77,7 @@ public class WorkflowRepository {
     private static final String FIND_APPLICATION_SQL = """
             SELECT id, client_id, session_id, customer_reference, status, review_model,
                    risk_score, risk_grade, branch_code, completed_steps, failed_at_step,
-                   submitted_at, created_at, updated_at
+                   submitted_at, created_at, updated_at, version
             FROM workflow.kyc_applications
             WHERE id = ?
             """;
@@ -91,7 +91,7 @@ public class WorkflowRepository {
     private static final String FIND_APPLICATION_BY_SESSION_SQL = """
             SELECT id, client_id, session_id, customer_reference, status, review_model,
                    risk_score, risk_grade, branch_code, completed_steps, failed_at_step,
-                   submitted_at, created_at, updated_at
+                   submitted_at, created_at, updated_at, version
             FROM workflow.kyc_applications
             WHERE session_id = ?
             """;
@@ -99,21 +99,34 @@ public class WorkflowRepository {
     /**
      * The update of an application's status.
      *
-     * <p><strong>THE UPDATE IS GUARDED BY THE STATUS IT IS MOVING FROM.</strong> The
-     * {@code WHERE} clause names the expected current status, so two reviewers acting at
-     * once cannot both move the case: the first one's UPDATE matches a row and the
-     * second one's matches none.
+     * <p><strong>THE UPDATE IS GUARDED BY THE STATUS IT IS MOVING FROM, AND BY THE VERSION
+     * IT WAS READ AT.</strong> The {@code WHERE} clause names the expected current status,
+     * so two reviewers acting at once cannot both move the case: the first one's UPDATE
+     * matches a row and the second one's matches none.
+     *
+     * <p><strong>AND THE VERSION IS THE SECOND GUARD, AND IT GUARDS SOMETHING THE STATUS
+     * CANNOT.</strong> The status predicate catches a case that has moved ON. The version
+     * predicate catches a case that has changed and come BACK — and a case's status is not
+     * monotonic, because the correction path (MASTER.md D3, workflow.md §6.6) sends a case
+     * backwards: PENDING_MAKER → PENDING_CHECKER → PENDING_MAKER. A reviewer who read a
+     * case at PENDING_MAKER, who was slow, and who acts after a correction put it back at
+     * PENDING_MAKER, has a stale copy — and the status predicate would wave them through.
      *
      * <p><strong>AND AN UPDATE THAT MATCHES NO ROWS IS A SUCCESS IN POSTGRESQL.</strong>
      * It raises nothing and reports nothing. A caller that does not check the row count
      * has written a truthful-looking trail and changed nothing at all — which is exactly
      * the defect class that turns a concurrent review into a lost decision. Every caller
      * of this statement must check the count.
+     *
+     * <p><strong>THE VERSION IS ADVANCED BY THE SAME STATEMENT THAT MOVES THE STATUS.</strong>
+     * A caller cannot move a case without advancing its version, and cannot advance a
+     * version without moving the case — so the two cannot be changed independently, which
+     * is the whole point of the column.
      */
     private static final String UPDATE_STATUS_SQL = """
             UPDATE workflow.kyc_applications
-            SET status = ?, updated_at = now()
-            WHERE id = ? AND status = ?
+            SET status = ?, version = version + 1, updated_at = now()
+            WHERE id = ? AND status = ? AND version = ?
             """;
 
     /**
@@ -150,12 +163,20 @@ public class WorkflowRepository {
      * <p>One verdict per case, enforced by the unique constraint on {@code
      * application_id}. The conflict is handled in the statement for the same reason as
      * every other conflict here.
+     *
+     * <p><strong>AND THE CONFLICT IS HANDLED IN THE STATEMENT, NOT BY THE CALLER CATCHING
+     * IT.</strong> A constraint violation ABORTS the transaction in PostgreSQL — so an
+     * insert that raced and lost would take the whole transaction down with it, and the
+     * loser would surface as a server error rather than as a refusal. {@code ON CONFLICT
+     * DO NOTHING} makes the loser return no rows instead, and the caller reads the
+     * winner's verdict and is told it lost the race.
      */
     private static final String INSERT_VERDICT_SQL = """
             INSERT INTO workflow.final_verdicts
                 (client_id, application_id, verdict, decision_source, maker_id, checker_id,
                  reason_code, decided_at, created_at)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, now())
+            ON CONFLICT (application_id) DO NOTHING
             RETURNING id
             """;
 
@@ -311,7 +332,8 @@ public class WorkflowRepository {
                     resultSet.getTimestamp("submitted_at") == null
                             ? null : resultSet.getTimestamp("submitted_at").toInstant(),
                     resultSet.getTimestamp("created_at").toInstant(),
-                    resultSet.getTimestamp("updated_at").toInstant());
+                    resultSet.getTimestamp("updated_at").toInstant(),
+                    resultSet.getInt("version"));
 
     /**
      * The review mapper — NAMED.
@@ -475,16 +497,23 @@ public class WorkflowRepository {
      * rows is a SUCCESS in PostgreSQL — it raises nothing. A caller that does not check
      * the count has written a truthful-looking trail and changed nothing at all.
      *
+     * <p><strong>AND THE VERSION IS THE CALLER'S COPY, NOT THE COLUMN'S CURRENT VALUE.</strong>
+     * A caller that stated the column's current value would be stating a value that always
+     * matches, and the guard would guard against nothing. The version is what the caller
+     * read, and it is compared against what the column holds now.
+     *
      * @param applicationId the application
      * @param from          the status it is expected to be in
      * @param to            the status to move it to
+     * @param version       the version it is expected to be at
      * @return whether the row was moved
      */
     public boolean updateStatus(UUID applicationId,
             KycApplication.Status from,
-            KycApplication.Status to) {
+            KycApplication.Status to,
+            int version) {
         int updated = workflowJdbcTemplate.update(UPDATE_STATUS_SQL, to.value(), applicationId,
-                from.value());
+                from.value(), version);
         return updated == 1;
     }
 

@@ -1,6 +1,7 @@
 package com.ekyc.api.workflow;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import java.sql.Connection;
@@ -582,9 +583,21 @@ class WorkflowModuleIT {
         // still recorded, and it is still LEGAL: a checker may approve a case that
         // is waiting for the checker, and that is what they did.
         tenantScope.inScope(tenant, () -> {
+            // THE MOVE IS A COMPARE-AND-SET, SO IT STATES THE VERSION IT READ.
+            //
+            // The two reviews above moved the case twice — PENDING_MAKER →
+            // PENDING_CHECKER → ACCEPTED — so the row's version has moved on twice, and
+            // the move below states that version. A move that stated the column's
+            // current value would be stating a value that always matches, and the guard
+            // would guard nothing.
+            int version = repository.findApplication(application.application().id())
+                    .orElseThrow()
+                    .version();
+
             repository.updateStatus(application.application().id(),
                     KycApplication.Status.ACCEPTED,
-                    KycApplication.Status.ABANDONED);
+                    KycApplication.Status.ABANDONED,
+                    version);
 
             repository.insertTransition(tenant,
                     application.application().id(),
@@ -695,6 +708,216 @@ class WorkflowModuleIT {
                 .as("only the holder releases the lock")
                 .isFalse();
         assertThat(lockService.liveLock(tenant, application.application().id()))
+                .isPresent();
+    }
+
+    // -------------------------------------------------------------------------
+    //  5a. OPTIMISTIC CONCURRENCY
+    // -------------------------------------------------------------------------
+
+    @Test
+    @DisplayName("a lock that cannot be acquired is REFUSED — not a 500")
+    void aLockThatCannotBeAcquiredIsRefusedNotAnError() {
+        UUID tenant = UUID.randomUUID();
+        UUID first = UUID.randomUUID();
+        UUID second = UUID.randomUUID();
+
+        WorkflowService.SubmissionResult application = workflowService.submit(tenant,
+                UUID.randomUUID(),
+                new WorkflowService.Submission("CUST-LOCKED", List.of("PHONE_OTP"),
+                        ReviewModel.SINGLE_LEVEL, null, null, null));
+
+        lockService.acquire(tenant, application.application().id(), first,
+                Duration.ofMinutes(30));
+
+        assertThatThrownBy(() -> lockService.acquire(tenant, application.application().id(),
+                second, Duration.ofMinutes(30)))
+                .as("a busy case is a REFUSAL, not a server error — the reviewer is told to "
+                        + "try again once the case is released")
+                .isInstanceOf(WorkflowExceptions.CaseLocked.class);
+    }
+
+    @Test
+    @DisplayName("a STALE WRITE is REFUSED — and the review leaves NO row")
+    void aStaleWriteIsRefused() {
+        UUID tenant = UUID.randomUUID();
+        UUID reviewer = UUID.randomUUID();
+
+        WorkflowService.SubmissionResult application = workflowService.submit(tenant,
+                UUID.randomUUID(),
+                new WorkflowService.Submission("CUST-STALE", List.of("PHONE_OTP"),
+                        ReviewModel.SINGLE_LEVEL, null, null, null));
+
+        // THE REVIEWER READS THE CASE — AND THE CASE IS THEN MOVED UNDERNEATH THEM.
+        //
+        // The version the reviewer read is the one the move is compared against, and the
+        // move succeeds because nothing has been written yet.
+        KycApplication read = tenantScope.inScope(tenant,
+                () -> repository.findApplication(application.application().id()).orElseThrow());
+
+        tenantScope.inScope(tenant, () -> {
+            boolean moved = repository.updateStatus(application.application().id(),
+                    KycApplication.Status.PENDING_MAKER,
+                    KycApplication.Status.ABANDONED,
+                    read.version());
+
+            assertThat(moved).as("the move on a fresh version must succeed").isTrue();
+            return null;
+        });
+
+        // NOW THE REVIEWER ACTS ON THEIR STALE COPY.
+        //
+        // Their action was LEGAL from the state they read, and their request was
+        // well-formed — what failed is that the state they read has moved on. So the
+        // refusal is a conflict, and not the state machine's refusal.
+        //
+        // AND THE REVIEWER STATES THE VERSION THEY READ. That is the whole mechanism: the
+        // service reads the case again inside its own transaction, so the version IT sees
+        // is always current, and a compare-and-set against it would always succeed. The
+        // stale copy is the reviewer's, and the reviewer's version is what the move is
+        // compared against.
+        assertThatThrownBy(() -> reviewService.review(tenant,
+                application.application().id(), reviewer,
+                new ReviewService.ReviewRequest(KycApplication.ReviewerRole.MAKER,
+                        KycApplication.ReviewAction.APPROVE, null, null),
+                read.version()))
+                .as("a review written against a case that moved underneath the reviewer must "
+                        + "be REFUSED as a conflict — a 422 would say the action was illegal, "
+                        + "and it was not")
+                .isInstanceOf(WorkflowExceptions.StaleWrite.class);
+
+        assertThat(reviewService.reviews(tenant, application.application().id()))
+                .as("a refused review must leave NO review row — the trail records what DID "
+                        + "happen, and this review did not")
+                .isEmpty();
+    }
+
+    @Test
+    @DisplayName("a STALE WRITE whose STATUS is unchanged is STILL refused — the version "
+            + "catches what the status cannot")
+    void aStaleWriteIsRefusedEvenWhenTheStatusLooksTheSame() {
+        UUID tenant = UUID.randomUUID();
+        UUID reviewer = UUID.randomUUID();
+
+        WorkflowService.SubmissionResult application = workflowService.submit(tenant,
+                UUID.randomUUID(),
+                new WorkflowService.Submission("CUST-SAME", List.of("PHONE_OTP"),
+                        ReviewModel.SINGLE_LEVEL, null, null, null));
+
+        KycApplication read = tenantScope.inScope(tenant,
+                () -> repository.findApplication(application.application().id()).orElseThrow());
+
+        // THE CASE GOES AWAY AND COMES BACK — TO THE VERY SAME STATUS.
+        //
+        // This is the case the STATUS predicate alone cannot catch. The correction path
+        // (MASTER.md D3, workflow.md §6.6) sends a case backwards, so a status is not
+        // monotonic, and a reviewer can be holding a copy that is stale in every way
+        // except the one a status comparison would notice.
+        tenantScope.inScope(tenant, () -> {
+            boolean out = repository.updateStatus(application.application().id(),
+                    KycApplication.Status.PENDING_MAKER,
+                    KycApplication.Status.ABANDONED,
+                    read.version());
+            assertThat(out).isTrue();
+
+            boolean back = repository.updateStatus(application.application().id(),
+                    KycApplication.Status.ABANDONED,
+                    KycApplication.Status.PENDING_MAKER,
+                    read.version() + 1);
+            assertThat(back).isTrue();
+
+            return null;
+        });
+
+        KycApplication now = tenantScope.inScope(tenant,
+                () -> repository.findApplication(application.application().id()).orElseThrow());
+
+        assertThat(now.status())
+                .as("the case is back in the MAKER queue — the status is EXACTLY what the "
+                        + "reviewer read")
+                .isEqualTo(KycApplication.Status.PENDING_MAKER);
+        assertThat(now.version())
+                .as("but the case's version has moved on twice")
+                .isEqualTo(read.version() + 2);
+
+        assertThatThrownBy(() -> reviewService.review(tenant,
+                application.application().id(), reviewer,
+                new ReviewService.ReviewRequest(KycApplication.ReviewerRole.MAKER,
+                        KycApplication.ReviewAction.APPROVE, null, null),
+                read.version()))
+                .as("the reviewer's copy is stale, even though the status it names is "
+                        + "unchanged. The status predicate alone would have let this through")
+                .isInstanceOf(WorkflowExceptions.StaleWrite.class);
+    }
+
+    @Test
+    @DisplayName("a review that STATES NO version is NOT refused — it cannot be stale")
+    void aReviewThatStatesNoVersionIsNotRefused() {
+        UUID tenant = UUID.randomUUID();
+        UUID reviewer = UUID.randomUUID();
+
+        WorkflowService.SubmissionResult application = workflowService.submit(tenant,
+                UUID.randomUUID(),
+                new WorkflowService.Submission("CUST-NOVERSION", List.of("PHONE_OTP"),
+                        ReviewModel.SINGLE_LEVEL, null, null, null));
+
+        ReviewService.ReviewOutcome outcome = reviewService.review(tenant,
+                application.application().id(), reviewer,
+                new ReviewService.ReviewRequest(KycApplication.ReviewerRole.MAKER,
+                        KycApplication.ReviewAction.APPROVE, null, null));
+
+        assertThat(outcome.refusal())
+                .as("a caller that has not read the case cannot be holding a stale copy, so "
+                        + "there is nothing to refuse")
+                .isEmpty();
+        assertThat(outcome.review())
+                .as("the review is recorded")
+                .isPresent();
+    }
+
+    @Test
+    @DisplayName("a verdict that LOSES the race is REFUSED, and the winner's verdict survives")
+    void aVerdictThatLosesTheRaceIsRefused() {
+        UUID tenant = UUID.randomUUID();
+        UUID maker = UUID.randomUUID();
+        UUID checker = UUID.randomUUID();
+
+        WorkflowService.SubmissionResult application = workflowService.submit(tenant,
+                UUID.randomUUID(),
+                new WorkflowService.Submission("CUST-RACE", List.of("PHONE_OTP"),
+                        ReviewModel.MAKER_CHECKER_BANK, null, null, null));
+
+        reviewService.review(tenant, application.application().id(), maker,
+                new ReviewService.ReviewRequest(KycApplication.ReviewerRole.MAKER,
+                        KycApplication.ReviewAction.APPROVE, null, null));
+        reviewService.review(tenant, application.application().id(), checker,
+                new ReviewService.ReviewRequest(KycApplication.ReviewerRole.CHECKER,
+                        KycApplication.ReviewAction.APPROVE, null, null));
+
+        // THE FIRST VERDICT WINS.
+        //
+        // Nothing has been decided yet, so this write succeeds — and it is the write that
+        // the second one will race against.
+        assertThatCode(() -> verdictService.decide(tenant, application.application().id(),
+                KycApplication.Verdict.APPROVE, null, Instant.now()))
+                .as("the first verdict wins — a case with no verdict can be decided")
+                .doesNotThrowAnyException();
+
+        // THE SECOND VERDICT IS THE CONCURRENT DECISION, AND IT LOSES.
+        //
+        // The insert carries ON CONFLICT DO NOTHING, so the loser does not abort the
+        // transaction with a constraint violation (which would be a 500) — it reads the
+        // winner's verdict and is told it lost.
+        assertThatThrownBy(() -> verdictService.decide(tenant, application.application().id(),
+                KycApplication.Verdict.APPROVE, null, Instant.now()))
+                .as("a SECOND verdict on the same case must be REFUSED — a case with two "
+                        + "verdicts has two outcomes, and which one is 'the' outcome would "
+                        + "depend on the query plan")
+                .isInstanceOf(WorkflowExceptions.IllegalTransition.class);
+
+        // AND THE WINNER'S VERDICT SURVIVES.
+        assertThat(verdictService.verdict(tenant, application.application().id()))
+                .as("the winner's verdict must survive the loser's attempt")
                 .isPresent();
     }
 

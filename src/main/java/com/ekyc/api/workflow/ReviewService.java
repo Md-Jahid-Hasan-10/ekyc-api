@@ -92,6 +92,15 @@ public class ReviewService {
      * "has this person already acted on this case", which is a question about the reviewer's
      * own history and is answered by reading it.
      *
+     * <p><strong>AND THIS OVERLOAD STATES NO VERSION, SO NO STALE WRITE CAN BE DETECTED
+     * THROUGH IT.</strong> A caller that does not say which version of the case it was
+     * looking at is a caller that has not shown the service what it was looking at — and
+     * the service reads the case itself, inside its own transaction, so the version it
+     * reads is always the current one and the compare-and-set is always certain to
+     * succeed. The stale-write guard lives in {@link #review(UUID, UUID, UUID,
+     * ReviewRequest, Integer)}, and it works only when the caller carries its own copy's
+     * version.
+     *
      * @param clientId      the tenant
      * @param applicationId the case
      * @param reviewerId    the reviewer
@@ -102,6 +111,40 @@ public class ReviewService {
             UUID applicationId,
             UUID reviewerId,
             ReviewRequest request) {
+        return review(clientId, applicationId, reviewerId, request, null);
+    }
+
+    /**
+     * Records a reviewer's action on a case, against the version of the case the reviewer
+     * was looking at.
+     *
+     * <p><strong>THE VERSION IS THE CALLER'S COPY, AND THAT IS THE WHOLE MECHANISM.</strong>
+     * The service reads the case inside its own transaction, so the version IT reads is
+     * never stale — it is the current version, by definition, at the moment of the write.
+     * So a compare-and-set against the service's own read would always succeed, and the
+     * guard would guard against nothing.
+     *
+     * <p>The stale copy is the reviewer's: they opened the case, they read it, and then
+     * something else moved it before they clicked. So the version they read is carried in
+     * the request, and the move is a compare-and-set against THAT.
+     *
+     * <p><strong>AND A CALLER THAT STATES NO VERSION IS NOT REFUSED.</strong> A caller
+     * acting on a case it has not read cannot be working from a stale copy. Refusing it
+     * would be refusing a caller for something it cannot have done.
+     *
+     * @param clientId        the tenant
+     * @param applicationId   the case
+     * @param reviewerId      the reviewer
+     * @param request         what they did
+     * @param expectedVersion the version of the case the reviewer was looking at, or null
+     *                        if the caller has not read the case
+     * @return the outcome — the recorded review, or the refusal
+     */
+    public ReviewOutcome review(UUID clientId,
+            UUID applicationId,
+            UUID reviewerId,
+            ReviewRequest request,
+            Integer expectedVersion) {
 
         if (clientId == null) {
             throw new IllegalArgumentException("clientId must not be null");
@@ -118,7 +161,7 @@ public class ReviewService {
 
         // THE SCOPE DECIDES AND COMMITS; THE REFUSAL IS RAISED AFTERWARDS.
         ReviewOutcome outcome = tenantScope.inScope(clientId, () -> decide(
-                clientId, applicationId, reviewerId, request));
+                clientId, applicationId, reviewerId, request, expectedVersion));
 
         if (outcome.refusal().isPresent()) {
             throw outcome.refusal().get();
@@ -135,16 +178,19 @@ public class ReviewService {
      * A refusal thrown inside the scope would roll the transaction back, and the case
      * would show no sign that the reviewer had tried.
      *
-     * @param clientId      the tenant
-     * @param applicationId the case
-     * @param reviewerId    the reviewer
-     * @param request       what they did
+     * @param clientId        the tenant
+     * @param applicationId   the case
+     * @param reviewerId      the reviewer
+     * @param request         what they did
+     * @param expectedVersion the version of the case the caller was looking at, or null
+     *                        if the caller has not read the case
      * @return the outcome
      */
     private ReviewOutcome decide(UUID clientId,
             UUID applicationId,
             UUID reviewerId,
-            ReviewRequest request) {
+            ReviewRequest request,
+            Integer expectedVersion) {
 
         KycApplication application = repository.findApplication(applicationId)
                 .orElseThrow(WorkflowExceptions.CaseNotFound::new);
@@ -171,6 +217,38 @@ public class ReviewService {
         }
 
         Instant now = Instant.now();
+
+        // ------------------------------------------------------------------
+        // THE STALE COPY IS CHECKED FIRST, AND IT IS CHECKED FIRST FOR A REASON.
+        //
+        // The reviewer stated a version — the version of the case they read. If the
+        // case's version has moved on since, then the case the reviewer is looking at
+        // is not the case they read, and everything below is being answered about the
+        // wrong case.
+        //
+        // The order matters because the two refusals answer different questions, and
+        // only one of them is true:
+        //
+        //   * "is this action allowed from the state the reviewer READ?" — yes, it was,
+        //     because the reviewer read a state from which it was allowed;
+        //   * "is this action allowed from the state the case is in NOW?" — possibly
+        //     not, but that is a question about a case the reviewer never saw.
+        //
+        // So when the copy is stale, the table is asked about the reviewer's state,
+        // not about the current one — and the reviewer's action was legal from it.
+        // Telling the reviewer "that action is not allowed while the case is
+        // ABANDONED" would be a lie twice over: they never saw an ABANDONED case,
+        // and the fix for a stale copy is to reload, not to pick a different action.
+        // ------------------------------------------------------------------
+        if (expectedVersion != null && expectedVersion != application.version()) {
+            // THE CASE HAS MOVED ON SINCE THE REVIEWER READ IT.
+            //
+            // This is a conflict and not a state error: the reviewer's request was
+            // well-formed and their action was legal from the state they held. The
+            // remedy is to reload the case and try again.
+            return new ReviewOutcome(Optional.empty(),
+                    Optional.of(new WorkflowExceptions.StaleWrite()));
+        }
 
         // THE TRANSITION IS ASKED OF THE TABLE BEFORE THE REVIEW IS WRITTEN.
         //
@@ -217,9 +295,32 @@ public class ReviewService {
         KycApplication.Status target = transition.requireNextStatus();
 
         if (target != application.status()) {
+            // THE MOVE IS A COMPARE-AND-SET ON THE CALLER'S VERSION.
+            //
+            // The version stated here is the one the CALLER read — the copy it was
+            // holding when the reviewer read the case — and not the version this
+            // transaction just read. The transaction's own read is always current, so a
+            // compare-and-set against it always succeeds and the guard would guard
+            // against nothing.
+            //
+            // A caller that stated no version has not read the case, so it cannot be
+            // holding a stale copy; the version read inside the transaction is used for
+            // it, and the move is simply applied.
+            int version = expectedVersion == null
+                    ? application.version()
+                    : expectedVersion;
+
+            // THE COMPARE-AND-SET IS THE LAST LINE OF DEFENCE, AND IT IS NOT THE
+            // FIRST.
+            //
+            // The version was already checked above, so by the time the update runs the
+            // caller's copy and the transaction's read agree. The predicate is still
+            // here, because a case can move BETWEEN the check and the update — and that
+            // is the race this whole mechanism exists for.
             boolean moved = repository.updateStatus(applicationId,
                     application.status(),
-                    target);
+                    target,
+                    version);
 
             if (!moved) {
                 // THE UPDATE MATCHED NO ROWS.
@@ -228,11 +329,12 @@ public class ReviewService {
                 // nothing. So this is the branch where the case moved under us. The
                 // review was written and the status was not moved; the transaction is
                 // rolled back so the two never disagree.
-                throw new WorkflowExceptions.Unprocessable(
-                        "workflow.case_moved_underneath",
-                        "The case changed while the review was being recorded. The review "
-                                + "was not applied. Reload the case and try again.",
-                        java.util.Map.of());
+                //
+                // AND THE REFUSAL IS A CONFLICT, NOT A 422. The reviewer's action was
+                // legal from the state they saw, and their request was well-formed; what
+                // failed is that the state they saw has moved on. The remedy is to reload
+                // and try again — which is what a 409 says and what a 422 does not.
+                throw new WorkflowExceptions.StaleWrite();
             }
 
             repository.insertTransition(

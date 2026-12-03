@@ -131,6 +131,50 @@ public final class WorkflowExceptions {
     }
 
     /**
+     * The write was made against a copy of the case that has since changed.
+     *
+     * <p><strong>THIS IS A CONFLICT, AND THE REMEDY IS DIFFERENT FROM EVERY OTHER
+     * REFUSAL'S.</strong> The reviewer's request was well-formed and their action was legal
+     * from the state they saw. What failed is that the state they saw is no longer the
+     * state the case is in. The remedy is to reload the case and act again — not to wait
+     * for a lock to be released, and not to try a different action.
+     *
+     * <p><strong>WHY THIS IS NOT {@link IllegalTransition}.</strong> The case's status may
+     * be EXACTLY what the reviewer read — the same {@code PENDING_MAKER} — and the write
+     * is still refused, because the case's VERSION moved. Telling the reviewer *"that
+     * action is not allowed while the case is PENDING_MAKER"* would be a lie: the action
+     * IS allowed from {@code PENDING_MAKER}. A case's status is not monotonic either —
+     * the correction path sends a case backwards, from {@code PENDING_CHECKER} to
+     * {@code PENDING_MAKER} — so a reviewer can be working from a copy that is stale in
+     * every way except the one the status predicate would have noticed.
+     *
+     * <p><strong>WHY THIS IS NOT {@link CaseLocked}.</strong> The lock is a different
+     * mechanism with a different remedy. {@code CaseLocked} means *"somebody else holds
+     * the case; wait for the release."* This means *"your copy is old."* A reviewer can
+     * hold the lock and still be holding a stale copy — they took the lock, read the
+     * case, and something else moved it.
+     *
+     * <p><strong>AND IT IS NOT A 422.</strong> The house's {@link Unprocessable} carries
+     * 422 semantics — *"your request was well-formed but the state does not allow it"* —
+     * which is the wrong code for *"somebody else got there first"*. Task 9.3 asks for a
+     * clean 409, and this is the exception that carries those semantics. The workflow
+     * module has no HTTP controller of its own, so the mapping to the status code is the
+     * controller's job when one exists; what lives here is the MEANING.
+     */
+    public static class StaleWrite extends WorkflowException {
+
+        private static final long serialVersionUID = 1L;
+
+        public static final String MESSAGE =
+                "This case was changed by someone else while you were working on it. "
+                        + "Reload the case and try again.";
+
+        public StaleWrite() {
+            super(MESSAGE);
+        }
+    }
+
+    /**
      * The case requires a human review, so no automated decision may be made.
      *
      * <p><strong>A HIGH-RISK CASE IS NEVER AUTO-APPROVED AND NEVER AUTO-REJECTED.</strong>

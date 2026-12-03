@@ -464,9 +464,14 @@ public class VerdictService {
                 //
                 // The conflict was handled in the statement, so the transaction is still
                 // usable, and this read finds the winner's verdict.
+                //
+                // AND THE REFUSAL IS A CONFLICT, NOT A STATE-ERROR. The case was not in
+                // a state that forbids a verdict — it was decided by somebody else a
+                // moment earlier, and this caller lost the race. That is a 409, and the
+                // remedy is to read the winner's verdict rather than to try a different
+                // action.
                 return new VerdictOutcome(repository.findVerdict(applicationId),
-                        Optional.of(new WorkflowExceptions.IllegalTransition(
-                                application.status().value())));
+                        Optional.of(new WorkflowExceptions.StaleWrite()));
             }
 
             FinalVerdict recorded = new FinalVerdict(

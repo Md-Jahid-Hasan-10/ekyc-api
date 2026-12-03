@@ -1,0 +1,76 @@
+-- =====================================================================
+--  db/migration/workflow/V9__add_application_version.sql
+--
+--  THE COUNTER THAT MAKES A STALE WRITE DETECTABLE.
+--
+--  -------------------------------------------------------------------
+--  WHY THIS COLUMN EXISTS
+--
+--  Task 9.3 asks for two concurrent reviewers to be unable to both
+--  act, and for a stale write to be REJECTED rather than silently
+--  overwriting somebody else's work.
+--
+--  The lock (`workflow.case_locks`) stops two reviewers working a case
+--  at the same time. It does not stop a reviewer who read a case
+--  BEFORE somebody else moved it: their copy of the case is stale,
+--  and their write would be applied to a case that has moved on.
+--
+--  That is what this column is for. It is the counter the write
+--  states the value it read, and the write is refused when the row's
+--  counter has moved on.
+--
+--      UPDATE workflow.kyc_applications
+--      SET status = ?, version = version + 1, updated_at = now()
+--      WHERE id = ? AND status = ? AND version = ?
+--
+--  An UPDATE that matches no rows is a SUCCESS in PostgreSQL — it
+--  raises nothing and reports nothing. So the refusal is not an
+--  exception from the database; it is the ROW COUNT being zero, and
+--  the service's job is to notice it and refuse.
+--
+--  -------------------------------------------------------------------
+--  WHY IT IS ON THIS TABLE AND NOT ON `case_reviews` OR
+--  `final_verdicts`
+--
+--  Both of those tables are APPEND-ONLY. The repository only ever
+--  INSERTs into them; there is no UPDATE against either. A version
+--  column on a row that is never updated can never ADVANCE, so it
+--  can never detect anything — it would read 0 forever and prove
+--  nothing.
+--
+--  The row that actually changes is `kyc_applications.status`, and
+--  it changes in a direction that matters. The correction path
+--  (MASTER.md D3, workflow.md §6.6) sends a case BACKWARDS —
+--  PENDING_MAKER → PENDING_CHECKER → PENDING_MAKER — so a case's
+--  status is not monotonic, and a reviewer's "from" state can
+--  genuinely be stale by the time they act.
+--
+--  -------------------------------------------------------------------
+--  WHY THE DEFAULT IS 0
+--
+--  Every existing row starts at 0, and the first successful update
+--  takes it to 1. There is nothing to backfill: the column describes
+--  how many times the row has been changed since it was read, and a
+--  row that has never been changed has been changed zero times.
+--
+--  -------------------------------------------------------------------
+--  WHY THIS IS A NEW MIGRATION AND NOT AN EDIT TO V1
+--
+--  An applied migration is immutable: its Flyway checksum is recorded
+--  in `flyway_schema_history` on every database that has run it, and
+--  editing it would leave every one of those databases unable to
+--  migrate at all (D88). The correction therefore grows FORWARD.
+--
+--  -------------------------------------------------------------------
+--  WHY THE COLUMN IS NOT WRITTEN BY THE APPLICATION ROLE DIRECTLY
+--
+--  It is not a separate grant. The role already holds UPDATE on this
+--  table (V1 granted `SELECT, INSERT, UPDATE`), and the version is
+--  advanced by the very statement that moves the status — so a
+--  caller cannot move a case without advancing its version, and
+--  cannot advance a version without moving the case. The two cannot
+--  be changed independently, which is the whole point.
+-- =====================================================================
+
+ALTER TABLE workflow.kyc_applications
+    ADD COLUMN version int NOT NULL DEFAULT 0;

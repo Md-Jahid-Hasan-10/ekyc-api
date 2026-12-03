@@ -37,6 +37,13 @@ import com.ekyc.contracts.domain.RiskGrade;
  * both would be a place where the two could drift apart, and a mapping between a name and
  * a stored value is a second vocabulary, and the second vocabulary is where the bug
  * lives. {@link #toContractStatus(Status)} is the single boundary between them.
+ *
+ * <p><strong>THE VERSION IS HOW MANY TIMES THE ROW HAS BEEN CHANGED SINCE IT WAS READ.</strong>
+ * It is the optimistic-concurrency counter (task 9.3), and it is on the APPLICATION row
+ * rather than on the append-only review and verdict tables because those rows never
+ * change — a version there could never advance, and a counter that never advances detects
+ * nothing. The version is advanced by the very statement that moves the status, so a
+ * caller cannot move a case without advancing its version.
  */
 public record KycApplication(
         UUID id,
@@ -52,7 +59,8 @@ public record KycApplication(
         String failedAtStep,
         Instant submittedAt,
         Instant createdAt,
-        Instant updatedAt) {
+        Instant updatedAt,
+        int version) {
 
     /**
      * The unified status set — the seven values the bank sees.
