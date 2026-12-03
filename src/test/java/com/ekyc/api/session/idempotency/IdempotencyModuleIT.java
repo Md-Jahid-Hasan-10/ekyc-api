@@ -16,6 +16,7 @@ import com.ekyc.api.session.SessionService;
 import com.ekyc.api.session.SessionTenantScope;
 import com.ekyc.api.session.model.SessionRequests;
 import com.ekyc.api.session.model.SessionResponses;
+import com.ekyc.api.session.resume.ResumeService;
 import com.ekyc.contracts.envelope.Environment;
 import java.sql.Connection;
 import java.sql.DriverManager;
@@ -99,6 +100,8 @@ class IdempotencyModuleIT {
 
     private IdempotencyService idempotencyService;
 
+    private ResumeService resumeService;
+
     @BeforeAll
     static void migrate() {
         SchemaDataSourceProperties properties = new SchemaDataSourceProperties();
@@ -136,12 +139,20 @@ class IdempotencyModuleIT {
         SessionProperties sessionProperties = wiring.sessionProperties();
 
         sessionService = wiring.sessionService();
+        resumeService = wiring.resumeService();
 
         IdempotencyRepository repository = new IdempotencyRepository(sessionTemplate);
         IdempotencyProperties idempotencyProperties = new IdempotencyProperties();
 
         idempotencyService = new IdempotencyService(repository, tenantScope, encryption,
                 idempotencyProperties, sessionProperties, sessionService::createWithinScope);
+    }
+
+    /**
+     * The resume service, for the redemption in the replay test.
+     */
+    private ResumeService wiringResumeService() {
+        return resumeService;
     }
 
     // -------------------------------------------------------------------------
@@ -587,6 +598,129 @@ class IdempotencyModuleIT {
         } finally {
             pool.shutdownNow();
         }
+    }
+
+    // -------------------------------------------------------------------------
+    //  The replay of a RESUME PATH — task 8.6's refusal, replayed
+    // -------------------------------------------------------------------------
+
+    /**
+     * Proves that an idempotent replay returns the URL the caller was given THE FIRST
+     * TIME, and not one rebuilt from the handoff shape.
+     *
+     * <p><strong>WHY THIS TEST EXISTS AT ALL, AND IT IS NOT A NEW FEATURE.</strong> The
+     * {@code response_url} column and the {@code replayUrl} preference were added in task
+     * 8.6 so that an idempotent replay of the UNIQUENESS REFUSAL hands back the refusal's
+     * RESUME PATH. Before that, a replay rebuilt the URL as
+     * {@code base + "/flow/" + id + "?code=" + code} — which is right for a handoff
+     * response and WRONG for a resume response, because the resume path is a different
+     * route with a different parameter. A bank that retried a refused creation would have
+     * been handed a link naming the hosted flow and carrying a resume token in the
+     * handoff code's place — a link that does not work, and a failure that looks like a
+     * broken hosted flow rather than a wrong replay.
+     *
+     * <p><strong>AND THE FIX WAS SHIPPED WITHOUT A TEST THAT COULD SEE IT.</strong> That
+     * was found by RUNNING, not by reading: the {@code response_url} preference was
+     * removed from {@code replayUrl} and the whole suite still passed, 63 tests, no
+     * failures. A test that passes with the mechanism it claims to prove deleted is not
+     * testing that mechanism — decision D60/D110, which this task was itself built
+     * around. This test is the one that closes that gap, and the last step of the work is
+     * to remove the preference again and confirm THIS test fails.
+     *
+     * <p><strong>HOW THE RESPONSE BECOMES A RESUME PATH.</strong> The idempotency service
+     * wraps the creation, and task 8.6's rule lives in the creation: if an active session
+     * already exists for this customer reference, the creation is answered with that
+     * session's resume path. So the session is created FIRST, through the session service
+     * directly — which is what a bank does when the customer's journey started in an
+     * earlier channel — and THEN the same customer reference is created again, this time
+     * with an idempotency key. The second creation is refused by the uniqueness rule, the
+     * refusal is a resume path, and that resume path is what the idempotency record
+     * stores.
+     */
+    @Test
+    @DisplayName("a replay of the UNIQUENESS REFUSAL returns the STORED resume path — "
+            + "not a rebuilt /flow/ URL")
+    void aReplayOfTheUniquenessRefusalReturnsTheStoredResumePath() throws SQLException {
+        UUID tenant = seedTenantWithPublishedConfig();
+
+        // THE JOURNEY IS ALREADY UNDER WAY. This session is created directly, so the
+        // creation below is refused by task 8.6's rule and answered with a resume path.
+        SessionResponses.CreatedSession existing = sessionService.create(tenant,
+                new SessionRequests.CreateSession("CUST-REPLAY", null));
+
+        // THE REFUSAL IS NOW AN IDEMPOTENT RESPONSE. The caller sends a key, and the
+        // creation underneath it is refused — so the response the caller is given is a
+        // RESUME PATH, and that is the response the idempotency record must store.
+        SessionResponses.CreatedSession refused = idempotencyService
+                .create(tenant, "replay-key", new SessionRequests.CreateSession("CUST-REPLAY", null))
+                .session();
+
+        // THE FIRST RESPONSE WAS A RESUME PATH.
+        //
+        // This is the precondition the rest of the test rests on. If the refusal had
+        // answered with a handoff URL, the replay would have nothing interesting to prove.
+        assertThat(refused.handoffUrl())
+                .startsWith("http://localhost:3000/resume/")
+                .contains(refused.sessionId().toString());
+
+        // AND THE RECORD STORED THAT URL, VERBATIM.
+        //
+        // The column is read directly, so the assertion is about what was WRITTEN — not
+        // about what the service does with it. A service that stored the right URL and
+        // then ignored it would pass a test that only checked the response.
+        String storedUrl = queryString("SELECT response_url FROM session.idempotency_keys "
+                + "WHERE idempotency_key = 'replay-key'");
+        assertThat(storedUrl).isEqualTo(refused.handoffUrl());
+
+        // THE REPLAY RETURNS THE STORED URL, AND NOT A REBUILT ONE.
+        SessionResponses.CreatedSession replayed = idempotencyService
+                .create(tenant, "replay-key", new SessionRequests.CreateSession("CUST-REPLAY", null))
+                .session();
+
+        // THE SAME URL. Byte for byte.
+        assertThat(replayed.handoffUrl()).isEqualTo(refused.handoffUrl());
+
+        // AND IT IS THE RESUME PATH — NOT THE REBUILT HANDOFF URL.
+        //
+        // This is the assertion that fails when the `response_url` preference is removed.
+        // The old reconstruction would produce
+        // "http://localhost:3000/flow/{sessionId}?code={handoffCode}" — the hosted flow
+        // route, carrying a resume token in the handoff code's place. A customer opening
+        // that link would not be resuming anything.
+        assertThat(replayed.handoffUrl())
+                .startsWith("http://localhost:3000/resume/")
+                .doesNotContain("/flow/")
+                .contains("?token=" + replayed.handoffCode());
+
+        // AND THE SESSION IS THE ONE THAT WAS ALREADY UNDER WAY.
+        assertThat(replayed.sessionId()).isEqualTo(existing.sessionId());
+    }
+
+    @Test
+    @DisplayName("the replay of a refusal returns a RESUME path that REDEEMS")
+    void theReplayOfARefusalReturnsAResumePathThatRedeems() throws SQLException {
+        UUID tenant = seedTenantWithPublishedConfig();
+
+        sessionService.create(tenant, new SessionRequests.CreateSession("CUST-REDEEM-REPLAY", null));
+
+        idempotencyService.create(tenant, "replay-redeem-key",
+                new SessionRequests.CreateSession("CUST-REDEEM-REPLAY", null));
+
+        SessionResponses.CreatedSession replayed = idempotencyService
+                .create(tenant, "replay-redeem-key",
+                        new SessionRequests.CreateSession("CUST-REDEEM-REPLAY", null))
+                .session();
+
+        // THE REPLAYED TOKEN IS A REAL RESUME TOKEN.
+        //
+        // A URL that looks like a resume path is not a resume path — it is a string. So the
+        // token is redeemed, and the result is checked. This is the assertion that would
+        // fail for a rebuilt URL even if the rebuilt URL's SHAPE happened to look right.
+        ResumeService.ResumeResult result =
+                wiringResumeService().redeem(replayed.handoffCode());
+
+        assertThat(result.sessionToken()).isNotBlank();
+        assertThat(result.session().sessionId()).isEqualTo(replayed.sessionId());
     }
 
     // -------------------------------------------------------------------------
