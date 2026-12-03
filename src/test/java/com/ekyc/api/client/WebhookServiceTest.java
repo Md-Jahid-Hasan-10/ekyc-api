@@ -179,12 +179,18 @@ class WebhookServiceTest {
     }
 
     @Test
-    @DisplayName("The known event list is EXACTLY the platform's seventeen topics")
+    @DisplayName("The known event list is the platform's seventeen topics PLUS the correction")
     void theKnownEventListMatchesTheTopics() {
-        // The list is closed, and it is the same list as the Kafka topics script. A
-        // mismatch here would mean an endpoint subscribing to a topic that does not
-        // exist, or a topic nobody subscribes to.
-        assertThat(WebhookService.KNOWN_EVENTS).hasSize(17);
+        // The list is closed, and it is the same list as the Kafka topics script — plus the
+        // one event that is NOT a topic. A mismatch here would mean an endpoint
+        // subscribing to a topic that does not exist, or a topic nobody subscribes to.
+        //
+        // AND `verdict.corrected` IS IN IT, and it is a SEPARATE entry from
+        // `workflow.verdict_final`. PRD §9.2 rule 7: the bank must be able to tell a first
+        // verdict from a correction without looking inside the payload — so a bank that
+        // subscribes to the verdict topic must NOT receive the correction under the same
+        // name, and a bank that wants the correction must be able to ask for it by name.
+        assertThat(WebhookService.KNOWN_EVENTS).hasSize(18);
         assertThat(WebhookService.KNOWN_EVENTS).contains(
                 "audit.event",
                 "document.uploaded",
@@ -202,7 +208,8 @@ class WebhookServiceTest {
                 "session.submitted",
                 "session.abandoned",
                 "workflow.application_created",
-                "workflow.verdict_final");
+                "workflow.verdict_final",
+                "verdict.corrected");
     }
 
     // -------------------------------------------------------------------------

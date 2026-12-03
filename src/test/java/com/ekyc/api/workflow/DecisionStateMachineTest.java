@@ -29,9 +29,18 @@ import org.junit.jupiter.api.Test;
  * side by side is itself a check.
  *
  * <p><strong>AND EVERY CELL IS VISITED, NOT EVERY HAPPY PATH.</strong> The space is
- * 4 roles × 5 actions × 7 states = 140 cells. The test walks all 140 and asserts each
+ * 4 roles × 6 actions × 7 states = 168 cells. The test walks all 168 and asserts each
  * one's answer, so an illegal transition that the table permits is a RED TEST and not a
  * gap nobody noticed.
+ *
+ * <p><strong>THE SIXTH ACTION IS {@code CORRECT}, ADDED BY TASK 9.9.</strong> The five
+ * review actions are the database's vocabulary — they are what a {@code case_reviews}
+ * row can say. A correction is stored in {@code case_corrections}, and it needed its own
+ * axis value because the two re-opening rules are keyed on different things: a
+ * {@code REQUEST_INFO} from a decided case is a PLATFORM ADMIN intervening (keyed on the
+ * case's state), and a {@code CORRECT} from a decided case is the case's own reviewer
+ * re-opening it (keyed on the CORRECTOR's queue). One value could not carry both,
+ * because the two give different answers for the same role and state.
  */
 class DecisionStateMachineTest {
 
@@ -51,7 +60,7 @@ class DecisionStateMachineTest {
     // ---------------------------------------------------------------------
 
     @Test
-    @DisplayName("every one of the 140 cells answers as the specification says")
+    @DisplayName("every one of the 168 cells answers as the specification says")
     void everyCellAnswersAsSpecified() {
 
         List<String> disagreements = new ArrayList<>();
@@ -104,7 +113,7 @@ class DecisionStateMachineTest {
         assertThat(visited)
                 .as("the size of the table's space — if this changes, the table grew a "
                         + "dimension and the exhaustive test must grow with it")
-                .isEqualTo(140);
+                .isEqualTo(168);
 
         assertThat(disagreements)
                 .as("the cells where the implementation and the specification disagree")
@@ -404,18 +413,27 @@ class DecisionStateMachineTest {
             // THERE IS NOTHING TO RE-OPEN. A case in a queue is being worked, and the
             // reviewer's way of expressing that is REQUEST_INFO, REFER or ESCALATE —
             // all of which leave the case where it is. The RE-OPENING move is for a
-            // case that has ALREADY been decided, and only the PLATFORM ADMIN has it
-            // (see the next test for why).
+            // case that has ALREADY been decided.
             //
-            // A REVIEWER'S OWN CORRECTION IS NOT A STATUS TRANSITION BY ITSELF: PRD §9.2
-            // rule 9 lets a reviewer correct their own decision, but a correction
-            // "re-enters the opposite role's queue" — it is the CORRECTION SERVICE
-            // (task 9.9) that asks this table for the target queue, because only the
-            // service knows WHICH case and WHOSE decision is being corrected. So the
-            // table's job is to say a reviewer MAY act, and the correction service's
-            // job is to say where the case goes.
+            // AND `CORRECT` IS NOT ONE OF THE ACTIONS THAT LEAVE THE CASE WHERE IT IS.
+            //
+            // The other five are acts a reviewer takes ON a case in their queue, and
+            // every one of them is legal there. `CORRECT` is different: it is the act of
+            // saying "the decision I already made was wrong", and a case in a queue has
+            // no decided outcome to correct — so the maker may not CORRECT from
+            // PENDING_MAKER, and the checker may not CORRECT from PENDING_CHECKER.
+            //
+            // That is the whole point of the CORRECT cells: they exist for ACCEPTED and
+            // REJECTED and for NOTHING ELSE. A table that allowed a correction from a
+            // queue would let a reviewer re-open a case that had not been decided, and
+            // the case would go back to a queue for a reason nobody could name.
             for (Role role : new Role[] {Role.MAKER, Role.CHECKER}) {
                 for (ReviewAction action : ReviewAction.values()) {
+                    if (action == ReviewAction.CORRECT) {
+                        // ASSERTED SEPARATELY, BELOW — the opposite expectation.
+                        continue;
+                    }
+
                     Status queue = role == Role.MAKER
                             ? Status.PENDING_MAKER
                             : Status.PENDING_CHECKER;
@@ -424,6 +442,87 @@ class DecisionStateMachineTest {
                             role, action, queue))
                             .as("%s / %s / %s", role, action, queue)
                             .isTrue();
+                }
+            }
+        }
+
+        @Test
+        @DisplayName("a reviewer may not CORRECT a case that has not been decided")
+        void aReviewerMayNotCorrectACaseInAQueue() {
+
+            // THE COMPLEMENT OF THE RULE ABOVE, ASSERTED ON ITS OWN.
+            //
+            // A correction reverses a DECISION. A case in a queue has no decision yet —
+            // the maker is still to approve it, the checker is still to reject it — so
+            // there is nothing to correct, and a correction that re-opened it would
+            // send the case back to a queue for a reason nobody could name.
+            //
+            // THE OTHER DIRECTION IS ALSO REFUSED: a case that ended without a decision
+            // — FAILED or ABANDONED — has no decision to correct either.
+            for (Role role : new Role[] {Role.MAKER, Role.CHECKER}) {
+                for (Status prior : Status.values()) {
+                    if (prior == Status.ACCEPTED || prior == Status.REJECTED) {
+                        continue;
+                    }
+
+                    assertThat(DecisionStateMachine.canTransition(
+                            role, ReviewAction.CORRECT, prior))
+                            .as("%s / CORRECT / %s", role, prior)
+                            .isFalse();
+                }
+            }
+        }
+
+        @Test
+        @DisplayName("a reviewer's CORRECT lands in the OPPOSITE queue — and only there")
+        void aReviewersCorrectLandsInTheOppositeQueue() {
+
+            // PRD §9.1's table, and the reason the CORRECT cells are keyed on the
+            // CORRECTOR rather than on the case's state.
+            //
+            //   a MAKER corrects   → the CHECKER queue
+            //   a CHECKER corrects → the MAKER queue
+            //
+            // And BOTH decided states give the SAME answer for a given corrector —
+            // because the target depends on who corrects, not on where the case is.
+            assertThat(DecisionStateMachine.resolve(
+                    Role.MAKER, ReviewAction.CORRECT, Status.ACCEPTED)
+                    .requireNextStatus())
+                    .isEqualTo(Status.PENDING_CHECKER);
+
+            assertThat(DecisionStateMachine.resolve(
+                    Role.MAKER, ReviewAction.CORRECT, Status.REJECTED)
+                    .requireNextStatus())
+                    .isEqualTo(Status.PENDING_CHECKER);
+
+            assertThat(DecisionStateMachine.resolve(
+                    Role.CHECKER, ReviewAction.CORRECT, Status.ACCEPTED)
+                    .requireNextStatus())
+                    .isEqualTo(Status.PENDING_MAKER);
+
+            assertThat(DecisionStateMachine.resolve(
+                    Role.CHECKER, ReviewAction.CORRECT, Status.REJECTED)
+                    .requireNextStatus())
+                    .isEqualTo(Status.PENDING_MAKER);
+
+            // AND THE TABLE AGREES WITH correctionTarget() ON EVERY ONE OF THEM.
+            //
+            // The two are computed independently — the table from the corrector's row,
+            // correctionTarget() from the corrector's queue — and the correction service
+            // checks that they agree. So if either one changed, the service would refuse
+            // the correction rather than move the case to the wrong queue.
+            for (ReviewerRole corrector : ReviewerRole.values()) {
+                DecisionStateMachine.Role staffRole = corrector
+                        == ReviewerRole.MAKER
+                                ? Role.MAKER
+                                : Role.CHECKER;
+
+                for (Status prior : new Status[] {Status.ACCEPTED, Status.REJECTED}) {
+                    assertThat(DecisionStateMachine.resolve(
+                            staffRole, ReviewAction.CORRECT, prior)
+                            .requireNextStatus())
+                            .as("%s / CORRECT / %s", staffRole, prior)
+                            .isEqualTo(DecisionStateMachine.correctionTarget(corrector));
                 }
             }
         }
@@ -593,6 +692,10 @@ class DecisionStateMachineTest {
                 Status.PENDING_MAKER, Status.PENDING_MAKER));
         maker.put(ReviewAction.ESCALATE, Map.of(
                 Status.PENDING_MAKER, Status.PENDING_MAKER));
+        // A MAKER'S CORRECTION GOES TO THE CHECKER QUEUE — for either decided state.
+        maker.put(ReviewAction.CORRECT, Map.of(
+                Status.ACCEPTED, Status.PENDING_CHECKER,
+                Status.REJECTED, Status.PENDING_CHECKER));
         expected.put(Role.MAKER, maker);
 
         // THE CHECKER.
@@ -607,6 +710,10 @@ class DecisionStateMachineTest {
                 Status.PENDING_CHECKER, Status.PENDING_CHECKER));
         checker.put(ReviewAction.ESCALATE, Map.of(
                 Status.PENDING_CHECKER, Status.PENDING_CHECKER));
+        // A CHECKER'S CORRECTION GOES TO THE MAKER QUEUE — for either decided state.
+        checker.put(ReviewAction.CORRECT, Map.of(
+                Status.ACCEPTED, Status.PENDING_MAKER,
+                Status.REJECTED, Status.PENDING_MAKER));
         expected.put(Role.CHECKER, checker);
 
         // THE TENANT ADMIN — the union of the maker's and the checker's.
@@ -626,6 +733,11 @@ class DecisionStateMachineTest {
         admin.put(ReviewAction.ESCALATE, Map.of(
                 Status.PENDING_MAKER, Status.PENDING_MAKER,
                 Status.PENDING_CHECKER, Status.PENDING_CHECKER));
+        // A TENANT ADMIN'S CORRECTION — for a deactivated user. The target is the
+        // SUBJECT's opposite queue, so the admin's own row carries the union.
+        admin.put(ReviewAction.CORRECT, Map.of(
+                Status.ACCEPTED, Status.PENDING_MAKER,
+                Status.REJECTED, Status.PENDING_CHECKER));
         expected.put(Role.TENANT_ADMIN, admin);
 
         // THE PLATFORM ADMIN — the union, plus the re-opening of a decided case.
@@ -654,6 +766,9 @@ class DecisionStateMachineTest {
         platform.put(ReviewAction.ESCALATE, Map.of(
                 Status.PENDING_MAKER, Status.PENDING_MAKER,
                 Status.PENDING_CHECKER, Status.PENDING_CHECKER,
+                Status.ACCEPTED, Status.PENDING_MAKER,
+                Status.REJECTED, Status.PENDING_CHECKER));
+        platform.put(ReviewAction.CORRECT, Map.of(
                 Status.ACCEPTED, Status.PENDING_MAKER,
                 Status.REJECTED, Status.PENDING_CHECKER));
         expected.put(Role.PLATFORM_ADMIN, platform);

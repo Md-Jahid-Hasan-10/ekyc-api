@@ -195,6 +195,89 @@ public final class WorkflowExceptions {
     }
 
     /**
+     * The decision being corrected is not on this case.
+     *
+     * <p><strong>THE CORRECTION NAMED SOMETHING THAT IS NOT THERE.</strong> A correction
+     * points at a review row. If that row is not on this case — because it never was, or
+     * because it belongs to another case — then there is nothing here to correct, and
+     * the refusal says so rather than naming a decision the caller cannot see.
+     *
+     * <p><strong>IT IS A CASE-LEVEL REFUSAL, NOT A TENANT-LEVEL ONE.</strong> The case
+     * exists and the caller may see it; it is the DECISION that is not here. So this is
+     * not {@link CaseNotFound}, and the two must not be collapsed — a caller that could
+     * tell "the decision is not on this case" from "the case is not yours" would learn
+     * about the other tenant's case.
+     */
+    public static class CorrectionTargetNotFound extends WorkflowException {
+
+        private static final long serialVersionUID = 1L;
+
+        public static final String MESSAGE =
+                "That decision is not part of this case, so there is nothing to correct.";
+
+        public CorrectionTargetNotFound() {
+            super(MESSAGE);
+        }
+    }
+
+    /**
+     * The act being corrected never decided anything.
+     *
+     * <p><strong>A {@code REQUEST_INFO}, A {@code REFER} AND AN {@code ESCALATE} ARE NOT
+     * DECISIONS.</strong> They are acts that leave the case where it is. Correcting one
+     * would re-open a case over an act that never produced an outcome — and the case
+     * would come back to a queue for a reason nobody could name.
+     *
+     * <p>The message names the action, because the caller knows which action they
+     * pointed at, and "that action was not a decision" is more useful than a generic
+     * refusal.
+     */
+    public static class NotADecision extends WorkflowException {
+
+        private static final long serialVersionUID = 1L;
+
+        private final String action;
+
+        public NotADecision(String action) {
+            super("A " + action + " is not a decision, so there is nothing to correct. "
+                    + "Only an approval or a rejection can be corrected.");
+            this.action = action;
+        }
+
+        /** The action that was pointed at. */
+        public String action() {
+            return action;
+        }
+    }
+
+    /**
+     * The caller may not correct this decision.
+     *
+     * <p><strong>PRD §9.2 RULE 9: "Only reviewers may correct their own decisions."</strong>
+     * The Tenant Admin's carve-out is for correcting ON BEHALF OF A DEACTIVATED USER — so
+     * the subject of the correction is somebody else, and their decision has to actually
+     * be on the case.
+     *
+     * <p><strong>AND THE ADMIN CANNOT USE THE CARVE-OUT ON THEMSELVES.</strong> The
+     * carve-out exists for a person who is no longer there. An admin correcting their own
+     * decision through it is the same act with a different shape, and the shape is what
+     * the audit trail reads — so the shape has to mean what it says.
+     */
+    public static class NotYourDecision extends WorkflowException {
+
+        private static final long serialVersionUID = 1L;
+
+        public static final String MESSAGE =
+                "You can only correct your own decision. A Tenant Admin may correct on "
+                        + "behalf of a deactivated user, and the correction is recorded "
+                        + "with the admin as the actor.";
+
+        public NotYourDecision() {
+            super(MESSAGE);
+        }
+    }
+
+    /**
      * A request that breaks a rule the platform enforces.
      *
      * <p>A thin wrapper over the gateway's own {@link UnprocessableEntityException}, so

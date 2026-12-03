@@ -963,7 +963,8 @@ class WorkflowModuleIT {
                 maker,
                 checker,
                 null,
-                Instant.now()));
+                Instant.now(),
+                1));
 
         assertThat(first)
                 .as("the first verdict is written")
@@ -991,7 +992,8 @@ class WorkflowModuleIT {
                 maker,
                 checker,
                 null,
-                Instant.now()));
+                Instant.now(),
+                1));
 
         assertThat(second)
                 .as("the second insert must return EMPTY rather than raise. A raise would "

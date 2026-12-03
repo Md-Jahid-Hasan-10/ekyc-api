@@ -107,13 +107,24 @@ public class VerdictService {
             KycApplication application = repository.findApplication(applicationId)
                     .orElseThrow(WorkflowExceptions.CaseNotFound::new);
 
-            // A CASE THAT HAS ALREADY BEEN DECIDED CANNOT BE DECIDED AGAIN.
+            // A CASE THAT HAS ALREADY BEEN DECIDED IN THIS ROUND CANNOT BE DECIDED AGAIN.
             //
-            // The unique constraint on application_id is the database's half of this rule.
-            // The check here is the code's half, and it exists so the refusal says
-            // something useful rather than surfacing a constraint violation.
+            // The unique constraint on (application_id, round) is the database's half of
+            // this rule. The check here is the code's half, and it exists so the refusal
+            // says something useful rather than surfacing a constraint violation.
+            //
+            // AND IT IS ROUND-AWARE, BECAUSE A CORRECTED CASE IS DECIDED TWICE.
+            //
+            // A case with no corrections is in round 1; a case that has been corrected
+            // once is in round 2, and its FIRST verdict is in round 1. So the rule is not
+            // "the case has a verdict" — it is "the case has a verdict IN THIS ROUND". A
+            // check that ignored the round would refuse the second verdict of a corrected
+            // case, and PRD §9.2 rule 6 says the previous verdict is superseded only when
+            // a NEW one is produced — which requires the new one to be writable.
+            int round = repository.countCorrections(applicationId) + 1;
+
             Optional<FinalVerdict> existing = repository.findVerdict(applicationId);
-            if (existing.isPresent()) {
+            if (existing.isPresent() && existing.get().round() == round) {
                 return new VerdictOutcome(Optional.empty(),
                         Optional.of(new WorkflowExceptions.IllegalTransition(
                                 application.status().value())));
@@ -448,6 +459,24 @@ public class VerdictService {
             // So the verdict does not move the case. It RECORDS the outcome that the
             // reviews on the case already produced, and it refuses a verdict that
             // disagrees with them.
+            //
+            // ------------------------------------------------------------------
+            // THE ROUND IS THE CASE'S CORRECTION COUNT, PLUS ONE.
+            //
+            // A case with no corrections is in round 1; a case that has been corrected
+            // once is in round 2. PRD §9.2 rule 6 says the previous verdict stays in
+            // history and is superseded only when a new one is produced — so the second
+            // verdict is a SECOND ROW in a later round, and the first row is never
+            // touched.
+            //
+            // The count is read from the correction rows rather than from a stored
+            // counter, because a counter that drifts from the rows it counts would put
+            // two verdicts in one round or skip a round, and either of those loses a
+            // decision from the history.
+            //
+            // The round was computed at the top of this method, by the same read, and it
+            // is computed ONCE — a round that could differ between the check and the
+            // insert would let two verdicts land in the same round.
             // ------------------------------------------------------------------
             Optional<UUID> verdictId = repository.insertVerdict(
                     clientId,
@@ -457,7 +486,8 @@ public class VerdictService {
                     makerId,
                     checkerId,
                     reasonCode,
-                    decided);
+                    decided,
+                    round);
 
             if (verdictId.isEmpty()) {
                 // THE UNIQUE CONSTRAINT REFUSED THE VERDICT — A CONCURRENT DECISION WON.
@@ -483,7 +513,8 @@ public class VerdictService {
                     makerId,
                     checkerId,
                     reasonCode,
-                    decided);
+                    decided,
+                    round);
 
             return new VerdictOutcome(Optional.of(recorded), Optional.empty());
         });

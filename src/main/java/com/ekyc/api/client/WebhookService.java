@@ -34,7 +34,8 @@ import org.springframework.stereotype.Service;
  * A typo in an event name would otherwise create an endpoint that is subscribed to
  * something that will never be published — and the tenant would discover it the first time
  * they expected to be told and were not. The known names are the platform's seventeen
- * topics, and the list is closed so that a name which does not exist cannot be stored.
+ * topics plus {@code verdict.corrected}, and the list is closed so that a name which does
+ * not exist cannot be stored.
  */
 @Service
 public class WebhookService {
@@ -44,12 +45,26 @@ public class WebhookService {
     /**
      * The platform's known event names.
      *
-     * <p><strong>THESE ARE THE SEVENTEEN TOPICS, AND THE LIST IS CLOSED.</strong> The names
-     * match {@code ekyc-platform-infra/kafka/03-kafka-topics.sh} exactly — the same names
-     * the outbox writes to and the dispatcher reads from. An endpoint subscribing to a name
-     * that is not here would never fire, and a subscription that never fires is the hardest
-     * kind of broken integration to diagnose: the endpoint is ACTIVE, the events list is
-     * non-empty, and nothing arrives.
+     * <p><strong>THE LIST IS CLOSED, AND IT IS THE LIST OF EVENT NAMES — NOT OF TOPICS.</strong>
+     * The first seventeen entries are the platform's seventeen Kafka topics, exactly as
+     * {@code ekyc-platform-infra/kafka/03-kafka-topics.sh} creates them. An endpoint
+     * subscribing to a name that is not here would never fire, and a subscription that never
+     * fires is the hardest kind of broken integration to diagnose: the endpoint is ACTIVE,
+     * the events list is non-empty, and nothing arrives.
+     *
+     * <p><strong>AND THE EIGHTEENT IS {@code verdict.corrected}, WHICH IS NOT A TOPIC.</strong>
+     * PRD §9.2 rule 7: "A distinct VERDICT_CORRECTED webhook event type is emitted, so the
+     * bank can distinguish a first verdict from a correction." The bank subscribes to an
+     * EVENT TYPE, and the dispatcher matches on the outbox row's {@code event_type} column —
+     * so the correction is its own name even though it travels on the workflow domain's
+     * topic.
+     *
+     * <p><strong>WHY IT IS NOT {@code workflow.verdict_final}.</strong> Because a bank that
+     * subscribes to the verdict topic wants to hear about a verdict, and the correction
+     * REVERSES one. Subscribing to the topic would put a correction and a first verdict
+     * into the same subscription, and the bank would have to look inside the payload to
+     * tell them apart — which is exactly what rule 7 says must not be necessary. A bank
+     * that wants both subscribes to both names.
      *
      * <p>The list is kept here rather than derived, because the topics are created by a
      * shell script in the infra repo and read at runtime by the API. Reading the broker's
@@ -74,7 +89,8 @@ public class WebhookService {
             "session.submitted",
             "session.abandoned",
             "workflow.application_created",
-            "workflow.verdict_final");
+            "workflow.verdict_final",
+            "verdict.corrected");
 
     /**
      * How many bytes of secret material are generated.

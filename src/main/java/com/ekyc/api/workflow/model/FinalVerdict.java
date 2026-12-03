@@ -15,8 +15,15 @@ import com.ekyc.contracts.domain.ReasonCode;
  * rows, which is the failure the rule exists to prevent. The database's half of the rule
  * is the constraint below; the code's half is the whole rule.
  *
- * <p><strong>ONE VERDICT PER CASE.</strong> A case that could hold two verdicts would have
- * two outcomes, and "the outcome" would depend on the query plan.
+ * <p><strong>ONE VERDICT PER CASE PER ROUND.</strong> A case that could hold two verdicts
+ * in the same round would have two outcomes, and "the outcome" would depend on the query
+ * plan. But a case that has been CORRECTED is decided more than once, and PRD §9.2 rule 6
+ * says the previous verdict stays in history — so the uniqueness is per ROUND, not per case.
+ *
+ * <p><strong>THE ROUND IS WHICH REVIEW ROUND THE VERDICT BELONGS TO.</strong> Round 1 is
+ * the original review; round 2 is the review after the first correction. A case with two
+ * verdicts has one current verdict (the highest round) and one superseded one, and
+ * {@link #round()} is what tells them apart.
  *
  * @param id             the verdict's identifier
  * @param clientId       the tenant
@@ -27,6 +34,7 @@ import com.ekyc.contracts.domain.ReasonCode;
  * @param checkerId      who checked it — null for a single-reviewer or automated decision
  * @param reasonCode     the reason code, for the BANK
  * @param decidedAt      when the decision was made
+ * @param round          which review round produced it — 1 for the first
  */
 public record FinalVerdict(
         UUID id,
@@ -37,7 +45,8 @@ public record FinalVerdict(
         UUID makerId,
         UUID checkerId,
         ReasonCode reasonCode,
-        Instant decidedAt) {
+        Instant decidedAt,
+        int round) {
 
     /**
      * Whether the verdict was produced by two distinct people.

@@ -200,11 +200,30 @@ public class ReviewService {
         // The rule applies when the case's review model requires two distinct people. A
         // single-level case does not need two people, so one reviewer may act on it — and
         // may act on it once, because a case has one verdict.
+        //
+        // AND IT CHECKS THE REVIEWS *AND* THE CORRECTIONS, BECAUSE A CORRECTION IS AN
+        // ACT TOO.
+        //
+        // PRD §9.2 rule 2: "The corrector cannot be the sole approver of their own
+        // correction." That rule is enforced HERE, and it can only be enforced here if
+        // the check knows about corrections — because the check is "has this person
+        // already acted on this case", and a correction is an act on this case.
+        //
+        // WITHOUT THE CORRECTION HALF, THE RULE WOULD BE DEAD. A checker rejects a case,
+        // then corrects their own rejection; the case re-enters the MAKER queue; the same
+        // checker then acts in the maker queue and approves it. The maker review and the
+        // checker review are two rows by two people, so the verdict's own check is
+        // satisfied — and the correction that made it possible sits in a different table
+        // that nobody read. That is exactly the route by which a segregation control
+        // would be defeated, and it is the route PRD §9.2 rule 2 names.
         if (requiresFourEyes(application.reviewModel())) {
             List<CaseReview> alreadyMade =
                     repository.findReviewsBy(applicationId, reviewerId);
 
-            if (!alreadyMade.isEmpty()) {
+            List<com.ekyc.api.workflow.model.CaseCorrection> correctionsMade =
+                    repository.findCorrectionsByActor(applicationId, reviewerId);
+
+            if (!alreadyMade.isEmpty() || !correctionsMade.isEmpty()) {
                 // THE SAME PERSON ALREADY ACTED ON THIS CASE.
                 //
                 // This is the failure the four-eyes rule exists to prevent, and it is a

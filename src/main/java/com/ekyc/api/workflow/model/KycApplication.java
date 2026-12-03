@@ -210,6 +210,30 @@ public record KycApplication(
      * <p>A review is an ACTION; the verdict is the OUTCOME. A case where the maker approved
      * and the checker rejected is a real and important state — the verdict is REJECTED, and
      * the two review rows explain why. That is why they are two tables.
+     *
+     * <p><strong>{@code CORRECT} IS NOT ONE OF THE FIVE ACTIONS THE
+     * {@code case_reviews} TABLE ADMITS.</strong> The table's CHECK constraint allows
+     * {@code APPROVE}, {@code REJECT}, {@code REFER}, {@code REQUEST_INFO} and
+     * {@code ESCALATE} — and a correction is stored in {@code case_corrections}, not in
+     * {@code case_reviews}. So {@code CORRECT} is on this enum because the TRANSITION
+     * TABLE needs it, and the transition table is the authority on what may happen to a
+     * case; it is not here because a review row can say it.
+     *
+     * <p><strong>WHY IT IS A SIXTH VALUE AND NOT A REUSE OF {@code REQUEST_INFO}.</strong>
+     * The two are different rules, and they are keyed on different things:
+     *
+     * <ul>
+     *   <li>{@code REQUEST_INFO} from a DECIDED case means a PLATFORM ADMIN is
+     *       intervening — and its target is keyed on the CASE'S STATE, because the admin
+     *       is not acting in either queue.</li>
+     *   <li>{@code CORRECT} from a DECIDED case means the case's own reviewer is saying
+     *       their decision was wrong — and its target is keyed on the CORRECTOR'S QUEUE,
+     *       because PRD §9.1 says the case returns to the OPPOSITE queue.</li>
+     * </ul>
+     *
+     * <p>One value could not carry both, because the two have different answers for the
+     * same (role, state) pair — and a table cell that answered differently depending on
+     * which mechanism arrived would be a table that could not be read.
      */
     public enum ReviewAction {
 
@@ -217,7 +241,15 @@ public record KycApplication(
         REJECT("REJECT"),
         REFER("REFER"),
         REQUEST_INFO("REQUEST_INFO"),
-        ESCALATE("ESCALATE");
+        ESCALATE("ESCALATE"),
+
+        /**
+         * The reviewer corrects their own decision.
+         *
+         * <p>It re-opens a decided case into the OPPOSITE queue, and it never sets a
+         * verdict. PRD §9.2 rule 1.
+         */
+        CORRECT("CORRECT");
 
         private final String value;
 

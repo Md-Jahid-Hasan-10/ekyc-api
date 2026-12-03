@@ -1,0 +1,131 @@
+-- =====================================================================
+--  db/migration/shared/V5__grant_workflow_outbox.sql  —  task 9.9
+--
+--  THE WORKFLOW MODULE'S RIGHT TO WRITE ONE EVENT.
+--
+--  PRD §9.2 rule 7: "A distinct VERDICT_CORRECTED webhook event type is
+--  emitted, so the bank can distinguish a first verdict from a correction."
+--
+--  -------------------------------------------------------------------
+--  WHY THIS GRANT IS IN THE SHARED SCHEMA AND NOT THE WORKFLOW ONE
+--
+--  Because the shared schema OWNS the outbox, and the house rule is that
+--  a table and the privileges on it are changed by the migration that
+--  owns the table — decision D43, "RLS policies live in the owning
+--  migration". A grant that lives in the workflow's migrations is a
+--  grant made BY a schema on a table it does not own, and it has two
+--  bad properties:
+--
+--    * it makes the workflow schema's migrations DEPEND on the shared
+--      schema's tables existing. The API migrates `workflow` BEFORE
+--      `shared` (see FlywayFactory.ApiMigrationRunner — the order is
+--      auth, client, session, workflow, shared), so a workflow
+--      migration that grants on `shared.outbox` would FAIL on a fresh
+--      database with `relation "shared.outbox" does not exist`.
+--
+--    * it puts the reasoning for a cross-schema privilege in the
+--      wrong file. The reader who wants to know "what can this role
+--      reach in `shared`?" would have to look in a schema that does not
+--      own it.
+--
+--  Here, the shared schema grants on its own table, and the ordering
+--  works in our favour rather than against us: `shared` migrates AFTER
+--  `workflow`, so by the time this migration runs, both
+--  `shared.outbox` and the `ekyc_workflow_app` role exist.
+--
+--  -------------------------------------------------------------------
+--  WHY THE GRANT IS A GRANT AND NOT A NEW EVENT MECHANISM
+--
+--  The platform already HAS an event mechanism, and it is the outbox:
+--  `shared.outbox` holds a row per event, the worker's poller (task 5.3)
+--  publishes the rows to Kafka, and the webhook module (task 9.10)
+--  delivers them to the bank. Building a second mechanism for the
+--  correction event would leave two paths by which events reach Kafka,
+--  and only one of them would have the outbox's guarantee.
+--
+--  So the correction event is an OUTBOX ROW, like every other event.
+--
+--  -------------------------------------------------------------------
+--  WHY THE GRANT IS HERE AND NOT IN THE INFRA INIT SCRIPT
+--
+--  Because `shared.outbox` is created by the API's own
+--  `shared/V1__create_outbox.sql` (task 5.4), in the API's Flyway
+--  instance. A GRANT in init/ would have to run before the table
+--  exists, and would fail — or would have to tolerate a missing table,
+--  which would leave the workflow module unable to write the event and
+--  every correction failing at runtime instead. See the worker's
+--  `audit/V3__grant_audit_projection.sql` for the same reasoning.
+--
+--  -------------------------------------------------------------------
+--  WHY THE WORKFLOW ROLE GETS A CROSS-SCHEMA GRANT AT ALL
+--
+--  The platform's rule is one role per schema, and the "no cross-schema
+--  queries" rule is enforced by Postgres through schema-level USAGE
+--  grants. The workflow role holds USAGE on `workflow` and NOTHING else.
+--
+--  This grant is the sanctioned exception, and it is the SECOND one in the
+--  platform — the first is the worker's `ekyc_audit_consumer`, which
+--  holds USAGE on `workflow` for exactly one table
+--  (`workflow.audit_projection`) and nothing else.
+--
+--  The exception is needed because of ATOMICITY, and the reasoning is
+--  worth stating plainly, because the alternative looks reasonable and is
+--  wrong:
+--
+--  The correction's transaction runs on the WORKFLOW pool. The outbox lives
+--  in the SHARED schema, on a DIFFERENT pool. Writing the outbox row from
+--  the shared pool would be a DUAL WRITE across two transactions — the
+--  exact dual-write problem the outbox pattern exists to solve:
+--
+--    * the correction commits and the outbox row does not  -> the bank is
+--      never told its first verdict was wrong, and nothing anywhere
+--      records that the correction happened;
+--    * the outbox row commits and the correction does not  -> the bank is
+--      told about a correction that never happened.
+--
+--  Writing the row on the WORKFLOW pool, inside the correction's own
+--  transaction, is what makes the guarantee hold: the row commits with
+--  the correction or not at all. That is the whole point of the outbox.
+--
+--  -------------------------------------------------------------------
+--  WHY THE GRANT IS AS NARROW AS IT IS
+--
+--    ekyc_workflow_app   workflow + shared
+--                        SELECT, INSERT, UPDATE (workflow tables)
+--                        INSERT (shared.outbox)        <-- THIS GRANT
+--
+--  INSERT and nothing else:
+--
+--    * no SELECT — the workflow module writes events, it never reads the
+--      outbox back. A role that could read every tenant's outbox rows
+--      could read every event the platform has ever emitted.
+--    * no UPDATE, no DELETE — an outbox row that can be edited or erased
+--      is not an audit trail. The publisher (a different role) is what
+--      stamps `published_at`.
+--    * no rights on any OTHER table in `shared` — not `consumer_dedup`,
+--      not `security_events`. The grant names one table.
+--
+--  -------------------------------------------------------------------
+--  WHY `shared.outbox`'s OWN POLICY IS SATISFIED BY THE WRITE
+--
+--  `shared.outbox` carries row-level security with the same policy every
+--  tenant-scoped table has:
+--
+--      USING (client_id = NULLIF(current_setting('app.client_id', true), '')::uuid)
+--
+--  The correction runs inside `WorkflowTenantScope`, which applies
+--  `set_config('app.client_id', ?, true)` — transaction-scoped — before
+--  the work runs. So the outbox insert carries the same tenant as the
+--  correction it belongs to, and the policy's WITH CHECK accepts it.
+--
+--  AND THE FAIL-CLOSED DIRECTION HOLDS. An insert with no tenant context
+--  matches no policy and is REFUSED by the database. So an event row can
+--  never be written for a tenant the correction was not made for.
+-- =====================================================================
+
+-- The schema-level privilege. The workflow role needs USAGE on `shared` to
+-- resolve `shared.outbox`'s name at all.
+GRANT USAGE ON SCHEMA shared TO ekyc_workflow_app;
+
+-- The table-level privilege. INSERT and nothing else.
+GRANT INSERT ON shared.outbox TO ekyc_workflow_app;

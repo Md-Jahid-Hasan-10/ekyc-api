@@ -2,6 +2,7 @@ package com.ekyc.api.workflow;
 
 import com.ekyc.api.workflow.model.CaseAuditEvent;
 import com.ekyc.api.workflow.model.CaseComment;
+import com.ekyc.api.workflow.model.CaseCorrection;
 import com.ekyc.api.workflow.model.CaseLock;
 import com.ekyc.api.workflow.model.CaseReview;
 import com.ekyc.api.workflow.model.CaseStatusTransition;
@@ -175,20 +176,43 @@ public class WorkflowRepository {
     private static final String INSERT_VERDICT_SQL = """
             INSERT INTO workflow.final_verdicts
                 (client_id, application_id, verdict, decision_source, maker_id, checker_id,
-                 reason_code, decided_at, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, now())
-            ON CONFLICT (application_id) DO NOTHING
+                 reason_code, decided_at, round, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, now())
+            ON CONFLICT (application_id, round) DO NOTHING
             RETURNING id
             """;
 
     /**
-     * The read of a case's verdict.
+     * The read of a case's CURRENT verdict.
+     *
+     * <p><strong>THE HIGHEST ROUND WINS, AND THE ORDER IS BY ROUND RATHER THAN BY
+     * TIME.</strong> Two review rounds can be decided within the same millisecond, and
+     * {@code decided_at} has no tie-break — so ordering by it would make "the current
+     * verdict" depend on which row the planner happened to return first. The round is an
+     * integer that counts, and it cannot tie.
      */
     private static final String FIND_VERDICT_SQL = """
             SELECT id, client_id, application_id, verdict, decision_source, maker_id,
-                   checker_id, reason_code, decided_at
+                   checker_id, reason_code, decided_at, round
             FROM workflow.final_verdicts
             WHERE application_id = ?
+            ORDER BY round DESC
+            LIMIT 1
+            """;
+
+    /**
+     * The read of a case's WHOLE verdict history, oldest round first.
+     *
+     * <p><strong>THIS IS RULE 6's READ.</strong> "The previous final verdict stays in
+     * history" — so the history has to be readable, and it is what the bank sees when it
+     * asks what happened to a case that was corrected.
+     */
+    private static final String FIND_VERDICT_HISTORY_SQL = """
+            SELECT id, client_id, application_id, verdict, decision_source, maker_id,
+                   checker_id, reason_code, decided_at, round
+            FROM workflow.final_verdicts
+            WHERE application_id = ?
+            ORDER BY round ASC
             """;
 
     /**
@@ -332,6 +356,80 @@ public class WorkflowRepository {
             ORDER BY sequence_number ASC
             """;
 
+    // -------------------------------------------------------------------------
+    //  Corrections
+    // -------------------------------------------------------------------------
+
+    /**
+     * The insert of a correction.
+     *
+     * <p><strong>THE CONFLICT IS HANDLED IN THE STATEMENT.</strong> A constraint violation
+     * ABORTS the transaction in PostgreSQL, so an insert that raced and lost would take the
+     * whole transaction down with it and the loser would surface as a server error rather
+     * than as a refusal. {@code ON CONFLICT DO NOTHING} makes the loser return no rows
+     * instead, so the transaction stays usable.
+     *
+     * <p><strong>AND THE CONFLICT TARGET IS THE CORRECTED DECISION.</strong> Two
+     * corrections of the SAME decision are a double correction — the second one has
+     * nothing to correct, because the first already re-opened the case. So the unique
+     * constraint is on {@code (application_id, corrected_decision_id)}: one correction per
+     * decision.
+     */
+    private static final String INSERT_CORRECTION_SQL = """
+            INSERT INTO workflow.case_corrections
+                (client_id, application_id, corrected_decision_id, actor_id, on_behalf_of,
+                 role, corrected_role, reason_code, comment, from_status, to_status,
+                 corrected_at, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, now())
+            ON CONFLICT (application_id, corrected_decision_id) DO NOTHING
+            RETURNING id
+            """;
+
+    /**
+     * The read of a case's corrections, oldest first.
+     */
+    private static final String FIND_CORRECTIONS_SQL = """
+            SELECT id, client_id, application_id, corrected_decision_id, actor_id,
+                   on_behalf_of, role, corrected_role, reason_code, comment,
+                   from_status, to_status, corrected_at
+            FROM workflow.case_corrections
+            WHERE application_id = ?
+            ORDER BY corrected_at ASC, created_at ASC
+            """;
+
+    /**
+     * The read of a case's corrections BY A GIVEN ACTOR.
+     *
+     * <p><strong>THIS IS THE FOUR-EYES CHECK'S CORRECTION HALF.</strong> PRD §9.2 rule 2
+     * says the corrector cannot be the sole approver of their own correction. The check
+     * that enforces it reads "has this person already acted on this case", and a
+     * correction IS an act — so the check has to read the corrections as well as the
+     * reviews. This statement is that read.
+     */
+    private static final String FIND_CORRECTIONS_BY_ACTOR_SQL = """
+            SELECT id, client_id, application_id, corrected_decision_id, actor_id,
+                   on_behalf_of, role, corrected_role, reason_code, comment,
+                   from_status, to_status, corrected_at
+            FROM workflow.case_corrections
+            WHERE application_id = ? AND actor_id = ?
+            ORDER BY corrected_at ASC, created_at ASC
+            """;
+
+    /**
+     * The count of a case's corrections — the NEXT review round.
+     *
+     * <p><strong>THE ROUND IS THE NUMBER OF CORRECTIONS, PLUS ONE.</strong> A case with no
+     * corrections is in round 1; a case with one correction is in round 2. So the next
+     * round is {@code count + 1}, and it is computed from the COUNT rather than from a
+     * stored counter — a counter that could drift from the rows it counts is a second
+     * source of truth, and the second source of truth is where the bug lives.
+     */
+    private static final String COUNT_CORRECTIONS_SQL = """
+            SELECT count(*)
+            FROM workflow.case_corrections
+            WHERE application_id = ?
+            """;
+
     private final JdbcTemplate workflowJdbcTemplate;
 
     /**
@@ -387,7 +485,8 @@ public class WorkflowRepository {
                     resultSet.getObject("maker_id", UUID.class),
                     resultSet.getObject("checker_id", UUID.class),
                     ReasonCode.fromCode(resultSet.getString("reason_code")),
-                    resultSet.getTimestamp("decided_at").toInstant());
+                    resultSet.getTimestamp("decided_at").toInstant(),
+                    resultSet.getInt("round"));
 
     /**
      * The transition mapper — NAMED.
@@ -405,6 +504,31 @@ public class WorkflowRepository {
                             ? null : KycApplication.ReviewerRole.fromValue(resultSet.getString("actor_role")),
                     ReasonCode.fromCode(resultSet.getString("reason_code")),
                     resultSet.getTimestamp("created_at").toInstant());
+
+    /**
+     * The correction mapper — NAMED.
+     *
+     * <p>The reason code is read with the contracts' own {@code fromCode}, which returns
+     * null for an absent code — but a correction's reason code is NOT NULL, so the null
+     * branch is unreachable here. It is read the same way anyway, because a mapper that
+     * reads a column two different ways in two mappers is a mapper that will read it two
+     * different ways one day.
+     */
+    private final RowMapper<CaseCorrection> correctionMapper = (resultSet, rowNumber) ->
+            new CaseCorrection(
+                    resultSet.getObject("id", UUID.class),
+                    resultSet.getObject("client_id", UUID.class),
+                    resultSet.getObject("application_id", UUID.class),
+                    resultSet.getObject("corrected_decision_id", UUID.class),
+                    resultSet.getObject("actor_id", UUID.class),
+                    resultSet.getObject("on_behalf_of", UUID.class),
+                    KycApplication.ReviewerRole.fromValue(resultSet.getString("role")),
+                    KycApplication.ReviewerRole.fromValue(resultSet.getString("corrected_role")),
+                    ReasonCode.fromCode(resultSet.getString("reason_code")),
+                    resultSet.getString("comment"),
+                    KycApplication.Status.fromValue(resultSet.getString("from_status")),
+                    KycApplication.Status.fromValue(resultSet.getString("to_status")),
+                    resultSet.getTimestamp("corrected_at").toInstant());
 
     /**
      * The lock mapper — NAMED.
@@ -649,6 +773,12 @@ public class WorkflowRepository {
     /**
      * Records the outcome of a case's review.
      *
+     * <p><strong>THE ROUND IS STATED BY THE CALLER, AND THE CALLER GETS IT FROM THE
+     * CORRECTION COUNT.</strong> A case with no corrections is in round 1; a case with one
+     * correction is in round 2. The repository does not compute it, because the count is
+     * a fact about the case's corrections and the caller is the one that has just written
+     * them — so the caller knows the round and the repository does not.
+     *
      * @param clientId       the tenant
      * @param applicationId  the case
      * @param verdict        APPROVE or REJECT
@@ -657,7 +787,9 @@ public class WorkflowRepository {
      * @param checkerId      the checker, or null
      * @param reasonCode     the reason code, or null
      * @param decidedAt      when the decision was made
-     * @return the new verdict's identifier, or empty if the case already has one
+     * @param round          which review round produced this verdict — 1 for the first
+     * @return the new verdict's identifier, or empty if the case already has one in this
+     *         round
      */
     public Optional<UUID> insertVerdict(UUID clientId,
             UUID applicationId,
@@ -666,7 +798,8 @@ public class WorkflowRepository {
             UUID makerId,
             UUID checkerId,
             ReasonCode reasonCode,
-            Instant decidedAt) {
+            Instant decidedAt,
+            int round) {
         List<UUID> inserted = workflowJdbcTemplate.query(INSERT_VERDICT_SQL,
                 (resultSet, rowNumber) -> resultSet.getObject("id", UUID.class),
                 clientId,
@@ -676,7 +809,8 @@ public class WorkflowRepository {
                 makerId,
                 checkerId,
                 reasonCode == null ? null : reasonCode.code(),
-                Timestamp.from(decidedAt));
+                Timestamp.from(decidedAt),
+                round);
 
         return inserted.isEmpty() ? Optional.empty() : Optional.of(inserted.get(0));
     }
@@ -691,6 +825,122 @@ public class WorkflowRepository {
         List<FinalVerdict> found =
                 workflowJdbcTemplate.query(FIND_VERDICT_SQL, verdictMapper, applicationId);
         return found.isEmpty() ? Optional.empty() : Optional.of(found.get(0));
+    }
+
+    /**
+     * Reads a case's WHOLE verdict history, oldest round first.
+     *
+     * <p><strong>THIS IS RULE 6's READ: "The previous final verdict stays in
+     * history".</strong> A corrected case has more than one verdict, and the bank has to
+     * be able to see that the first one existed — otherwise the trail shows an approval
+     * with no sign that a rejection came before it, and the bank's own reporting is
+     * wrong.
+     *
+     * @param applicationId the case
+     * @return the verdicts, oldest round first
+     */
+    public List<FinalVerdict> findVerdictHistory(UUID applicationId) {
+        return workflowJdbcTemplate.query(FIND_VERDICT_HISTORY_SQL, verdictMapper,
+                applicationId);
+    }
+
+    // -------------------------------------------------------------------------
+    //  Corrections
+    // -------------------------------------------------------------------------
+
+    /**
+     * Records a correction.
+     *
+     * @param clientId            the tenant
+     * @param applicationId       the case
+     * @param correctedDecisionId the review row being corrected
+     * @param actorId             who performed the act
+     * @param onBehalfOf          whose decision is being corrected, or null
+     * @param role                the queue the actor acted in
+     * @param correctedRole       the queue the corrected decision was made in
+     * @param reasonCode          why the correction was made
+     * @param comment             the reviewer's explanation, or null
+     * @param fromStatus          the case's status before the correction
+     * @param toStatus            the case's status after the correction
+     * @param correctedAt         when the correction was made
+     * @return the new correction's identifier, or empty if the decision was already
+     *         corrected
+     */
+    public Optional<UUID> insertCorrection(UUID clientId,
+            UUID applicationId,
+            UUID correctedDecisionId,
+            UUID actorId,
+            UUID onBehalfOf,
+            KycApplication.ReviewerRole role,
+            KycApplication.ReviewerRole correctedRole,
+            ReasonCode reasonCode,
+            String comment,
+            KycApplication.Status fromStatus,
+            KycApplication.Status toStatus,
+            Instant correctedAt) {
+        List<UUID> inserted = workflowJdbcTemplate.query(INSERT_CORRECTION_SQL,
+                (resultSet, rowNumber) -> resultSet.getObject("id", UUID.class),
+                clientId,
+                applicationId,
+                correctedDecisionId,
+                actorId,
+                onBehalfOf,
+                role.value(),
+                correctedRole.value(),
+                reasonCode.code(),
+                comment,
+                fromStatus.value(),
+                toStatus.value(),
+                Timestamp.from(correctedAt));
+
+        return inserted.isEmpty() ? Optional.empty() : Optional.of(inserted.get(0));
+    }
+
+    /**
+     * Reads a case's corrections, oldest first.
+     *
+     * @param applicationId the case
+     * @return the corrections, in the order they happened
+     */
+    public List<CaseCorrection> findCorrections(UUID applicationId) {
+        return workflowJdbcTemplate.query(FIND_CORRECTIONS_SQL, correctionMapper,
+                applicationId);
+    }
+
+    /**
+     * Reads a case's corrections made BY a given actor.
+     *
+     * <p><strong>THIS IS THE FOUR-EYES CHECK'S CORRECTION HALF, AND IT IS A SEPARATE
+     * READ.</strong> The check asks "has this person already acted on this case", and a
+     * correction is an act. So the check reads the corrections as well as the reviews —
+     * and if it read only the reviews, a checker who corrected their own rejection could
+     * then act in the maker queue and approve the case alone, which is exactly the route
+     * by which PRD §9.2 rule 2 says a segregation control would be defeated.
+     *
+     * @param applicationId the case
+     * @param actorId       the actor
+     * @return the corrections they made, in the order they happened
+     */
+    public List<CaseCorrection> findCorrectionsByActor(UUID applicationId, UUID actorId) {
+        return workflowJdbcTemplate.query(FIND_CORRECTIONS_BY_ACTOR_SQL, correctionMapper,
+                applicationId, actorId);
+    }
+
+    /**
+     * Counts a case's corrections — which is what makes the NEXT review round.
+     *
+     * <p><strong>THE COUNT IS THE SOURCE OF THE ROUND, NOT A STORED COUNTER.</strong> A
+     * counter column could drift from the rows it counts, and a drift here would put two
+     * verdicts in the same round or skip a round — either of which loses a decision from
+     * the history. So the round is computed from the rows themselves.
+     *
+     * @param applicationId the case
+     * @return how many corrections the case has
+     */
+    public int countCorrections(UUID applicationId) {
+        Integer count = workflowJdbcTemplate.queryForObject(COUNT_CORRECTIONS_SQL,
+                Integer.class, applicationId);
+        return count == null ? 0 : count;
     }
 
     // -------------------------------------------------------------------------

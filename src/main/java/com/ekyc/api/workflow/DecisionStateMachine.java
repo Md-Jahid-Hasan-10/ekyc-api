@@ -391,26 +391,36 @@ public final class DecisionStateMachine {
         // PRD §9.2 rule 9: "Only reviewers may correct their own decisions."
         // So a maker who has acted and wants that act revisited re-opens
         // the case — and PRD §9.1 says a maker's correction goes to the
-        // CHECKER queue. The table cannot know that the maker is correcting
-        // their OWN decision (that needs the history), so the cell says
-        // what it can: a maker may re-open a decided case, and the target
-        // is the checker queue.
+        // CHECKER queue.
         //
-        // But a maker correcting their own APPROVAL, where the checker has
-        // since REJECTED, sends the case back to the checker queue — where
-        // the checker who rejected it still is. PRD §9.2 rule 8 calls this
-        // out: "Each correction re-enters the opposite role's queue, so
-        // there is no unbounded flip-flopping between two people." The
-        // table cannot express WHICH queue the case re-enters for each of
-        // the two decided states, because that is correctionTarget()'s
-        // job and it depends on the corrector rather than on the state.
+        // AND THE TARGET IS THE SAME FOR BOTH DECIDED STATES, WHICH IS THE POINT.
         //
-        // So the maker's re-opening cells are listed for both decided
-        // states, and the CORRECTION SERVICE (task 9.9) is what asks
-        // correctionTarget() for the actual queue. What the table
-        // guarantees is the important half: a maker MAY re-open a decided
-        // case, and may not re-open one that is still in a queue (there is
-        // nothing to re-open).
+        // PRD §9.1's table is keyed on WHO CORRECTS, not on where the case is:
+        //
+        //   Checker corrects a rejection  → the MAKER queue
+        //   Maker corrects an approval    → the CHECKER queue
+        //
+        // So a maker's correction always goes to the CHECKER queue — whether the case
+        // was ACCEPTED or REJECTED. The case's state does not decide it; the
+        // corrector's queue does. And that is exactly why the two decided states
+        // share ONE target here: they are two cells with the SAME answer, because
+        // the answer depends on the row (the maker), not on the column (the state).
+        //
+        // THAT IS WHAT MAKES THE CORRECTION KEYED ON THE CORRECTOR RATHER THAN ON
+        // THE CASE. `correctionTarget()` computes the same answer independently —
+        // from the corrector's queue — and the correction service checks that the
+        // two agree, so neither one can drift without the other noticing.
+        //
+        // And PRD §9.2 rule 8 calls the reason out: "Each correction re-enters the
+        // opposite role's queue, so there is no unbounded flip-flopping between two
+        // people." A maker's correction never returns the case to the maker — and
+        // the four-eyes check (in ReviewService) refuses the maker who corrected
+        // from acting on the case again, so the case cannot be decided by the
+        // person whose judgement was just overturned.
+        //
+        // THE MAKER MAY NOT CORRECT A CASE THAT IS STILL IN A QUEUE. There is
+        // nothing to re-open: the case has no decided outcome yet, so there is no
+        // decision to correct. Only ACCEPTED and REJECTED have cells.
         // ----------------------------------------------------------------
         Map<ReviewAction, Map<Status, Status>> maker = new EnumMap<>(ReviewAction.class);
         maker.put(ReviewAction.APPROVE, Map.of(
@@ -423,6 +433,13 @@ public final class DecisionStateMachine {
                 Status.PENDING_MAKER, Status.PENDING_MAKER));
         maker.put(ReviewAction.ESCALATE, Map.of(
                 Status.PENDING_MAKER, Status.PENDING_MAKER));
+        // A MAKER'S CORRECTION GOES TO THE CHECKER QUEUE — for either decided state.
+        //
+        // See the note above: the target is keyed on the CORRECTOR, so both decided
+        // states share one answer.
+        maker.put(ReviewAction.CORRECT, Map.of(
+                Status.ACCEPTED, Status.PENDING_CHECKER,
+                Status.REJECTED, Status.PENDING_CHECKER));
         table.put(Role.MAKER, maker);
 
         // ----------------------------------------------------------------
@@ -461,6 +478,14 @@ public final class DecisionStateMachine {
                 Status.PENDING_CHECKER, Status.PENDING_CHECKER));
         checker.put(ReviewAction.ESCALATE, Map.of(
                 Status.PENDING_CHECKER, Status.PENDING_CHECKER));
+        // A CHECKER'S CORRECTION GOES TO THE MAKER QUEUE — for either decided state.
+        //
+        // PRD §9.1: "Checker corrects a rejection → the case returns to the MAKER
+        // queue." And the target is keyed on the CORRECTOR, so the case's state does
+        // not change the answer.
+        checker.put(ReviewAction.CORRECT, Map.of(
+                Status.ACCEPTED, Status.PENDING_MAKER,
+                Status.REJECTED, Status.PENDING_MAKER));
         table.put(Role.CHECKER, checker);
 
         // ----------------------------------------------------------------
@@ -514,6 +539,32 @@ public final class DecisionStateMachine {
         admin.put(ReviewAction.ESCALATE, Map.of(
                 Status.PENDING_MAKER, Status.PENDING_MAKER,
                 Status.PENDING_CHECKER, Status.PENDING_CHECKER));
+        // A TENANT ADMIN'S CORRECTION — for a DEACTIVATED USER.
+        //
+        // PRD §9.2 rule 9: "A Tenant Admin may correct on behalf of a deactivated
+        // user (leave, attrition), always audited with the admin as the actor."
+        //
+        // AND THE TARGET IS THE SUBJECT'S QUEUE, NOT THE ADMIN'S. The decision being
+        // corrected was made in the DEACTIVATED USER's queue, and PRD §9.1 says the case
+        // returns to the OPPOSITE queue FROM THAT ONE. The admin is standing in for a
+        // person, not for their queue.
+        //
+        // So the table cannot answer this from the admin's row alone — and the
+        // correction service does not ask it from the admin's row. It asks the table
+        // about the SUBJECT's role, which is the MAKER's or the CHECKER's row, and
+        // that row's CORRECT cell carries the subject's opposite queue.
+        //
+        // The cells below are therefore the union: an admin may re-open a decided case,
+        // and the case lands in whichever queue is opposite to the SUBJECT's. They
+        // exist so that the ADMIN's row is not empty for CORRECT — an empty row would
+        // read as "an admin may never correct", which is false.
+        //
+        // AND THE ADMIN CORRECTING THEIR OWN DECISION IS REFUSED BY THE SERVICE, not
+        // here — the table says a correction is legal from a decided state; it does not
+        // say who is allowed to perform one, and that question needs the history.
+        admin.put(ReviewAction.CORRECT, Map.of(
+                Status.ACCEPTED, Status.PENDING_MAKER,
+                Status.REJECTED, Status.PENDING_CHECKER));
         table.put(Role.TENANT_ADMIN, admin);
 
         // ----------------------------------------------------------------
@@ -582,6 +633,22 @@ public final class DecisionStateMachine {
         platformAdmin.put(ReviewAction.ESCALATE, Map.of(
                 Status.PENDING_MAKER, Status.PENDING_MAKER,
                 Status.PENDING_CHECKER, Status.PENDING_CHECKER,
+                Status.ACCEPTED, Status.PENDING_MAKER,
+                Status.REJECTED, Status.PENDING_CHECKER));
+        // A PLATFORM ADMIN'S CORRECTION.
+        //
+        // The platform admin intervenes where the tenant has nobody — and PRD §8.4 says
+        // a case with no available reviewer must be visible as STUCK. So the platform
+        // admin may re-open a decided case, and the target is the same one the
+        // platform admin's other re-opening cells name: the MAKER queue for an
+        // ACCEPTED case and the CHECKER queue for a REJECTED one.
+        //
+        // AND THAT IS A DIFFERENT RULE FROM THE CORRECTOR'S, DELIBERATELY. The
+        // platform admin is not correcting THEIR OWN decision — they are intervening,
+        // and the case's state says which queue the bank's reviewers are in. The
+        // reviewer's correction is keyed on the CORRECTOR, and the two rules are kept
+        // apart because they answer different questions.
+        platformAdmin.put(ReviewAction.CORRECT, Map.of(
                 Status.ACCEPTED, Status.PENDING_MAKER,
                 Status.REJECTED, Status.PENDING_CHECKER));
         table.put(Role.PLATFORM_ADMIN, platformAdmin);
