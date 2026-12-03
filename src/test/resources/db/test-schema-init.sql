@@ -61,6 +61,32 @@ CREATE ROLE ekyc_session_app LOGIN PASSWORD 'ekyc_local_dev' NOSUPERUSER NOCREAT
 CREATE SCHEMA session AUTHORIZATION ekyc_session_app;
 GRANT USAGE ON SCHEMA session TO ekyc_session_app;
 
+-- ---------------------------------------------------------------------------
+-- `ekyc_session_metrics` — the DISCOVERY role for the platform-wide session
+-- count (task 9.13b).
+--
+-- It is the ONE role in this file that is NOT a LOGIN role and the ONE that
+-- DOES hold BYPASSRLS, and both of those are load-bearing:
+--
+--   NOLOGIN     — it cannot be connected to, so its elevated privilege is
+--                 reachable only through a function it owns. A role that can
+--                 log in is a role whose SELECT can be aimed at a row.
+--   BYPASSRLS   — the function it owns counts sessions across EVERY tenant,
+--                 which is precisely what the tenant-scoped roles cannot do.
+--
+-- The migration `V14__create_session_metrics_function.sql` FAILS LOUDLY if
+-- this role is missing, if it can log in, or if it holds anything beyond
+-- SELECT on session tables — so it is created here, before the migrations
+-- run, exactly as the production init script creates it.
+--
+-- The production counterpart is `ekyc-platform-infra/init/03-api-metrics-roles.sql`.
+-- The two must agree: a role that exists in one and not the other means
+-- the migration suite passes in CI and fails against the deployed database,
+-- or the reverse.
+-- ---------------------------------------------------------------------------
+CREATE ROLE ekyc_session_metrics NOLOGIN NOSUPERUSER NOCREATEDB
+  NOCREATEROLE BYPASSRLS;
+
 CREATE ROLE ekyc_workflow_app LOGIN PASSWORD 'ekyc_local_dev' NOSUPERUSER NOCREATEDB
   NOCREATEROLE NOBYPASSRLS;
 CREATE SCHEMA workflow AUTHORIZATION ekyc_workflow_app;
