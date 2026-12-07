@@ -559,6 +559,46 @@ public class AuthService {
     }
 
     /**
+     * The roles a user holds, read from the DATABASE.
+     *
+     * <p><strong>THIS IS THE AUTHORISATION READ, AND IT IS NOT THE TOKEN'S ROLES.</strong>
+     * The access token carries the user's roles so the dashboard can render its navigation
+     * without a second round trip — but a token's roles are a snapshot from the moment it
+     * was issued, and a role can be granted or revoked after that. A permission check that
+     * read the token would keep honouring a revoked role until the token expired, and would
+     * refuse a newly-granted role until it did.
+     *
+     * <p>So the standing checks read the STORED rows. The javadoc on the private
+     * {@link #readRoles} says the same thing from the other side: *"authorisation is
+     * checked against the stored roles on the request that needs them."* This method is
+     * that read, made public for the callers outside this module that need it.
+     *
+     * <p><strong>THE READ IS TENANT-SCOPED, BECAUSE THE TABLE IS RLS-PROTECTED.</strong>
+     * {@code auth.user_roles} carries {@code FORCE ROW LEVEL SECURITY}, so a read with no
+     * tenant set sees no rows. The scope is set for the duration of the read and cleared
+     * after it, exactly as every other tenant-scoped read in this module.
+     *
+     * <p><strong>THE ROLE CODES ARE THE STORED STRINGS, NOT THE ENUM.</strong> The column's
+     * CHECK constraint admits exactly the four values {@link UserRole} names, so the string
+     * and the constant are the same set. Returning the string keeps this method free of
+     * any decision about which of the four a caller cares about.
+     *
+     * @param clientId the tenant
+     * @param userId   the user
+     * @return the role codes, in no particular order — empty when the user holds none
+     */
+    public List<String> rolesOf(UUID clientId, UUID userId) {
+        if (clientId == null) {
+            throw new IllegalArgumentException("clientId must not be null");
+        }
+        if (userId == null) {
+            throw new IllegalArgumentException("userId must not be null");
+        }
+
+        return tenantScope.inScope(clientId, () -> readRoles(clientId, userId));
+    }
+
+    /**
      * Reads the user's roles.
      *
      * <p>The roles are on the access token, so the dashboard can render its navigation

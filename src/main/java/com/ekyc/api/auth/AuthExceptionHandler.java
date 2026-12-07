@@ -109,6 +109,15 @@ public class AuthExceptionHandler {
     public static final String WEAK_PASSWORD_CODE = "auth.weak_password";
 
     /**
+     * The code for "you are known and may not do this".
+     *
+     * <p>Distinct from the gateway's {@code auth.forbidden} for the reason given on the
+     * handler: this one names a specific administrative refusal that an operator has to
+     * route differently.
+     */
+    public static final String FORBIDDEN_CODE = "auth.forbidden_role";
+
+    /**
      * The credentials presented did not work.
      */
     @ExceptionHandler(AuthExceptions.InvalidCredentials.class)
@@ -168,6 +177,52 @@ public class AuthExceptionHandler {
 
         return error(HttpStatus.UNAUTHORIZED, INVALID_CREDENTIALS_CODE,
                 "The reset token is not valid.");
+    }
+
+    /**
+     * The caller is known and may not do this.
+     *
+     * <p><strong>THE CODE IS SPECIFIC, AND IT IS NOT THE GATEWAY'S {@code auth.forbidden}.</strong>
+     * The gateway's code is the general "you are not allowed to do this", and it is right for
+     * a general authorisation failure. This one is the tenant administrator declining to
+     * invite staff — which is not secret, is not a permission problem, and is something the
+     * pilot operator needs to be able to tell apart from a session problem. The pilot
+     * staffing procedure turns on the difference: one of them is retried, and the other is
+     * escalated to somebody who holds the admin role.
+     */
+    @ExceptionHandler(AuthExceptions.Forbidden.class)
+    public ResponseEntity<ApiResponse<Void>> handleForbidden(
+            AuthExceptions.Forbidden exception, HttpServletRequest request) {
+
+        log.info("Forbidden on {} {}: {}", request.getMethod(),
+                request.getRequestURI(), exception.getMessage());
+
+        return error(HttpStatus.FORBIDDEN, FORBIDDEN_CODE, exception.getMessage());
+    }
+
+    /**
+     * The request is well-formed but breaks a rule the platform enforces.
+     *
+     * <p><strong>THIS ADVICE HAS TO CARRY IT, BECAUSE THE GATEWAY'S HANDLER CANNOT
+     * REACH IT.</strong> The gateway's advice is a bare {@code @RestControllerAdvice} with
+     * no {@code assignableTypes}, so it applies everywhere — but this one is scoped to
+     * {@code AuthController}, and Spring skips an advice whose types do not match the
+     * controller. So an {@code AuthExceptions.Unprocessable} raised by the auth controller
+     * finds no handler in this advice and falls through to the catch-all, which would
+     * answer {@code 500 internal.error} for a request that broke a rule.
+     *
+     * <p>The code is the one the thrower chose — an unknown role, a rejected invitation —
+     * and the details are what make the answer actionable.
+     */
+    @ExceptionHandler(AuthExceptions.Unprocessable.class)
+    public ResponseEntity<ApiResponse<Void>> handleUnprocessable(
+            AuthExceptions.Unprocessable exception, HttpServletRequest request) {
+
+        log.info("Unprocessable request on {} {}: {}", request.getMethod(),
+                request.getRequestURI(), exception.getMessage());
+
+        return error(HttpStatus.UNPROCESSABLE_ENTITY, exception.getCode(),
+                exception.getMessage(), exception.getDetails());
     }
 
     /**

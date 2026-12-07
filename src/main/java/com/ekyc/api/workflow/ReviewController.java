@@ -1,0 +1,395 @@
+package com.ekyc.api.workflow;
+
+import com.ekyc.api.auth.AuthService;
+import com.ekyc.api.common.CorrelationIdHolder;
+import com.ekyc.api.common.TenantContextInterceptor.TenantIdentity;
+import com.ekyc.api.workflow.model.CaseReview;
+import com.ekyc.api.workflow.model.FinalVerdict;
+import com.ekyc.api.workflow.model.KycApplication;
+import com.ekyc.api.workflow.model.ReviewRequests;
+import com.ekyc.api.workflow.model.ReviewResponses;
+import com.ekyc.contracts.api.ApiResponse;
+import com.ekyc.contracts.domain.ReasonCode;
+import java.util.Arrays;
+import java.util.List;
+import java.util.Map;
+import java.util.UUID;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.http.ResponseEntity;
+import org.springframework.security.access.AccessDeniedException;
+import org.springframework.security.core.Authentication;
+import org.springframework.security.core.context.SecurityContextHolder;
+import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.web.bind.annotation.PathVariable;
+import org.springframework.web.bind.annotation.PostMapping;
+import org.springframework.web.bind.annotation.RequestBody;
+import org.springframework.web.bind.annotation.RequestMapping;
+import org.springframework.web.bind.annotation.RestController;
+
+/**
+ * The reviewer's decision surface.
+ *
+ * <p><strong>THIS IS THE ROUTE THE PILOT REVIEWER USES, AND IT IS A STAFF ROUTE.</strong>
+ * Everything under {@code /dashboard/v1/} is authenticated by the staff JWT filter, and
+ * the tenant comes from the token's {@code clientId} claim — never from a parameter, a
+ * header or a body field. A tenant must never be something the caller chooses, because a
+ * caller that could name its own tenant could decide another bank's case.
+ *
+ * <p><strong>THE REVIEWER COMES FROM THE TOKEN, AND THE QUEUE COMES FROM THE CASE.</strong>
+ * The body carries the WHAT and never the WHO: no reviewer field, no actor field, no user
+ * field, and no role field either. The reviewer is the token's {@code sub}, and the queue
+ * the reviewer acts in is decided by where the case is — {@code PENDING_MAKER} is the
+ * maker queue and {@code PENDING_CHECKER} is the checker queue. An identity the caller
+ * supplies is an identity the caller chooses, and the four-eyes rule is precisely about
+ * not letting the caller choose who decided.
+ *
+ * <p><strong>AND THE VERDICT IS WRITTEN ONLY BY A CHECKER.</strong> The verdict is the
+ * checker's outcome — workflow.md §6.4 has the maker write the review and move the case to
+ * {@code PENDING_CHECKER}, and §6.5 has the checker write the review <em>and</em> the
+ * verdict. So this controller calls {@link VerdictService#decide} only when the review was
+ * made in the checker queue.
+ *
+ * <p><strong>AND THAT IS NOT A MATTER OF TASTE.</strong> A maker's rejection moves the
+ * case to {@code REJECTED} and leaves no verdict — and {@code VerdictService.decide}
+ * <em>refuses</em> that case with {@code IllegalTransition}, because the deciding review is
+ * the maker's and the case is rejected. So a controller that called {@code decide}
+ * whenever the case ended would record the maker's rejection and then answer it with a
+ * 422: the decision would have succeeded and the client would be told it failed. The
+ * queue role is the discriminator, and it is the one the trail itself records.
+ *
+ * @see ReviewService the service that records the review
+ * @see VerdictService the service that writes the verdict
+ */
+@RestController
+@RequestMapping("/dashboard/v1/reviews")
+public class ReviewController {
+
+    private static final Logger log = LoggerFactory.getLogger(ReviewController.class);
+
+    /**
+     * The roles that may act on a case.
+     *
+     * <p><strong>THE CHECK IS "HOLDS A REVIEWER ROLE", NOT "HOLDS THE QUEUE ROLE".</strong>
+     * The transition table's TENANT_ADMIN and PLATFORM_ADMIN rows are the union of the
+     * maker's and the checker's, so a controller-level "must hold the queue role" would be
+     * a SECOND and NARROWER table — and one the audit trail could not evidence anyway,
+     * because {@code case_reviews.role} records the QUEUE a person acted in, not the staff
+     * role they hold.
+     */
+    private static final List<String> REVIEWER_ROLES =
+            List.of("MAKER", "CHECKER", "TENANT_ADMIN", "PLATFORM_ADMIN");
+
+    private final ReviewService reviewService;
+
+    private final VerdictService verdictService;
+
+    private final WorkflowService workflowService;
+
+    private final AuthService authService;
+
+    /**
+     * @param reviewService   the service that records a review
+     * @param verdictService  the service that writes a verdict
+     * @param workflowService the service that reads a case
+     * @param authService     the service that reads a user's stored roles
+     */
+    public ReviewController(ReviewService reviewService,
+            VerdictService verdictService,
+            WorkflowService workflowService,
+            AuthService authService) {
+        this.reviewService = reviewService;
+        this.verdictService = verdictService;
+        this.workflowService = workflowService;
+        this.authService = authService;
+    }
+
+    /**
+     * The reason codes the platform knows.
+     *
+     * <p><strong>THE CODES ARE THE STABLE STRINGS, IN ENUM ORDER.</strong> The code
+     * string is what the bank stores in its own systems, and the constant name is free to
+     * change — so this serves {@link ReasonCode#code()}, never {@code name()}. The order
+     * is the enum's, so the list is stable and a reviewer sees the same list every time.
+     *
+     * <p><strong>AND THE RESPONSE IS THE ENVELOPE, NOT A BARE ARRAY.</strong> Every
+     * response on this platform is an {@link ApiResponse}, and the client unwraps
+     * {@code data}. A bare array would be a second response shape — and the client would
+     * read {@code data} as undefined and fall back to a hard-coded list, which is a
+     * failure that looks like success.
+     *
+     * @return the reason codes
+     */
+    @GetMapping("/reason-codes")
+    public ResponseEntity<ApiResponse<List<String>>> reasonCodes() {
+        List<String> codes = Arrays.stream(ReasonCode.values())
+                .map(ReasonCode::code)
+                .toList();
+
+        return ResponseEntity.ok(ApiResponse.success(codes, CorrelationIdHolder.getOrCreate()));
+    }
+
+    /**
+     * Records a reviewer's decision on a case.
+     *
+     * <p><strong>THE ORDER OF THE CHECKS IS THE MEANING.</strong>
+     *
+     * <ol>
+     *   <li><strong>The user is a reviewer.</strong> A token whose user holds no role row
+     *       is refused before the case is even looked at.</li>
+     *   <li><strong>The case exists and is this tenant's.</strong> A case in another
+     *       tenant is invisible — the workflow tables are RLS-protected — so it reads as
+     *       "not found", and the two answers are the same one.</li>
+     *   <li><strong>The case is in a queue.</strong> A decided case is in no queue, and
+     *       acting on it is a different thing from deciding it.</li>
+     *   <li><strong>The reason code is one the platform knows.</strong> An unrecognised
+     *       code is a well-formed request carrying a value we do not have — a 422 that
+     *       names the legal values, not a 400.</li>
+     *   <li><strong>A rejection carries a reason.</strong> A rejection nobody can report
+     *       on is not a decision.</li>
+     *   <li><strong>The review is recorded.</strong> The service raises its refusals
+     *       outside its own transaction, so a refusal never leaves a half-written trail.</li>
+     *   <li><strong>The verdict, if a checker acted.</strong></li>
+     * </ol>
+     *
+     * @param applicationId the case
+     * @param request       the decision
+     * @return the outcome
+     */
+    @PostMapping("/{applicationId}/decision")
+    public ResponseEntity<ApiResponse<ReviewResponses.DecisionOutcome>> decide(
+            @PathVariable UUID applicationId,
+            @RequestBody ReviewRequests.Decision request) {
+
+        UUID clientId = currentClientId();
+        UUID reviewerId = currentReviewerId();
+
+        // THE REVIEWER MUST BE A REVIEWER.
+        requireReviewerStanding(clientId, reviewerId);
+
+        // THE CASE, AND THE QUEUE IT IS IN.
+        KycApplication application = workflowService.require(clientId, applicationId);
+        KycApplication.ReviewerRole queueRole = queueRoleFor(application.status());
+
+        // THE REASON CODE, IF THERE IS ONE.
+        ReasonCode reasonCode = resolveReasonCode(request.reasonCode());
+
+        // A REJECTION CARRIES A REASON.
+        if (request.action() == KycApplication.ReviewAction.REJECT && reasonCode == null) {
+            throw new WorkflowExceptions.Unprocessable(
+                    "review.rejection_requires_reason_code",
+                    "A rejection must carry a reason code. The reason code is what the "
+                            + "customer's notification is built from, and a rejection nobody "
+                            + "can report on is not a decision.",
+                    Map.of());
+        }
+
+        // THE REVIEW.
+        //
+        // The service raises its own refusals outside its transaction, so a refused
+        // decision leaves no trail — which is what the house shape requires.
+        ReviewService.ReviewOutcome outcome = reviewService.review(
+                clientId,
+                applicationId,
+                reviewerId,
+                new ReviewService.ReviewRequest(queueRole, request.action(), reasonCode,
+                        request.comment()),
+                request.expectedVersion());
+
+        CaseReview review = outcome.review().orElseThrow();
+
+        KycApplication after = workflowService.require(clientId, applicationId);
+
+        // THE VERDICT, ONLY IF A CHECKER ACTED *AND* THE ACT DECIDED SOMETHING.
+        //
+        // The maker's act moves the case and writes the review and NO verdict — and
+        // decide() would REFUSE a maker's rejection, so calling it here would answer a
+        // decision that succeeded with a 422.
+        //
+        // AND THE CHECKER'S NON-DECIDING ACTS ARE THE SAME CASE, IN THE OTHER
+        // DIRECTION. A checker may REFER, REQUEST_INFO or ESCALATE, and all three LEAVE
+        // THE CASE IN PENDING_CHECKER — they are "acts, not transitions": the reviewer
+        // raises the case for the humans without deciding it.
+        //
+        // THE BUG THIS GUARDS WAS MEASURED, NOT INFERRED. The controller used to map
+        // every non-APPROVE checker action to Verdict.REJECT:
+        //
+        //     request.action() == APPROVE ? Verdict.APPROVE : Verdict.REJECT
+        //
+        // So a checker's REFER asked `decide` to record a REJECT verdict. `decide` read
+        // the trail, found that the deciding review was a REFER and not an
+        // APPROVE/REJECT, and refused — so the API answered 422 for an act that had
+        // SUCCEEDED, and the review row was already written. A reviewer who escalated a
+        // case would have seen a refusal for a decision that was recorded, and the pilot
+        // page would have said the decision failed while it had worked.
+        //
+        // So the condition is TWO-PART, and it is exactly the condition the state
+        // machine's own deciding-review rule uses: a verdict is written for a case in
+        // the checker queue when the checker APPROVED or REJECTED it. A REFER is not a
+        // decision, so it writes no verdict — and the response says so, with a null
+        // verdict and a null decision source.
+        boolean theCheckerDecided = queueRole == KycApplication.ReviewerRole.CHECKER
+                && (request.action() == KycApplication.ReviewAction.APPROVE
+                        || request.action() == KycApplication.ReviewAction.REJECT);
+
+        if (!theCheckerDecided) {
+            return ResponseEntity.ok(ApiResponse.success(
+                    new ReviewResponses.DecisionOutcome(review.id(), null, null,
+                            after.status().value(), after.version(), review.decidedAt()),
+                    CorrelationIdHolder.getOrCreate()));
+        }
+
+        VerdictService.VerdictOutcome verdictOutcome = verdictService.decide(
+                clientId,
+                applicationId,
+                request.action() == KycApplication.ReviewAction.APPROVE
+                        ? KycApplication.Verdict.APPROVE
+                        : KycApplication.Verdict.REJECT,
+                reasonCode,
+                review.decidedAt());
+
+        FinalVerdict verdict = verdictOutcome.verdict().orElseThrow();
+
+        // THE CASE'S STATUS AND VERSION ARE READ AFTER THE VERDICT, because the verdict
+        // is part of what happened and the response describes the case as it now stands.
+        after = workflowService.require(clientId, applicationId);
+
+        return ResponseEntity.ok(ApiResponse.success(
+                new ReviewResponses.DecisionOutcome(review.id(), verdict.verdict().value(),
+                        verdict.decisionSource().value(), after.status().value(),
+                        after.version(), review.decidedAt()),
+                CorrelationIdHolder.getOrCreate()));
+    }
+
+    /**
+     * The queue a case in this status is worked in.
+     *
+     * <p><strong>ANY STATUS THAT IS NOT A QUEUE IS REFUSED, AND THE REFUSAL NAMES THE
+     * STATUS.</strong> The case is in {@code ACCEPTED} or {@code REJECTED}, and deciding it
+     * again is not a thing a reviewer does — the platform administrator's re-open is a
+     * different act with different audit semantics, and it has its own route.
+     *
+     * <p><strong>AND THIS REFUSAL IS REDUNDANT WITH THE TABLE'S, AND THAT IS DELIBERATE
+     * (D140).</strong> {@link DecisionStateMachine} refuses an approval of a decided case
+     * with the same exception, the same status and the same {@code fromStatus} — so the
+     * two refusals are the same answer, and an integration test cannot tell them apart.
+     * The break that DOES tell them apart is to make THIS branch throw something the
+     * table cannot produce — a 500 — and it went red, which proves this branch is the
+     * one that fires.
+     *
+     * <p>The redundancy is worth keeping for two reasons. The table is the authority on
+     * what is legal, and this branch is the earlier of the two refusals: it runs before
+     * the four-eyes check, before the version check and before any write, so a decided
+     * case is refused without the request ever reaching the service. And the refusal
+     * here is the one that can be written FOR the reviewer — the table's refusal
+     * answers about the action, and this one answers about the case the reviewer was
+     * looking at.
+     *
+     * @param status the case's status
+     * @return the queue
+     */
+    private KycApplication.ReviewerRole queueRoleFor(KycApplication.Status status) {
+        return switch (status) {
+            case PENDING_MAKER -> KycApplication.ReviewerRole.MAKER;
+            case PENDING_CHECKER -> KycApplication.ReviewerRole.CHECKER;
+            default -> throw new WorkflowExceptions.IllegalTransition(status.value());
+        };
+    }
+
+    /**
+     * The reason code, if the request carried one the platform knows.
+     *
+     * <p><strong>AN UNKNOWN CODE IS A 422, AND THE 422 NAMES THE LEGAL VALUES.</strong>
+     * {@code ReasonCode.fromCode} returns null for a code it does not know — a code from
+     * a future version must not crash the consumer. The caller is told which codes exist,
+     * because a reviewer who typed a code that does not exist needs to know that, not to
+     * be told their request was malformed.
+     *
+     * @param code the code the caller sent, or null
+     * @return the reason code, or null when there is none
+     */
+    private ReasonCode resolveReasonCode(String code) {
+        if (code == null || code.isBlank()) {
+            return null;
+        }
+
+        ReasonCode reasonCode = ReasonCode.fromCode(code);
+        if (reasonCode == null) {
+            throw new WorkflowExceptions.Unprocessable(
+                    "review.unknown_reason_code",
+                    "That reason code is not one the platform knows. Valid values are: "
+                            + String.join(", ", Arrays.stream(ReasonCode.values())
+                                    .map(ReasonCode::code).toList()) + ".",
+                    Map.of("reasonCode", code));
+        }
+
+        return reasonCode;
+    }
+
+    /**
+     * Refuses a user who holds no reviewer role.
+     *
+     * <p><strong>THE ROLES ARE READ FROM THE DATABASE, NOT FROM THE TOKEN.</strong> The
+     * token carries the roles the user held when it was issued; a role granted or revoked
+     * since then lives only in the table. A permission check that read the token would
+     * honour a revoked role until the token expired.
+     *
+     * @param clientId   the tenant
+     * @param reviewerId the user
+     */
+    private void requireReviewerStanding(UUID clientId, UUID reviewerId) {
+        List<String> roles = authService.rolesOf(clientId, reviewerId);
+
+        boolean isReviewer = roles.stream().anyMatch(REVIEWER_ROLES::contains);
+
+        if (!isReviewer) {
+            log.warn("User {} of tenant {} attempted a review without a reviewer role",
+                    reviewerId, clientId);
+            throw new AccessDeniedException(
+                    "This user holds no role that may act on a case.");
+        }
+    }
+
+    /**
+     * The calling tenant.
+     *
+     * @return the tenant's identifier
+     */
+    private UUID currentClientId() {
+        Authentication authentication = SecurityContextHolder.getContext().getAuthentication();
+
+        if (authentication == null
+                || !(authentication.getPrincipal() instanceof TenantIdentity identity)) {
+            throw new WorkflowExceptions.Unprocessable(
+                    "review.unauthenticated",
+                    "This endpoint requires the reviewer's staff token.",
+                    Map.of());
+        }
+
+        return identity.clientId();
+    }
+
+    /**
+     * The reviewer.
+     *
+     * <p><strong>THIS IS THE TOKEN'S {@code sub}, CARRIED IN THE AUTHENTICATION'S
+     * DETAILS.</strong> The JWT filter parses the {@code sub} claim as the staff user's
+     * UUID, looks the user up, and puts the UUID in {@code setDetails}. So the reviewer
+     * here is the person the token names, and the four-eyes check downstream compares THAT
+     * person against the trail.
+     *
+     * @return the reviewer's user identifier
+     */
+    private UUID currentReviewerId() {
+        Authentication authentication = SecurityContextHolder.getContext().getAuthentication();
+
+        if (authentication == null || !(authentication.getDetails() instanceof UUID reviewerId)) {
+            throw new WorkflowExceptions.Unprocessable(
+                    "review.unauthenticated",
+                    "This endpoint requires the reviewer's staff token.",
+                    Map.of());
+        }
+
+        return reviewerId;
+    }
+}

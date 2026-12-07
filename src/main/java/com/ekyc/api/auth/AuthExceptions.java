@@ -155,4 +155,28 @@ public final class AuthExceptions {
             super(code, message, details);
         }
     }
+
+    /**
+     * The caller is known and may not do this.
+     *
+     * <p><strong>THIS IS A 403 AND NOT A 401.</strong> The caller proved who they are — the
+     * token was valid, the user is active and the session is good. What they are not allowed
+     * to do is this one thing. A 401 would tell them to present their credentials again,
+     * which would not help, because the credentials are fine.
+     *
+     * <p><strong>IT IS ITS OWN TYPE AND NOT SPRING'S {@code AccessDeniedException}, AND
+     * THAT MATTERS.</strong> The review module's advice maps {@code AccessDeniedException}
+     * to a specific code, and the gateway's catch-all maps it to a general one. A third
+     * meaning for the same exception type is a reason to have a type of our own — and the
+     * auth advice is scoped to {@code AuthController}, so it would not reach a review
+     * refusal anyway.
+     */
+    public static class Forbidden extends AuthException {
+
+        private static final long serialVersionUID = 1L;
+
+        public Forbidden(String message) {
+            super(message);
+        }
+    }
 }

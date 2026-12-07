@@ -269,6 +269,43 @@ public final class DecisionStateMachine {
     }
 
     /**
+     * The staff role that acts in a queue.
+     *
+     * <p><strong>THE QUEUE ROLE IS NOT A STAFF ROLE, AND THE TABLE ASKS ITS QUESTION IN
+     * STAFF ROLES.</strong> There are two role vocabularies in this module and they are
+     * different sets — the class javadoc says so at length. {@code case_reviews.role} and
+     * {@link #correctionTarget} speak the QUEUE ({@code MAKER}, {@code CHECKER}); this
+     * table's role axis is the STAFF role ({@code MAKER}, {@code CHECKER},
+     * {@code TENANT_ADMIN}, {@code PLATFORM_ADMIN}). A caller holding the QUEUE role has to
+     * put it into the table's vocabulary somehow, and the answer must be the SAME answer
+     * everywhere.
+     *
+     * <p><strong>SO THE ANSWER LIVES HERE, AND NOT IN THE CALLERS.</strong> The mapping
+     * was written out in two services — {@link ReviewService} and {@link VerdictService} —
+     * and each kept a private copy. Two copies of a mapping is two places for it to drift,
+     * and the drift would not be loud: a queue role that mapped to the wrong staff role
+     * would simply make a legal transition illegal, and the table would report a refusal
+     * for a rule that does not exist. One copy, here, is the fix.
+     *
+     * <p><strong>AND IT IS TOTAL.</strong> The queue role has exactly two values and both
+     * of them are mapped, so there is no input this method cannot answer. A method that
+     * could return null for a third value would put a null into the table's axis, and the
+     * table answers a null with an exception (D116's totality rule) — which would be a
+     * programming error reported as a crash rather than as a refusal.
+     *
+     * @param queueRole the queue a person acted in
+     * @return the staff role that acts in that queue
+     */
+    public static Role staffRole(KycApplication.ReviewerRole queueRole) {
+        Objects.requireNonNull(queueRole, "queueRole must not be null");
+
+        return switch (queueRole) {
+            case MAKER -> Role.MAKER;
+            case CHECKER -> Role.CHECKER;
+        };
+    }
+
+    /**
      * Resolves a transition.
      *
      * <p><strong>AN UNKNOWN ROLE, ACTION OR STATE IS A PROGRAMMING ERROR, NOT A
