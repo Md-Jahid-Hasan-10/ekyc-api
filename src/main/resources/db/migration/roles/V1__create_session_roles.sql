@@ -3,16 +3,19 @@
 --
 --  THE CLUSTER-WIDE ROLES THE API'S MIGRATIONS DEPEND ON.
 --
---  Three of them, and they are of TWO DIFFERENT SHAPES:
+--  FOUR of them, and they are of TWO DIFFERENT SHAPES:
 --
 --    - `ekyc_session_metrics`   NOLOGIN, BYPASSRLS — owns a function.
 --    - `ekyc_session_sweeper`   NOLOGIN, BYPASSRLS — owns a function.
 --    - `ekyc_webhook_service`   LOGIN,   NOBYPASSRLS — an ordinary role
 --                                    the WORKER connects as.
+--    - `ekyc_risk_projection`   LOGIN,   NOBYPASSRLS — an ordinary role
+--                                    the WORKER connects as, holding a
+--                                    COLUMN-SCOPED UPDATE.
 --
---  The first two are the API's own. The third is the WORKER's, and it
---  is here because the API's `shared` series grants to it — see the
---  block further down.
+--  The first two are the API's own. The third and the fourth are the
+--  WORKER's, and they are here because the API's `shared` and `workflow`
+--  series grant to them — see the blocks further down.
 --
 --  -------------------------------------------------------------------
 --  THE PROBLEM THIS SOLVES
@@ -225,6 +228,66 @@ END $$;
 GRANT USAGE ON SCHEMA shared TO ekyc_webhook_service;
 
 -- ---------------------------------------------------------------------
+--  `ekyc_risk_projection` — the WORKER's risk-grade writer, and the
+--  FOURTH reason this location exists.
+--
+--  THE ROLE'S ONE JOB. The risk module computes a score and a grade and
+--  writes them to `risk.risk_results`. The CASE the reviewer sees lives
+--  in `workflow.kyc_applications`, which carries `risk_grade` and
+--  `risk_score` columns — and those columns were only ever set at
+--  INSERT, by the API, so the grade the risk engine computed never
+--  reached the case.
+--
+--  **THE GRADE MUST BE PUSHED, NOT PULLED.** The obvious shape is for
+--  the API to read the grade when it serves the case. It cannot: the
+--  API holds no grant on the `risk` schema at all, and the schema
+--  boundary is enforced by Postgres — `USAGE` on `schema` is what lets
+--  a role resolve a table's name — so a cross-schema read is refused
+--  by the database, not by a convention.
+--
+--  So the worker writes it, at the moment it is computed, through the
+--  same transaction as the evaluation. **A writer that cannot see its
+--  own input cannot be trusted with the output** — if the grade were
+--  computed in one place and written in another, the case could carry
+--  a grade no risk result supports, and in a regulated product a HIGH
+--  grade is the thing that STOPS an auto-reject.
+--
+--  WHY A THIRD ROLE AND NOT THE EXISTING ONES. The platform's rule is
+--  one role per schema, and the worker's roles are:
+--
+--    ekyc_risk_service       risk only          SELECT, INSERT, UPDATE(active)
+--    ekyc_audit_consumer    audit+shared+workflow  INSERT (workflow.audit_projection)
+--
+--  `ekyc_risk_service` holds no privilege on `workflow` at all, and
+--  widening it would give the risk module a cross-schema write into
+--  the workflow's authority. `ekyc_audit_consumer` holds INSERT on ONE
+--  workflow table and no UPDATE anywhere — and **a whole-row UPDATE on
+--  `kyc_applications` would let the worker change `status`**, which is
+--  the workflow's authority. A worker that can move a case from
+--  `PENDING_MAKER` to `APPROVED` is not a worker writing a risk grade.
+--
+--  So this is a NEW role with a COLUMN-SCOPED UPDATE. The grant itself
+--  lives in `workflow/V12__grant_risk_projection.sql`, because
+--  `workflow.kyc_applications` is the API's table, in the API's schema,
+--  migrated by the API's own Flyway instance — and a GRANT belongs to
+--  the migration that OWNS the table (decision D43).
+--
+--  **THE ATTRIBUTES MUST MATCH `init/02-worker-roles.sql` EXACTLY.**
+--  LOGIN (the worker connects as it), NOT superuser, NOT a
+--  role-creator, and — importantly — **NOT BYPASSRLS**. It is an
+--  ordinary application role with ordinary application rights: it
+--  writes through the same default-deny RLS policies as every other
+--  worker role, with a tenant context set for the transaction.
+-- ---------------------------------------------------------------------
+DO $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'ekyc_risk_projection') THEN
+        CREATE ROLE ekyc_risk_projection LOGIN PASSWORD 'ekyc_local_dev'
+          NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS;
+    END IF;
+END $$;
+
+-- ---------------------------------------------------------------------
 --  AND THE PROPERTIES ARE ASSERTED, NOT ASSUMED.
 --
 --  The creation above is idempotent and does NOT repair a role that
@@ -327,5 +390,46 @@ BEGIN
             'ekyc_webhook_service must NOT have BYPASSRLS — every webhook table carries '
             'default-deny RLS with FORCE, and a LOGIN-capable role that bypasses it could '
             'read and write every tenant''s deliveries directly.';
+    END IF;
+
+    -- -------------------------------------------------------------------
+    --  `ekyc_risk_projection` — THE SAME SHAPE AS `ekyc_webhook_service`,
+    --  AND THE SAME TWO ASSERTIONS APPLY.
+    --
+    --  It is an ordinary application role the worker connects as, so it
+    --  must be able to LOG IN — a NOLOGIN version of it would be a role
+    --  nobody could use, and the risk grade would never reach the case.
+    --
+    --  And it must NOT bypass RLS. The `workflow.kyc_applications` table
+    --  carries FORCE ROW LEVEL SECURITY, and the grade this role writes
+    --  is a TENANT's grade. A BYPASSRLS version of this role could write
+    --  any tenant's risk grade with no tenant context at all — and
+    --  because it is LOGIN-capable, that privilege would be reachable
+    --  by anyone holding the credential.
+    --
+    --  THE GRANT SET IS NOT ASSERTED HERE. The column-scoped UPDATE on
+    --  `workflow.kyc_applications(risk_grade, risk_score)` is made by
+    --  `workflow/V12__grant_risk_projection.sql`, which runs AFTER this
+    --  location, and that migration asserts the grant set itself — the
+    --  two columns it has, `status` it does not, and no table-level
+    --  UPDATE. This location asserts only what it is responsible for:
+    --  that the role EXISTS and that the two properties that make it
+    --  safe are the ones it must have.
+    -- -------------------------------------------------------------------
+    SELECT rolcanlogin, rolbypassrls
+      INTO role_can_login, role_bypasses_rls
+      FROM pg_roles WHERE rolname = 'ekyc_risk_projection';
+
+    IF NOT role_can_login THEN
+        RAISE EXCEPTION
+            'ekyc_risk_projection must be able to LOG IN — it is an ordinary application '
+            'role that the worker connects as to write the risk grade onto the case.';
+    END IF;
+
+    IF role_bypasses_rls THEN
+        RAISE EXCEPTION
+            'ekyc_risk_projection must NOT have BYPASSRLS — the risk grade is a tenant''s '
+            'grade, and a LOGIN-capable role that bypasses RLS could write any tenant''s '
+            'grade directly.';
     END IF;
 END $$;
