@@ -87,6 +87,32 @@ class ActuatorHealthIT {
         registry.add("management.endpoint.health.group.readiness.include",
                 () -> "readinessState,db");
 
+        // AND THE ROOT ENDPOINT IS WHAT ACTUALLY FAILED, SO THE TWO CONTRIBUTORS ARE
+        // SWITCHED OFF RATHER THAN THE GROUP BEING NARROWED.
+        //
+        // The narrowing above was not enough. The test asserted 200 for the ROOT endpoint
+        // while the root group aggregated EVERY indicator — including the Kafka and Redis
+        // ones this environment deliberately does not have. So `/actuator/health` was a
+        // 503 and `/actuator/health/liveness` and `/actuator/health/readiness` were both
+        // 200 UP, and the test failed on every run in CI.
+        //
+        // AND THE ROOT GROUP CANNOT BE NARROWED. The root path is served by the actuator's
+        // PRIMARY group, whose membership is hard-coded to include every registered
+        // contributor. It is not the `default` named group, and no property narrows it —
+        // `management.endpoint.health.group.default.include` configures a named group that
+        // the root path never consults, which is why setting it changed nothing.
+        //
+        // So the two contributors are switched off at the source, the way Boot's own
+        // contributors are: `management.health.<name>.enabled`. The Redis indicator is
+        // Boot's, and the Kafka indicator now follows the same convention.
+        //
+        // THIS IS A TEST-ENVIRONMENT NARROWING, NOT A CHANGE TO THE SERVICE. The running
+        // service keeps both indicators registered and keeps its root group aggregating
+        // everything, because a root endpoint that ignored a broken dependency would be a
+        // root endpoint that said UP while the service could not do its job.
+        registry.add("management.health.redis.enabled", () -> "false");
+        registry.add("management.health.kafka.enabled", () -> "false");
+
         // The encryption master key. The service decodes it in its constructor, so a
         // missing key refuses the boot.
         registry.add("ekyc.encryption.master-key",

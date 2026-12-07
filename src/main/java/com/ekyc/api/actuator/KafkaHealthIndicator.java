@@ -9,6 +9,7 @@ import org.apache.kafka.clients.admin.ListTopicsOptions;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.actuate.health.AbstractHealthIndicator;
 import org.springframework.boot.actuate.health.Health;
+import org.springframework.boot.actuate.autoconfigure.health.ConditionalOnEnabledHealthIndicator;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.stereotype.Component;
 
@@ -38,9 +39,25 @@ import org.springframework.stereotype.Component;
  * requests, so a liveness probe would say UP — correctly, since restarting would not help.
  * But it should not receive NEW traffic, because every request that needs to notify a
  * downstream system will fail. That is exactly the liveness/readiness distinction.
+ *
+ * <p><strong>WHY IT CARRIES A {@code management.health.kafka.enabled} SWITCH.</strong>
+ * Boot has no Kafka health indicator of its own, so this class has to follow Boot's
+ * convention for the contributors Boot DOES provide: every one of them is gated by
+ * {@code management.health.<name>.enabled}. Without that convention, an environment with no
+ * broker — the integration test's environment, and a developer's laptop — registers a
+ * DOWN Kafka indicator that is reported by EVERY health endpoint, including the root one.
+ *
+ * <p><strong>AND THE ROOT ENDPOINT IS THE REASON THIS MATTERS MORE THAN IT LOOKS.</strong>
+ * The root {@code /actuator/health} is served by the actuator's PRIMARY group, and the
+ * primary group's membership is hard-coded to include every registered contributor — it is
+ * NOT the {@code default} named group, and no property narrows it. So a contributor that
+ * is registered but DOWN makes the ROOT endpoint answer 503, and the root endpoint is the
+ * one a load balancer or an uptime monitor reads. The switch is therefore the only way to
+ * have an environment without a broker report honestly rather than permanently 503.
  */
 @Component
 @ConditionalOnProperty(prefix = "spring.kafka", name = "bootstrap-servers")
+@ConditionalOnEnabledHealthIndicator("kafka")
 public class KafkaHealthIndicator extends AbstractHealthIndicator {
 
     /**
