@@ -293,7 +293,7 @@ class ErrorMappingIT {
         assertThat(response.getBody())
                 .as("the bank branches on error.code, so the code must be the designed one")
                 .contains("record.not_found")
-                .doesNotContain("internal.error")
+                .doesNotContain(GatewayExceptionHandler.UNMAPPED_FAILURE_CODE)
                 .doesNotContain("An unexpected error occurred");
     }
 
@@ -327,7 +327,7 @@ class ErrorMappingIT {
                 .as("the refusal must NAME the values that would have worked")
                 .contains("NONSENSE")
                 .contains("PENDING_MAKER")
-                .doesNotContain("internal.error");
+                .doesNotContain(GatewayExceptionHandler.UNMAPPED_FAILURE_CODE);
     }
 
     // -----------------------------------------------------------------------
@@ -376,7 +376,7 @@ class ErrorMappingIT {
 
         assertThat(response.getBody())
                 .contains("client.not_found")
-                .doesNotContain("internal.error");
+                .doesNotContain(GatewayExceptionHandler.UNMAPPED_FAILURE_CODE);
     }
 
     // -----------------------------------------------------------------------
@@ -405,7 +405,7 @@ class ErrorMappingIT {
                 .isEqualTo(HttpStatus.UNPROCESSABLE_ENTITY);
 
         assertThat(response.getBody())
-                .doesNotContain("internal.error")
+                .doesNotContain(GatewayExceptionHandler.UNMAPPED_FAILURE_CODE)
                 .doesNotContain("An unexpected error occurred");
     }
 
@@ -467,7 +467,7 @@ class ErrorMappingIT {
 
         assertThat(response.getBody())
                 .contains("\"error\":null")
-                .doesNotContain("internal.error");
+                .doesNotContain(GatewayExceptionHandler.UNMAPPED_FAILURE_CODE);
     }
 
     // -----------------------------------------------------------------------
