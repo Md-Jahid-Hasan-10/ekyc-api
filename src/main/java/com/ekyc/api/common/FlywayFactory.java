@@ -390,10 +390,15 @@ public class FlywayFactory {
     @Bean
     @ConditionalOnMissingBean(name = "apiSchemaMigrationApplicationRunner")
     public org.springframework.boot.ApplicationRunner apiSchemaMigrationApplicationRunner(
-            ApiMigrationRunner runner) {
+            ApiMigrationRunner runner, SchemaReadyGate schemaReadyGate) {
         return args -> {
             List<String> migrated = runner.migrateAll();
             log.info("Applied migrations for {} schema(s): {}", migrated.size(), migrated);
+
+            // The gate is opened HERE, and here is the only place it can be opened
+            // correctly: the migrations have finished, and this is the component that
+            // knows it. See SchemaReadyGate for the race this closes.
+            schemaReadyGate.open();
         };
     }
 

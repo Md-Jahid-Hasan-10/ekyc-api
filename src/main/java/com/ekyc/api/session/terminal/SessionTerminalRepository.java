@@ -85,9 +85,30 @@ public class SessionTerminalRepository {
      * <p>So it goes through a function owned by a NOLOGIN BYPASSRLS role. The API's own
      * role holds EXECUTE on it and nothing else — no UPDATE on the table, no
      * BYPASSRLS, no way to connect as the owner.
+     *
+     * <p><strong>WHY THE FIRST ARGUMENT IS CAST EXPLICITLY (D148).</strong> The
+     * function's signature is {@code (p_now timestamptz, p_limit integer)}, and the
+     * value passed in is a {@link java.sql.Timestamp}. Postgres types a
+     * {@code java.sql.Timestamp} as {@code timestamp} — <em>without</em> the time zone —
+     * so the parameter arrives as {@code unknown} and the call fails to resolve:
+     *
+     * <pre>
+     *   ERROR: function session.abandon_expired_sessions(unknown, integer) does not exist
+     *   Hint: No function matches the given name and argument types.
+     * </pre>
+     *
+     * <p><strong>THIS WAS NOT A THEORETICAL DEFECT — IT WAS MEASURED, IN EVERY TEST
+     * CONTEXT THAT BOOTED THE SCHEDULER.</strong> The sweep fired on its schedule and
+     * failed every time, logging *"The abandonment sweep failed and will run again at
+     * the next interval"* — so the abandonment mechanism was dead in the running
+     * service, silently, while every test that asserted on it directly still passed
+     * because it called the service in-process rather than through the scheduler.
+     *
+     * <p>The cast is on the parameter, not on the function: {@code ?::timestamptz} tells
+     * Postgres the exact type before overload resolution, so the one function matches.
      */
     private static final String ABANDON_EXPIRED_SQL = """
-            SELECT session.abandon_expired_sessions(?, ?)
+            SELECT session.abandon_expired_sessions(?::timestamptz, ?::integer)
             """;
 
     private final JdbcTemplate sessionJdbcTemplate;

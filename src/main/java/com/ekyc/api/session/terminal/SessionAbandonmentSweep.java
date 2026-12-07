@@ -1,6 +1,8 @@
 package com.ekyc.api.session.terminal;
 
+import java.time.Duration;
 import java.time.Instant;
+import com.ekyc.api.common.SchemaReadyGate;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.scheduling.annotation.Scheduled;
@@ -33,17 +35,57 @@ public class SessionAbandonmentSweep {
 
     private static final Logger log = LoggerFactory.getLogger(SessionAbandonmentSweep.class);
 
+    /**
+     * How long the first pass waits for the migrations before giving up and running anyway.
+     *
+     * <p><strong>SHORT, AND THE REASONING IS ABOUT WHAT HAPPENS IF IT IS TOO LONG.</strong>
+     * A wait that is too short does not hurt: the pass fails, is logged, and the next pass
+     * — 60 seconds later — succeeds, by which time the migrations are certainly done. A
+     * wait that is too long is different: the pass is a scheduled task, and a scheduled
+     * task that blocks for 30 seconds ties up the scheduler's thread for 30 seconds.
+     *
+     * <p>So the bound is a few seconds — long enough for the migrations to finish on a
+     * slow disk, short enough that the scheduler is not held up if they never do.
+     */
+    private static final Duration SCHEMA_READY_TIMEOUT = Duration.ofSeconds(10);
+
     private final SessionTerminalStatusService terminalStatusService;
 
-    public SessionAbandonmentSweep(SessionTerminalStatusService terminalStatusService) {
+    private final SchemaReadyGate schemaReadyGate;
+
+    public SessionAbandonmentSweep(SessionTerminalStatusService terminalStatusService,
+            SchemaReadyGate schemaReadyGate) {
         this.terminalStatusService = terminalStatusService;
+        this.schemaReadyGate = schemaReadyGate;
     }
 
     /**
      * Sweeps the expired sessions into ABANDONED.
+     *
+     * <p><strong>THE FIRST PASS WAITS FOR THE MIGRATIONS (D148).</strong> The sweep
+     * calls {@code session.abandon_expired_sessions}, and that function is created by
+     * migration V20 — which runs in an {@code ApplicationRunner}, <em>after</em> the
+     * context refresh that activates this scheduled task. So the first pass used to fire
+     * before the function existed:
+     *
+     * <pre>
+     *   14:16:47.232  Tomcat started
+     *   14:16:47.331  The abandonment sweep failed   &lt;- 99 ms in
+     *   14:16:48.430  Migrating schema "session" to version "20 - create abandonment sweep function"
+     * </pre>
+     *
+     * <p>The measured error was *"function session.abandon_expired_sessions(timestamp
+     * with time zone, integer) does not exist"*. It is invisible in a deployed
+     * environment whose database was migrated by an earlier start, and it is a real
+     * failure on every FRESH database — a new environment, a CI run, a restored backup.
+     *
+     * <p>So the pass waits for the {@link SchemaReadyGate}, which the migration runner
+     * opens. A bounded wait: a housekeeping job must not be able to hang the scheduler.
      */
     @Scheduled(fixedDelayString = "${ekyc.session.abandonment-sweep-interval-ms:60000}")
     public void sweep() {
+        schemaReadyGate.awaitSchemaReady(SCHEMA_READY_TIMEOUT);
+
         try {
             terminalStatusService.abandonExpiredSessions(Instant.now(),
                     SessionTerminalStatusService.SWEEP_LIMIT);

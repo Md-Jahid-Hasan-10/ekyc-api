@@ -1,6 +1,8 @@
 package com.ekyc.api.observability;
 
+import java.time.Duration;
 import java.util.Map;
+import com.ekyc.api.common.SchemaReadyGate;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Qualifier;
@@ -63,18 +65,33 @@ public class SessionActivitySampler {
 
     private final ApiMetrics metrics;
 
+    private final SchemaReadyGate schemaReadyGate;
+
+    /**
+     * How long the first pass waits for the migrations before giving up and running anyway.
+     *
+     * <p><strong>SHORT, FOR THE SAME REASON THE SWEEP'S IS.</strong> A wait that is too
+     * short costs nothing — the pass fails, is logged, and the next pass succeeds. A wait
+     * that is too long ties up the scheduler's thread, and this task's interval is 60
+     * seconds.
+     */
+    private static final Duration SCHEMA_READY_TIMEOUT = Duration.ofSeconds(10);
+
     /**
      * Creates the sampler.
      *
      * @param sessionJdbcTemplate the SESSION pool's template — the pool whose role may
      *                            EXECUTE the counting function
      * @param metrics            the platform's meters
+     * @param schemaReadyGate    the latch the migration runner opens
      */
     public SessionActivitySampler(
             @Qualifier("sessionJdbcTemplate") JdbcTemplate sessionJdbcTemplate,
-            ApiMetrics metrics) {
+            ApiMetrics metrics,
+            SchemaReadyGate schemaReadyGate) {
         this.sessionJdbcTemplate = sessionJdbcTemplate;
         this.metrics = metrics;
+        this.schemaReadyGate = schemaReadyGate;
     }
 
     /**
@@ -88,6 +105,15 @@ public class SessionActivitySampler {
      */
     @Scheduled(fixedDelayString = "${ekyc.session.activity-sample-interval-ms:60000}")
     public void sample() {
+        // The counting function is created by migration V14, and the migrations run in
+        // an ApplicationRunner — AFTER the context refresh that activates this task. So
+        // the first pass used to fire before the function existed, and fail with
+        // "function session.active_session_counts() does not exist". It was invisible in
+        // an already-migrated environment and it is a real failure on every FRESH
+        // database. The gate is the fact rather than a guess about how long the
+        // migrations take. See SchemaReadyGate.
+        schemaReadyGate.awaitSchemaReady(SCHEMA_READY_TIMEOUT);
+
         try {
             Map<String, Long> counts = new java.util.LinkedHashMap<>();
             sessionJdbcTemplate.query(COUNT_SQL, rs -> {
