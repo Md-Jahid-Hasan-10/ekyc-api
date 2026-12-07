@@ -236,6 +236,27 @@ CREATE ROLE ekyc_audit_app LOGIN PASSWORD 'ekyc_local_dev' NOSUPERUSER NOCREATED
 CREATE SCHEMA audit AUTHORIZATION ekyc_audit_app;
 GRANT USAGE ON SCHEMA audit TO ekyc_audit_app;
 
+-- ---------------------------------------------------------------------------
+-- ekyc_audit_consumer — the worker's audit consumer, and the WRITER of the
+-- API's read projection (task 5.13).
+--
+-- It is a SEPARATE role from ekyc_audit_app, because it does TWO things:
+-- it writes `audit.audit_events` AND it writes `workflow.audit_projection`
+-- — the copy the API reads through `workflow.case_audit_view`. A role that
+-- could do both would be a role with rights on two schemas, which is exactly
+-- what the one-role-per-schema rule forbids.
+--
+-- It is created HERE, in the API's test init, because the API's test needs to
+-- write the projection the way the WORKER writes it — by an INSERT ... SELECT
+-- out of audit.audit_events — and that is a statement the consumer role has to
+-- be able to make. The worker's own migration
+-- (`audit/V3__grant_audit_projection.sql`) is what grants it the right on
+-- `workflow.audit_projection`; the API's V7 creates the table.
+-- ---------------------------------------------------------------------------
+CREATE ROLE ekyc_audit_consumer LOGIN PASSWORD 'ekyc_local_dev' NOSUPERUSER NOCREATEDB
+  NOCREATEROLE NOBYPASSRLS;
+GRANT USAGE ON SCHEMA audit TO ekyc_audit_consumer;
+
 CREATE ROLE ekyc_branch_app LOGIN PASSWORD 'ekyc_local_dev' NOSUPERUSER NOCREATEDB
   NOCREATEROLE NOBYPASSRLS;
 CREATE SCHEMA branch AUTHORIZATION ekyc_branch_app;
