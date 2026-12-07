@@ -92,7 +92,46 @@ controller end to end through the real HTTP stack: the two queues, the four-eyes
 the stale-write refusal, the role refusal, the reason-code requirement, and the case-not-in-
 queue refusal.
 
-**The API's full suite is 314 tests, 0 failures.**
+**The API's full suite is 859 tests, 0 failures** — 316 unit and 543 integration, via
+`./mvnw verify -Pintegration`, which is the CI gate.
+
+### Two CI failures this PR also fixes
+
+**`ActuatorHealthIT` had been failing on every run since 2026-12-03.** The test asked the
+ROOT endpoint for 200 and got 503, because the root endpoint aggregates EVERY registered
+contributor and the test environment has no Kafka and no Redis.
+
+> The root group cannot be narrowed, and that is the part worth knowing.
+
+The root path is served by the actuator's **primary** group, whose membership is hard-coded
+to include every contributor — it is not the `default` named group, and no property narrows
+it. Setting `management.endpoint.health.group.default.include` configures a named group the
+root path never consults, so it changed nothing. The contributors have to be switched off at
+the source instead, the way Boot's own contributors are: `management.health.<name>.enabled`.
+
+The Redis indicator is Boot's and already had that switch. The Kafka indicator is the API's
+own, and had none — so it now carries the same convention, which is what a custom indicator
+owes the platform it joins. The switch **defaults to enabled**, so the running service is
+unchanged: it still registers the indicator and still reports DOWN when it cannot reach the
+broker. Only an environment that explicitly opts out is affected.
+
+**The image build had never once succeeded.** It failed with:
+
+```
+ERROR: failed to calculate checksum of ref ...: "/.git": not found
+```
+
+The Dockerfile's `GIT_PATH` default is `../.git`, which assumes a context whose root is the
+PARENT of the API repository. In CI the API is checked out into `ekyc-api/`, so its `.git` is
+at `ekyc-api/.git`, and there is no `.git` at the context root at all. And `../.git`
+normalises to `/.git` **inside** the context — Docker clamps the `..` rather than escaping —
+which is why the error named a directory that plainly does not exist. CI now passes all
+three paths explicitly.
+
+Both fixes are verified against the real layout: the image build reproduces the exact CI
+error with the old arguments and completes all 21 steps with the new ones; and removing
+only the Kafka health switch makes the health test fail again with the original 503, so
+both switches are load-bearing and the green is not vacuous.
 
 ## Not in this PR
 
@@ -101,3 +140,4 @@ The web half — the pilot page and the reviewer app — is in `ekyc-web`, in
 (9.15), the performance tests (10.5) and the hardening buffer (10.9) are still open.
 
 🤖 Generated with [puku-cli](https://puku.sh)
+
