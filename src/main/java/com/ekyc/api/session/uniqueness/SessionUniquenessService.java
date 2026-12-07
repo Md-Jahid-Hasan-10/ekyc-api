@@ -21,9 +21,12 @@ import org.springframework.stereotype.Service;
  *       <td>The journey is running. A second one would be a second journey for the same
  *           customer, and the customer would have two handoff codes and no way to tell which
  *           is theirs.</td></tr>
- *   <tr><td>{@code ABANDONED}</td><td><strong>yes, inside the retry window</strong></td>
- *       <td>The customer stopped but has not been away long enough to have given up. The
- *           abandoned journey is still resumable, so it is still THE journey.</td></tr>
+ *   <tr><td>{@code ABANDONED}</td><td><strong>no</strong></td>
+ *       <td>PRD §13.4: "FAILED, ABANDONED, EXPIRED → Yes, immediately. A failed attempt is
+ *           not a customer relationship." The customer stopped — nothing was decided — so
+ *           they may start a fresh journey at once. They may ALSO return to the abandoned
+ *           journey and resume it: the resume path is additive, so the two do not compete.
+ *           </td></tr>
  *   <tr><td>{@code FAILED}</td><td><strong>no</strong></td>
  *       <td>A terminal failure is OUR failure, not the customer's. The customer must not be
  *           locked out by their own failure — that is the task's own words, and it is the
@@ -95,15 +98,11 @@ public class SessionUniquenessService {
 
     private final ResumeService resumeService;
 
-    private final UniquenessProperties properties;
-
     public SessionUniquenessService(
             UniquenessRepository repository,
-            ResumeService resumeService,
-            UniquenessProperties properties) {
+            ResumeService resumeService) {
         this.repository = repository;
         this.resumeService = resumeService;
-        this.properties = properties;
     }
 
     /**
@@ -114,7 +113,26 @@ public class SessionUniquenessService {
      * {@code IN_PROGRESS} — which is bounded by the session's own expiry and by whatever
      * moves it out of that state. There is no "the customer has been in progress for a week,
      * let them start again" rule, because an in-progress journey whose customer never came
-     * back is exactly the abandoned case, and the abandoned case has its own window.
+     * back is exactly the abandoned case, and the abandoned case does not block at all.
+     *
+     * <p><strong>AND THERE IS ONLY ONE THING THAT BLOCKS.</strong> PRD §13.4: "FAILED,
+     * ABANDONED, EXPIRED → Yes, immediately. A failed attempt is not a customer
+     * relationship."
+     *
+     * <p>So an {@code ABANDONED} session does NOT block, and neither does a
+     * {@code FAILED} one. The customer may start a fresh journey immediately, and they
+     * may ALSO return to the abandoned journey and resume it — the resume path is
+     * additive, so a new session and a resumed session can both be true at once, and
+     * neither breaks the other.
+     *
+     * <p><strong>THE 24-HOUR ABANDONED WINDOW THAT USED TO BE HERE IS GONE, AND IT
+     * WAS A DESIGN ERROR.</strong> It contradicted §13.4's "immediately" outright, and it
+     * was mutually exclusive with the abandonment sweep: a session swept to ABANDONED at
+     * expiry would block a new journey for 24 hours <em>after</em> the customer had
+     * already been away for the full session TTL — a 48-hour total block that no reading
+     * of the PRD supports. D112's rationale (the window matched the resume link's TTL)
+     * is superseded: blocking and resumability are separate questions, and the resume
+     * link is now what makes an abandoned journey resumable.
      *
      * <p>MUST run inside the tenant scope.
      *
@@ -126,20 +144,12 @@ public class SessionUniquenessService {
     public Optional<BlockingSession> findBlockingSession(UUID clientId, String customerReference,
             Instant now) {
 
-        Optional<BlockingSession> active = repository.findActive(clientId, customerReference);
-
-        if (active.isPresent()) {
-            return active;
-        }
-
-        // THE ABANDONED SESSION, AND ONLY INSIDE THE WINDOW.
+        // ONLY THE ACTIVE SESSION BLOCKS.
         //
-        // The window is measured BACKWARDS from now: an abandoned session updated before
-        // the cut-off is outside it. The cut-off is computed here and passed to the
-        // statement, so the comparison happens in the database against the same clock.
-        Instant windowStart = now.minus(properties.getAbandonedRetryWindow());
-
-        return repository.findAbandonedWithinWindow(clientId, customerReference, windowStart);
+        // The `now` parameter is kept because it is part of the method's contract and
+        // because a caller that passes it expects the check to be taken at that moment;
+        // but the rule no longer has a window to apply it to.
+        return repository.findActive(clientId, customerReference);
     }
 
     /**

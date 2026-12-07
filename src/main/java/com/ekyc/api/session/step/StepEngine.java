@@ -3,12 +3,14 @@ package com.ekyc.api.session.step;
 import com.ekyc.api.observability.ApiMetrics;
 import com.ekyc.api.session.SessionExceptions;
 import com.ekyc.api.session.SessionTenantScope;
+import com.ekyc.api.session.terminal.SessionTerminalStatusService;
 import com.ekyc.contracts.domain.ReasonCode;
 import com.ekyc.contracts.domain.StepType;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import org.slf4j.Logger;
@@ -96,6 +98,21 @@ public class StepEngine {
     private final SessionTenantScope tenantScope;
 
     /**
+     * The session's own terminal status.
+     *
+     * <p><strong>OPTIONAL, AND THE NULL CHECK IS LOAD-BEARING IN THE OTHER
+     * DIRECTION.</strong> A missing terminal-status service means the session row is
+     * never marked FAILED — so the customer is refused with "this step cannot be
+     * attempted again" while the bank reads the record as IN_PROGRESS. That is a
+     * contradiction the bank would read as "still running".
+     *
+     * <p>So the absence is handled by a WARN log and nothing else, because a test that
+     * exercises the step engine's gates has no session row to mark. The production
+     * wiring always supplies one, and the scenario suite proves it does.
+     */
+    private final SessionTerminalStatusService terminalStatusService;
+
+    /**
      * The platform's meters. Optional, because this class is constructed directly in
      * tests with no Spring context — a required dependency here would mean every test
      * that exercises the step engine had to build a MeterRegistry first.
@@ -109,7 +126,7 @@ public class StepEngine {
 
     public StepEngine(StepRegistry registry, SessionStepRepository repository,
             SessionTenantScope tenantScope) {
-        this(registry, repository, tenantScope, null);
+        this(registry, repository, tenantScope, null, null);
     }
 
     /**
@@ -127,10 +144,30 @@ public class StepEngine {
     @org.springframework.beans.factory.annotation.Autowired
     public StepEngine(StepRegistry registry, SessionStepRepository repository,
             SessionTenantScope tenantScope, ApiMetrics metrics) {
+        this(registry, repository, tenantScope, metrics, null);
+    }
+
+    /**
+     * Creates a step engine that also marks the session's terminal status.
+     *
+     * <p>This is the constructor the production wiring uses. The four-argument one is
+     * kept so that a test which exercises the step engine's gates alone does not have
+     * to build a terminal-status service — the gates are the same either way.
+     *
+     * @param registry             the platform's step registry
+     * @param repository           the step rows
+     * @param tenantScope          the tenant scope
+     * @param metrics              the platform's meters, or null
+     * @param terminalStatusService the session's terminal status, or null
+     */
+    public StepEngine(StepRegistry registry, SessionStepRepository repository,
+            SessionTenantScope tenantScope, ApiMetrics metrics,
+            SessionTerminalStatusService terminalStatusService) {
         this.registry = registry;
         this.repository = repository;
         this.tenantScope = tenantScope;
         this.metrics = metrics;
+        this.terminalStatusService = terminalStatusService;
     }
 
     /**
@@ -180,6 +217,21 @@ public class StepEngine {
      * <p>Split out so that the timer wraps the whole attempt and the completion counter
      * fires only after the write — which is not expressible if the two are interleaved
      * in one method body.
+     *
+     * <p><strong>THE SCOPE RETURNS A DECISION AND THE REFUSAL IS THROWN OUTSIDE IT.</strong>
+     *
+     * <p>This is the house rule, and it exists because the platform was burned by the
+     * opposite ordering. The OTP module's attempt counter was lost exactly this way: the
+     * counter was incremented inside the tenant scope and the refusal was thrown inside
+     * it too, and a {@code TransactionTemplate} rolls back on any unchecked exception
+     * propagating out of the callback — so the increment never reached the disk and the
+     * brute-force lockout did not exist (MASTER.md D99).
+     *
+     * <p>The same trap is waiting here. The step engine has to WRITE the session's
+     * terminal status — the fact that a step failed definitively and the journey is
+     * over — and that write must survive the refusal that follows it. So the scope's
+     * work decides, writes and RETURNS; the refusal is raised after the transaction has
+     * committed.
      */
     private StepAttempt attemptWithoutMetrics(UUID clientId, UUID sessionId, StepType stepType,
             StepOutcome outcome) {
@@ -190,7 +242,7 @@ public class StepEngine {
                         "There is no step of type " + stepType + " in this platform.",
                         Map.of("stepType", stepType.name())));
 
-        return tenantScope.inScope(clientId, () -> {
+        AttemptDecision decision = tenantScope.inScope(clientId, () -> {
 
             SessionStep step = repository.step(sessionId, stepType)
                     .orElseThrow(() -> new SessionExceptions.Unprocessable(
@@ -236,31 +288,57 @@ public class StepEngine {
                                 "completedAt", String.valueOf(step.completedAt())));
             }
 
+            Instant now = Instant.now();
+
             // GATE 4 — RETRYABILITY.
             //
             // A step that failed and may not be retried is refused outright. A step that
             // failed and may be retried is refused when the budget is spent.
+            //
+            // AND THE SESSION IS MARKED FAILED HERE — INSIDE THE SCOPE, BUT ONLY ON
+            // THE BRANCH THAT ACTUALLY REFUSES.
+            //
+            // A step that has already failed AND cannot be attempted again IS a session
+            // that has failed, and the session row has to say so. If the refusal were
+            // raised without this write, the customer would be told "this step cannot be
+            // attempted again" while the bank's record still says IN_PROGRESS — a
+            // contradiction the bank would read as "still running".
+            //
+            // The write goes through the same scope, so it commits with everything else,
+            // and the refusal is raised after the commit.
+            //
+            // "ONLY ON THE BRANCH THAT ACTUALLY REFUSES" IS LOAD-BEARING, AND IT WAS A
+            // REAL DEFECT HERE. This gate is REACHED whenever the step already reads
+            // FAILED — which is true on the SECOND attempt of a retryable step, long
+            // before its budget is spent. Marking the session FAILED on entry would end
+            // a journey with two attempts still remaining: the customer would be told
+            // "failed" while the platform was still happy to let them try again, and the
+            // bank would read a failure for a customer about to succeed.
+            //
+            // So the write sits with each refusal, not above them.
             if (step.status() == StepStatus.FAILED) {
                 if (!definition.retryable()) {
-                    throw new SessionExceptions.Unprocessable(
+                    ensureSessionFailed(clientId, sessionId, stepType, now);
+
+                    return AttemptDecision.refused(new SessionExceptions.Unprocessable(
                             STEP_NOT_RETRYABLE,
                             "The " + stepType + " step failed and cannot be attempted again.",
                             Map.of("stepType", stepType.name(),
-                                    "reasonCode", ReasonCode.STEP_RETRY_LIMIT_EXCEEDED.code()));
+                                    "reasonCode", ReasonCode.STEP_RETRY_LIMIT_EXCEEDED.code())));
                 }
                 if (step.attempts() >= definition.maxAttempts()) {
-                    throw new SessionExceptions.Unprocessable(
+                    ensureSessionFailed(clientId, sessionId, stepType, now);
+
+                    return AttemptDecision.refused(new SessionExceptions.Unprocessable(
                             STEP_RETRY_LIMIT_EXCEEDED,
                             "The " + stepType + " step has been attempted "
                                     + step.attempts() + " times, which is its limit.",
                             Map.of("stepType", stepType.name(),
                                     "attempts", step.attempts(),
                                     "maxAttempts", definition.maxAttempts(),
-                                    "reasonCode", ReasonCode.STEP_RETRY_LIMIT_EXCEEDED.code()));
+                                    "reasonCode", ReasonCode.STEP_RETRY_LIMIT_EXCEEDED.code())));
                 }
             }
-
-            Instant now = Instant.now();
 
             // THE ATTEMPT IS RECORDED AND THE BUDGET IS ENFORCED IN ONE STATEMENT.
             //
@@ -274,13 +352,32 @@ public class StepEngine {
             if (recorded.isEmpty()) {
                 log.info("Attempt at step {} for session {} was refused — the attempt budget "
                         + "was exhausted by a concurrent attempt.", stepType, sessionId);
-                throw new SessionExceptions.Unprocessable(
+
+                // THE CONCURRENT ATTEMPT MAY HAVE SUCCEEDED. So the step's state is
+                // RE-READ, and the session is marked FAILED only if the row now really
+                // reads FAILED with its budget spent.
+                //
+                // The empty return does NOT imply a failure: the concurrent writer may
+                // have been a SUCCESSFUL attempt that took the last slot, in which case
+                // the session is not failed at all, and marking it FAILED would be a lie
+                // the bank would read.
+                Optional<SessionStep> current = repository.step(sessionId, stepType);
+
+                boolean definitivelyFailed = current.isPresent()
+                        && current.get().status() == StepStatus.FAILED
+                        && current.get().attempts() >= definition.maxAttempts();
+
+                if (definitivelyFailed) {
+                    ensureSessionFailed(clientId, sessionId, stepType, now);
+                }
+
+                return AttemptDecision.refused(new SessionExceptions.Unprocessable(
                         STEP_RETRY_LIMIT_EXCEEDED,
                         "The " + stepType + " step has been attempted "
                                 + definition.maxAttempts() + " times, which is its limit.",
                         Map.of("stepType", stepType.name(),
                                 "maxAttempts", definition.maxAttempts(),
-                                "reasonCode", ReasonCode.STEP_RETRY_LIMIT_EXCEEDED.code()));
+                                "reasonCode", ReasonCode.STEP_RETRY_LIMIT_EXCEEDED.code())));
             }
 
             // THE EVIDENCE IS APPENDED, NOT OVERWRITTEN.
@@ -292,14 +389,62 @@ public class StepEngine {
                     outcome.resultJson(), outcome.providerName(), outcome.modelVersion(),
                     outcome.reasonCode(), outcome.reasonDetail());
 
+            // THE SESSION IS MARKED FAILED — WHEN THE STEP FAILED DEFINITIVELY.
+            //
+            // "DEFINITIVELY" IS THE WHOLE OF IT. A step that failed once and may be
+            // retried has two attempts left; the customer may well pass it on the next
+            // try, and marking the session FAILED would end a journey that is still
+            // live. So the session is marked FAILED only when the step cannot be
+            // attempted again — either because the step is not retryable, or because
+            // this attempt spent the last of its budget.
+            //
+            // The step type is written in the StepType vocabulary, which is the SAME
+            // vocabulary `workflow.kyc_applications.failed_at_step` uses, so the two
+            // sides of the merged view can be COALESCEd coherently.
+            if (outcome.status() == StepStatus.FAILED
+                    && (!definition.retryable()
+                            || recorded.get().attempts() >= definition.maxAttempts())) {
+                ensureSessionFailed(clientId, sessionId, stepType, now);
+            }
+
             log.info("Step {} for session {} recorded as {} (attempt {} of {}).",
                     stepType, sessionId, outcome.status(),
                     recorded.get().attempts(), definition.maxAttempts());
 
-            return new StepAttempt(stepType, outcome.status(), recorded.get().attempts(),
-                    definition.maxAttempts(), outcome.reasonCode(), outcome.providerName(),
-                    outcome.modelVersion());
+            return AttemptDecision.attempted(new StepAttempt(stepType, outcome.status(),
+                    recorded.get().attempts(), definition.maxAttempts(), outcome.reasonCode(),
+                    outcome.providerName(), outcome.modelVersion()));
         });
+
+        // THE REFUSAL IS RAISED OUTSIDE THE SCOPE — AFTER THE COMMIT.
+        //
+        // This is the whole point of the shape. Inside the scope, the decision was taken
+        // and the writes were made; the transaction has committed; and only now is the
+        // refusal raised. A refusal raised inside the scope would roll back the
+        // session's FAILED status — and the customer's refusal and the bank's record
+        // would disagree.
+        if (decision.refusal() != null) {
+            throw decision.refusal();
+        }
+
+        return decision.attempt();
+    }
+
+    /**
+     * Marks the session FAILED, if the platform has a terminal-status service.
+     *
+     * <p><strong>THE WRITE IS INSIDE THE CALLING SCOPE, AND IT MUST STAY THERE.</strong>
+     * The session's terminal status and the step attempt are one fact — "this journey
+     * stopped here" — and they commit together.
+     */
+    private void ensureSessionFailed(UUID clientId, UUID sessionId, StepType stepType,
+            Instant now) {
+        if (terminalStatusService == null) {
+            log.warn("Session {} reached a terminal step failure but no terminal-status "
+                    + "service is wired, so the session row was left as it was.", sessionId);
+            return;
+        }
+        terminalStatusService.markFailed(clientId, sessionId, stepType.name(), now);
     }
 
     /**
@@ -440,6 +585,39 @@ public class StepEngine {
             String modelVersion,
             String reasonCode,
             String reasonDetail) {
+    }
+
+    /**
+     * What the tenant scope decided, returned so the refusal can be raised AFTER the
+     * transaction has committed.
+     *
+     * <p><strong>THIS IS THE HOUSE PATTERN, AND IT IS HERE BECAUSE THE PLATFORM HAS
+     * ALREADY BEEN BURNED BY THE OPPOSITE.</strong> See
+     * {@code ResumeService}'s "the scope DECIDES and COMMITS, and the refusal is raised
+     * afterwards, outside the transaction", and MASTER.md D99 for the OTP attempt
+     * counter that was lost to a refusal thrown inside the scope.
+     *
+     * <p>Exactly one of the two is present: an attempt carries an attempt and no
+     * refusal, and a refusal carries a refusal and no attempt.
+     *
+     * @param attempt the recorded attempt, or null if the attempt was refused
+     * @param refusal the refusal to raise outside the scope, or null
+     */
+    public record AttemptDecision(StepAttempt attempt, SessionExceptions.Unprocessable refusal) {
+
+        /**
+         * A decision that records an attempt.
+         */
+        public static AttemptDecision attempted(StepAttempt attempt) {
+            return new AttemptDecision(attempt, null);
+        }
+
+        /**
+         * A decision that refuses the attempt.
+         */
+        public static AttemptDecision refused(SessionExceptions.Unprocessable refusal) {
+            return new AttemptDecision(null, refusal);
+        }
     }
 
     /**

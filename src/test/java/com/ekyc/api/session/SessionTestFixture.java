@@ -8,8 +8,9 @@ import com.ekyc.api.session.otp.OtpSender;
 import com.ekyc.api.session.resume.ResumeProperties;
 import com.ekyc.api.session.resume.ResumeRepository;
 import com.ekyc.api.session.resume.ResumeService;
+import com.ekyc.api.session.terminal.SessionTerminalRepository;
+import com.ekyc.api.session.terminal.SessionTerminalStatusService;
 import com.ekyc.api.session.uniqueness.SessionUniquenessService;
-import com.ekyc.api.session.uniqueness.UniquenessProperties;
 import com.ekyc.api.session.uniqueness.UniquenessRepository;
 import com.ekyc.contracts.envelope.Environment;
 import java.time.Duration;
@@ -53,19 +54,6 @@ public final class SessionTestFixture {
      * @return the service under test, plus the pieces a test may need to inspect
      */
     public static Wiring build(DataSource sessionDataSource, DataSource clientDataSource) {
-        return build(sessionDataSource, clientDataSource, Duration.ofHours(24));
-    }
-
-    /**
-     * Builds a session service with the whole graph wired, and an explicit retry window.
-     *
-     * @param sessionDataSource  the session schema's app DataSource
-     * @param clientDataSource   the client schema's app DataSource
-     * @param abandonedRetryWindow how long an ABANDONED session still blocks
-     * @return the wiring
-     */
-    public static Wiring build(DataSource sessionDataSource, DataSource clientDataSource,
-            Duration abandonedRetryWindow) {
 
         GatewayProperties gatewayProperties = new GatewayProperties();
         gatewayProperties.setEnvironment(Environment.SANDBOX);
@@ -113,14 +101,15 @@ public final class SessionTestFixture {
                 tenantScope,
                 sessionProperties);
 
-        UniquenessProperties uniquenessProperties = new UniquenessProperties();
-        uniquenessProperties.setAbandonedRetryWindow(abandonedRetryWindow);
-
         UniquenessRepository uniquenessRepository =
                 new UniquenessRepository(sessionTemplate);
 
         SessionUniquenessService uniquenessService = new SessionUniquenessService(
-                uniquenessRepository, resumeService, uniquenessProperties);
+                uniquenessRepository, resumeService);
+
+        SessionTerminalStatusService terminalStatusService =
+                new SessionTerminalStatusService(
+                        new SessionTerminalRepository(sessionTemplate));
 
         SessionService sessionService = new SessionService(
                 sessionTemplate, clientTemplate, tenantScope, clientTenantScope,
@@ -128,7 +117,7 @@ public final class SessionTestFixture {
 
         return new Wiring(sessionService, resumeService, uniquenessService,
                 uniquenessRepository, tenantScope, sessionTemplate, clientTemplate,
-                sessionProperties, encryption);
+                sessionProperties, encryption, terminalStatusService);
     }
 
     /**
@@ -166,6 +155,7 @@ public final class SessionTestFixture {
      * @param clientTemplate      the client schema's template
      * @param sessionProperties   the session properties
      * @param encryption          the field encryption service
+     * @param terminalStatusService the session's terminal status
      */
     public record Wiring(
             SessionService sessionService,
@@ -176,6 +166,7 @@ public final class SessionTestFixture {
             JdbcTemplate sessionTemplate,
             JdbcTemplate clientTemplate,
             SessionProperties sessionProperties,
-            FieldEncryptionService encryption) {
+            FieldEncryptionService encryption,
+            SessionTerminalStatusService terminalStatusService) {
     }
 }

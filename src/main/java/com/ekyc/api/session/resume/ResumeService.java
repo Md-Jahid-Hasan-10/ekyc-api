@@ -123,9 +123,28 @@ public class ResumeService {
     private static final int TOKEN_BYTES = 32;
 
     /**
-     * The session's status when it may still be resumed.
+     * The session's status when its journey is running.
      */
     private static final String STATUS_IN_PROGRESS = "IN_PROGRESS";
+
+    /**
+     * The session's status when the customer walked away.
+     *
+     * <p><strong>AN ABANDONED SESSION IS STILL RESUMABLE, AND THAT IS THE POINT.</strong>
+     * PRD §5.5: "The customer may abandon at any point. They can return later and
+     * resume." The resume link exists <em>precisely</em> for the customer who walked
+     * away — a link handed to a customer who is still working through their journey
+     * would be pointless.
+     *
+     * <p>So a session that the abandonment sweep marked ABANDONED may still be
+     * resumed, and the redemption sets it back to {@code IN_PROGRESS}. A customer who
+     * comes back gets their journey back, not a new one.
+     *
+     * <p>A FAILED session is NOT resumable, and deliberately so: a step definitively
+     * failed, so the journey must restart. PRD §13.4 gives the customer a fresh journey
+     * immediately, so nobody is locked out.
+     */
+    private static final String STATUS_ABANDONED = "ABANDONED";
 
     /**
      * The channel a resume token is delivered on when it is texted.
@@ -372,7 +391,7 @@ public class ResumeService {
                 return List.<ResumeRepository.SessionIdentity>of();
             }
 
-            // THE SESSION MUST STILL BE LIVE. Scenario #6.
+            // THE SESSION MUST STILL BE RESUMABLE. Scenario #6.
             //
             // This read is on the SAME connection as the redemption, inside the same
             // transaction, inside the tenant's scope — so it cannot be fooled by a
@@ -380,7 +399,7 @@ public class ResumeService {
             Optional<ResumeRepository.SessionIdentity> session =
                     repository.findSession(target.clientId(), sessionId.get());
 
-            if (session.isEmpty() || !STATUS_IN_PROGRESS.equals(session.get().status())) {
+            if (session.isEmpty() || !isResumable(session.get().status())) {
                 return List.<ResumeRepository.SessionIdentity>of();
             }
 
@@ -391,16 +410,19 @@ public class ResumeService {
             // the token the customer had before they abandoned the journey stops working
             // and there is never a second live credential for the same session.
             //
-            // THE REPLACEMENT'S OWN WHERE CLAUSE REQUIRES `status = 'IN_PROGRESS'` TOO.
+            // THE REPLACEMENT'S OWN WHERE CLAUSE ADMITS THE SAME TWO STATUSES.
             // The status was read a moment ago on this same connection, so the second
             // condition is normally the same fact — but the write itself refuses to touch
-            // a session that is no longer live, so the guard does not depend on the read
-            // being fresh.
+            // a session that is no longer resumable, so the guard does not depend on the
+            // read being fresh.
+            //
+            // AND THE REPLACEMENT SETS THE SESSION BACK TO `IN_PROGRESS`. The customer
+            // came back; the journey is live again.
             boolean replaced = repository.replaceSessionToken(target.clientId(),
                     session.get().sessionId(), FieldEncryptionService.hash(sessionToken), now);
 
             if (!replaced) {
-                // The session stopped being IN_PROGRESS between the read and the write.
+                // The session stopped being resumable between the read and the write.
                 // The replacement matched zero rows, so no token was minted — and the
                 // redemption is rolled back with it, because the whole scope is one
                 // transaction. The link stays unspent, which is correct: the session
@@ -414,7 +436,7 @@ public class ResumeService {
 
         if (rows.isEmpty()) {
             log.info("Resume refused for session {} — the token was already spent, the "
-                    + "session is no longer IN_PROGRESS, or the session does not exist.",
+                    + "session is no longer resumable, or the session does not exist.",
                     target.sessionId());
             throw new SessionExceptions.Unprocessable(RESUME_INVALID,
                     "That resume link is not valid. It may have expired, or it may already "
@@ -724,12 +746,12 @@ public class ResumeService {
                         Map.of()));
             }
 
-            // THE SESSION MUST STILL BE LIVE. Scenario #6, on the OTP path as well as
-            // the link path.
+            // THE SESSION MUST STILL BE RESUMABLE. Scenario #6, on the OTP path as well
+            // as the link path.
             Optional<ResumeRepository.SessionIdentity> session =
                     repository.findSession(candidate.clientId(), candidate.sessionId());
 
-            if (session.isEmpty() || !STATUS_IN_PROGRESS.equals(session.get().status())) {
+            if (session.isEmpty() || !isResumable(session.get().status())) {
                 return refused(new SessionExceptions.Unprocessable(RESUME_OTP_INVALID,
                         "That code is not correct. Check it and try again.",
                         Map.of()));
@@ -759,6 +781,27 @@ public class ResumeService {
     // -------------------------------------------------------------------------
     //  Helpers
     // -------------------------------------------------------------------------
+
+    /**
+     * Whether a session's status still allows it to be resumed.
+     *
+     * <p><strong>RESUMABLE, NOT LIVE — AND THE DIFFERENCE MATTERS.</strong>
+     *
+     * <p>{@code IN_PROGRESS} is resumable: the journey is running and the customer can
+     * pick it up.
+     *
+     * <p>{@code ABANDONED} is resumable: the customer walked away, or the session
+     * expired, and PRD §5.5 promises they can return later and resume. The resume link
+     * exists precisely for them.
+     *
+     * <p>Everything else is not. {@code FAILED} is deliberately absent — a step
+     * definitively failed, so the journey must restart, and PRD §13.4 gives the customer
+     * a fresh one immediately so nobody is locked out. {@code PENDING_MAKER} and the
+     * review statuses are the bank's to decide, not the customer's to resume.
+     */
+    private static boolean isResumable(String status) {
+        return STATUS_IN_PROGRESS.equals(status) || STATUS_ABANDONED.equals(status);
+    }
 
     /**
      * A decision to refuse, with nothing confirmed.

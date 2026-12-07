@@ -1,0 +1,117 @@
+-- =====================================================================
+--  db/migration/session/V19__add_failed_at_step_to_kyc_sessions.sql
+--
+--  THE SESSION-SIDE `failed_at_step` — WHY IT HAS TO EXIST.
+--
+--  -------------------------------------------------------------------
+--  THE PROBLEM THIS COLUMN SOLVES
+--
+--  PRD §24.7 scenario #9: "A failed pre-review step produces a
+--  bank-visible FAILED record with `failedAtStep`."
+--
+--  The bank's record is `workflow.kyc_record_view` — a MERGED view
+--  over `session.kyc_sessions` and `workflow.kyc_applications`.
+--
+--  And a FAILED PRE-REVIEW STEP has NO APPLICATION. The application is
+--  created by the SUBMISSION path — a customer who failed a step never
+--  submitted, so there is nothing to review and nothing to record on
+--  the workflow side.
+--
+--  So for exactly the records scenario #9 is about, the view's
+--  `failed_at_step` column had only ONE source — the application's —
+--  and that source is NULL. The view read:
+--
+--      a.failed_at_step  AS failed_at_step
+--
+--  A session that failed `FACE_MATCH` produced a bank-visible record
+--  with `status = FAILED` and `failedAtStep = NULL`.
+--
+--  THE BANK WAS TOLD THE CUSTOMER FAILED BUT NOT WHY. That is not a
+--  missing column; it is a missing record. The bank can see that the
+--  attempt failed and can see which customer it was, and cannot see
+--  which step stopped them — which is the one fact the bank needs in
+--  order to decide whether to accept the customer on another document.
+--
+--  -------------------------------------------------------------------
+--  WHY THE COLUMN LIVES ON THE SESSION AND NOT ONLY ON THE VIEW
+--
+--  The obvious alternative is to make the view join the step results
+--  and derive the failed step. Rejected for two reasons.
+--
+--  First: the step results are a HISTORY — one row per attempt. A
+--  session that failed twice and then succeeded has three rows. The
+--  view would have to pick the LAST failed one, and "last" is an
+--  ordering the view would have to define. A stored column says it
+--  once, at the moment it was true.
+--
+--  Second, and decisively: the view is READ by `ekyc_record_view` —
+--  a role granted SELECT on two tables and nothing else. It has no
+--  privilege on `session.step_results`, so it could not read them
+--  even if it wanted to. Deriving the fact in the view would mean
+--  widening a role whose narrowness is the whole of its safety
+--  argument (see `record/V1__create_kyc_record_view.sql`, lines
+--  96-111 and 196-207).
+--
+--  So the fact is STORED, once, on the side that owns the journey.
+--
+--  -------------------------------------------------------------------
+--  WHY IT IS NULLABLE AND WHY THERE IS NO BACKFILL
+--
+--  Nullable, because the overwhelming majority of sessions have no
+--  failed step: a session in progress has none, an abandoned session
+--  has none, and a submitted session has none (the submission path
+--  only runs for a session that passed every step).
+--
+--  No backfill, because a backfill would have to GUESS which step
+--  failed a session that failed before this column existed. Guessing
+--  a `failed_at_step` and writing it into an audit-visible column is
+--  worse than leaving it NULL: a NULL says "this session predates
+--  the column", and a wrong value says "the customer's face match
+--  failed" about a session whose face match may have passed.
+--
+--  -------------------------------------------------------------------
+--  THE CHECK CONSTRAINT — THE TWO FACTS CANNOT DISAGREE
+--
+--  `failed_at_step IS NULL OR status IN ('FAILED', 'ABANDONED')`
+--
+--  A non-null `failed_at_step` implies a session that stopped. That
+--  mirrors the constraint on `workflow.kyc_applications`, so the two
+--  sides speak the same rule and the COALESCE in the view has a
+--  coherent input.
+--
+--  Why ABANDONED is allowed even though it has no failed step: the
+--  constraint permits the column to be non-null for it, so the
+--  constraint does not have to be re-derived when the two facts
+--  change separately. The sweep that writes ABANDONED writes a NULL
+--  `failed_at_step` — an abandoned session has no failed step — and
+--  this constraint does not prevent that.
+--
+--  The constraint is added as a separate statement rather than inline
+--  in the ALTER TABLE so that the column and the rule are two
+--  readable steps in the history, and so that the rule's name is
+--  visible in `pg_constraint` by name rather than by convention.
+-- =====================================================================
+
+ALTER TABLE session.kyc_sessions
+    ADD COLUMN failed_at_step text;
+
+-- The constraint is NOT VALID, and then validated separately.
+--
+-- That is deliberate for the same reason the column has no backfill:
+-- on a database that already holds sessions, adding the constraint
+-- as VALID would fail if any existing row carried a `failed_at_step`
+-- without a matching status. `NOT VALID` then `VALIDATE CONSTRAINT`
+-- takes an ACCESS EXCLUSIVE lock only briefly, and the validation
+-- itself takes a weaker one.
+--
+-- On a fresh database — which is every CI run and every new
+-- deployment — there are no rows to violate it, so the validation
+-- succeeds immediately. The two-statement form is what makes the
+-- migration safe on a database that is already live, and it costs
+-- nothing on one that is not.
+ALTER TABLE session.kyc_sessions
+    ADD CONSTRAINT chk_kyc_sessions_failed_at_step
+    CHECK (failed_at_step IS NULL OR status IN ('FAILED', 'ABANDONED')) NOT VALID;
+
+ALTER TABLE session.kyc_sessions
+    VALIDATE CONSTRAINT chk_kyc_sessions_failed_at_step;

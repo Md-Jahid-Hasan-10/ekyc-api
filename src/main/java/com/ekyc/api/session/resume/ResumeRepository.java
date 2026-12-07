@@ -204,10 +204,26 @@ public class ResumeRepository {
     /**
      * The replacement of the session's token hash.
      *
-     * <p><strong>THE WHERE CLAUSE IS THE GUARD, AND IT IS THE SAME GUARD THE REDEMPTION
-     * USES.</strong> The session must be {@code IN_PROGRESS}, so a session that completed
-     * between the redemption and this write is not given a fresh token — and a session
-     * that completed long ago is not resurrected by a stale resume link.
+     * <p><strong>THE WHERE CLAUSE IS THE GUARD, AND IT ADMITS TWO STATUSES, NOT
+     * ONE.</strong>
+     *
+     * <p>The session must be resumable: {@code IN_PROGRESS} (the journey is running)
+     * or {@code ABANDONED} (the customer walked away, or the session expired, and the
+     * journey is still resumable). PRD §5.5 says "The customer may abandon at any
+     * point. They can return later and resume" — and the resume link exists
+     * <em>precisely</em> for the customer who walked away. A guard that admitted only
+     * {@code IN_PROGRESS} would kill the abandoned customer's only way back.
+     *
+     * <p>So the guard is "resumable", not "live". A session that COMPLETED between the
+     * redemption and this write is still not given a fresh token, and a session that
+     * completed long ago is not resurrected by a stale resume link — because neither
+     * {@code PENDING_MAKER} nor {@code ACCEPTED} nor {@code REJECTED} nor
+     * {@code FAILED} is in the list.
+     *
+     * <p><strong>AND A RESUMED SESSION BECOMES {@code IN_PROGRESS} AGAIN.</strong> The
+     * customer came back. The journey is live again, and the bank must read it as
+     * live — a session that says ABANDONED while the customer is actively working
+     * through it is a record of a journey that is happening.
      *
      * <p><strong>IT REPLACES THE HASH; IT NEVER ADDS A SECOND ONE.</strong> The row
      * carries ONE session token. A resumed session gets a FRESH one and the old hash is
@@ -216,8 +232,9 @@ public class ResumeRepository {
      */
     private static final String REPLACE_SESSION_TOKEN_SQL = """
             UPDATE session.kyc_sessions
-            SET session_token_hash = ?, updated_at = ?
-            WHERE id = ? AND client_id = ? AND status = 'IN_PROGRESS'
+            SET session_token_hash = ?, updated_at = ?, status = 'IN_PROGRESS'
+            WHERE id = ? AND client_id = ?
+              AND status IN ('IN_PROGRESS', 'ABANDONED')
             """;
 
     /**

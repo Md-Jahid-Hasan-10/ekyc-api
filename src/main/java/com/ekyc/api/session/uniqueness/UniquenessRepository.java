@@ -91,25 +91,6 @@ public class UniquenessRepository {
             """;
 
     /**
-     * The lookup for an ABANDONED session that is still inside the retry window.
-     *
-     * <p><strong>THE WINDOW IS IN THE STATEMENT, AND IT IS THE SAME WINDOW THE SERVICE
-     * USES.</strong> The service passes the cut-off instant; the statement compares against
-     * it. There is no second place where "how long is an abandoned session still
-     * blocking" is written down.
-     */
-    private static final String FIND_ABANDONED_SQL = """
-            SELECT id, status, expires_at, created_at, updated_at
-            FROM session.kyc_sessions
-            WHERE client_id = ?
-              AND customer_reference = ?
-              AND status = 'ABANDONED'
-              AND updated_at >= ?
-            ORDER BY updated_at DESC
-            LIMIT 1
-            """;
-
-    /**
      * The lookup for the session that won a race the caller lost.
      *
      * <p><strong>THIS IS A SEPARATE STATEMENT FROM THE INSERT ON PURPOSE.</strong> The
@@ -191,26 +172,6 @@ public class UniquenessRepository {
         List<BlockingSession> rows = sessionJdbcTemplate.query(FIND_ACTIVE_SQL,
                 (resultSet, rowNum) -> read(resultSet),
                 clientId, customerReference);
-        return rows.stream().findFirst();
-    }
-
-    /**
-     * Finds the ABANDONED session for a customer reference, if it is still inside the
-     * retry window.
-     *
-     * <p>MUST run inside the tenant scope.
-     *
-     * @param clientId         the tenant
-     * @param customerReference the bank's identifier for the customer
-     * @param windowStart      the cut-off: an abandoned session updated before this instant
-     *                         is outside the window
-     * @return the blocking session, or empty
-     */
-    public Optional<BlockingSession> findAbandonedWithinWindow(UUID clientId,
-            String customerReference, Instant windowStart) {
-        List<BlockingSession> rows = sessionJdbcTemplate.query(FIND_ABANDONED_SQL,
-                (resultSet, rowNum) -> read(resultSet),
-                clientId, customerReference, Timestamp.from(windowStart));
         return rows.stream().findFirst();
     }
 

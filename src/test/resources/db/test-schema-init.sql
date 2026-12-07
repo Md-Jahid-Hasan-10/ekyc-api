@@ -87,6 +87,59 @@ GRANT USAGE ON SCHEMA session TO ekyc_session_app;
 CREATE ROLE ekyc_session_metrics NOLOGIN NOSUPERUSER NOCREATEDB
   NOCREATEROLE BYPASSRLS;
 
+-- ---------------------------------------------------------------------------
+-- `ekyc_session_sweeper` — the WRITER role for the abandonment sweep.
+--
+-- It is a SECOND NOLOGIN BYPASSRLS role, and it is deliberately NOT the same
+-- role as `ekyc_session_metrics`. The metrics role is documented as a
+-- READ-ONLY discovery role — "COUNTS, not rows and not identifiers" — and
+-- the sweep WRITES. Giving the metrics role UPDATE would change the
+-- character of a role whose entire safety argument is that it can do
+-- nothing but count, and it would make V14's "must own exactly one
+-- function" assertion false — and V14 is an APPLIED migration, whose
+-- checksum cannot change without Flyway refusing to run.
+--
+-- So the correction is forward-only: a new role, with its own guard in
+-- `V20__create_abandonment_sweep_function.sql`.
+--
+-- The same three properties as the metrics role, and they are load-bearing:
+--
+--   NOLOGIN     — it cannot be connected to, so its UPDATE privilege is
+--                 reachable only through the function it owns. A role that
+--                 can log in is a role whose UPDATE can be aimed at any
+--                 session row in the platform.
+--   BYPASSRLS   — the sweep touches every tenant's expired sessions at
+--                 once, which is precisely what the tenant-scoped roles
+--                 cannot do.
+--   minimal     — SELECT and UPDATE on `session.kyc_sessions` and nothing
+--                 else. The migration FAILS LOUDLY if this role is missing,
+--                 if it can log in, or if it holds anything beyond that.
+--
+-- The production counterpart is
+-- `ekyc-platform-infra/init/03-api-metrics-roles.sql`. The two must agree:
+-- a role that exists in one and not the other means the migration suite
+-- passes in CI and fails against the deployed database, or the reverse.
+-- ---------------------------------------------------------------------------
+CREATE ROLE ekyc_session_sweeper NOLOGIN NOSUPERUSER NOCREATEDB
+  NOCREATEROLE BYPASSRLS;
+
+-- USAGE on the `session` schema is REQUIRED for BOTH discovery roles, and the
+-- reason is a property of how a SECURITY DEFINER function runs: its body
+-- executes with its OWNER's privileges, so the body's `session.kyc_sessions`
+-- reference has to be resolvable against the `session` schema BY THAT OWNER.
+--
+-- Without USAGE the function fails at runtime with "permission denied for
+-- schema session" -- for EVERY caller, including the API's own session role,
+-- which does have USAGE itself and therefore does not reveal whose privilege
+-- is missing.
+--
+-- This mirrors `ekyc-platform-infra/init/03-api-metrics-roles.sql`, which
+-- grants it to both roles. The fixture must agree with the deployment: a
+-- grant that exists in one and not the other means the suite passes in CI
+-- and fails against the deployed database, or the reverse.
+GRANT USAGE ON SCHEMA session TO ekyc_session_metrics;
+GRANT USAGE ON SCHEMA session TO ekyc_session_sweeper;
+
 CREATE ROLE ekyc_workflow_app LOGIN PASSWORD 'ekyc_local_dev' NOSUPERUSER NOCREATEDB
   NOCREATEROLE NOBYPASSRLS;
 CREATE SCHEMA workflow AUTHORIZATION ekyc_workflow_app;

@@ -20,7 +20,6 @@ import java.sql.DriverManager;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
-import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
@@ -303,8 +302,8 @@ class UniquenessModuleIT {
     }
 
     @Test
-    @DisplayName("an ABANDONED session INSIDE the retry window DOES block")
-    void anAbandonedSessionInsideTheRetryWindowDoesBlock() throws SQLException {
+    @DisplayName("an ABANDONED session does NOT block — §13.4 allows a new journey IMMEDIATELY")
+    void anAbandonedSessionDoesNotBlock() throws SQLException {
         UUID tenant = seedTenantWithPublishedConfig();
 
         SessionResponses.CreatedSession first = sessionService.create(tenant,
@@ -314,29 +313,47 @@ class UniquenessModuleIT {
         SessionResponses.CreatedSession second = sessionService.create(tenant,
                 new SessionRequests.CreateSession("CUST-ABANDONED", null));
 
-        // THE SAME SESSION. The customer stopped, but not long enough ago to have given
-        // up — the abandoned journey is still THE journey, and it is still resumable.
-        assertThat(second.sessionId()).isEqualTo(first.sessionId());
-        assertThat(countSessions(tenant, "CUST-ABANDONED")).isEqualTo(1);
+        // A NEW SESSION, WITH A NEW ID.
+        //
+        // PRD §13.4: "`FAILED`, `ABANDONED`, `EXPIRED` → Yes, immediately. A failed
+        // attempt is not a customer relationship."
+        //
+        // AND THE 24-HOUR WINDOW THAT USED TO SIT HERE IS GONE, AND IT WAS A DESIGN
+        // ERROR. It contradicted §13.4's "immediately" outright, and it was mutually
+        // exclusive with the abandonment sweep: a session swept to ABANDONED at expiry
+        // would block for 24 hours AFTER the customer had already been away for the full
+        // session TTL — a 48-hour total block that no reading of the PRD supports.
+        //
+        // Blocking and resumability are SEPARATE questions. The customer may start a
+        // fresh journey at once, AND they may return to the abandoned one and resume it
+        // — the resume path is additive, so the two do not compete.
+        assertThat(second.sessionId()).isNotEqualTo(first.sessionId());
+        assertThat(countSessions(tenant, "CUST-ABANDONED")).isEqualTo(2);
     }
 
     @Test
-    @DisplayName("an ABANDONED session OUTSIDE the retry window does NOT block")
-    void anAbandonedSessionOutsideTheRetryWindowDoesNotBlock() throws SQLException {
+    @DisplayName("an ABANDONED session does NOT block IMMEDIATELY either — a window of one second would contradict §13.4")
+    void anAbandonedSessionDoesNotBlockImmediatelyEither() throws SQLException {
         UUID tenant = seedTenantWithPublishedConfig();
 
         SessionResponses.CreatedSession first = sessionService.create(tenant,
                 new SessionRequests.CreateSession("CUST-OLD", null));
         setStatus(tenant, first.sessionId(), "ABANDONED");
-        // THE WINDOW IS MEASURED FROM updated_at, so the session has to look OLD.
-        setUpdatedAt(tenant, first.sessionId(), Instant.now().minus(Duration.ofDays(2)));
 
+        // NOT BACKDATED. THAT IS THE POINT.
+        //
+        // The old rule measured its 24-hour window from `updated_at`, so the "outside
+        // the window" test had to backdate the session by two days to get past it. This
+        // test does NOT backdate anything: the session was abandoned a fraction of a
+        // second ago, and it still does not block.
+        //
+        // That is what makes it the CONTROL for the test above. Without the backdating,
+        // a rule that blocked ABANDONED sessions for even ONE SECOND would pass the
+        // previous test (which backdates by two days) and fail this one — so this test
+        // is the shape in which only "§13.4's 'immediately', literally" can fire.
         SessionResponses.CreatedSession second = sessionService.create(tenant,
                 new SessionRequests.CreateSession("CUST-OLD", null));
 
-        // A NEW SESSION. The abandoned journey's own resume link would have expired by
-        // now anyway, so refusing to start a new one would be refusing to start one for
-        // a link the customer could not open.
         assertThat(second.sessionId()).isNotEqualTo(first.sessionId());
         assertThat(countSessions(tenant, "CUST-OLD")).isEqualTo(2);
     }
@@ -725,20 +742,6 @@ class UniquenessModuleIT {
             statement.executeUpdate(
                     "UPDATE session.kyc_sessions SET status = '" + status + "' WHERE id = '"
                             + sessionId + "'");
-        }
-    }
-
-    /**
-     * Sets a session's {@code updated_at}, as the owner.
-     */
-    private void setUpdatedAt(UUID tenant, UUID sessionId, Instant updatedAt) throws SQLException {
-        try (Connection connection = ownerConnection();
-                Statement statement = connection.createStatement()) {
-
-            statement.execute("SELECT set_config('app.client_id', '" + tenant + "', false)");
-            statement.executeUpdate(
-                    "UPDATE session.kyc_sessions SET updated_at = '" + updatedAt
-                            + "'::timestamptz WHERE id = '" + sessionId + "'");
         }
     }
 
