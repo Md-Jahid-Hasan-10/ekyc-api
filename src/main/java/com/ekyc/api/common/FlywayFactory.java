@@ -106,6 +106,90 @@ public class FlywayFactory {
     public static final String RECORD_HISTORY_TABLE_PATTERN = "flyway_%s_history";
 
     /**
+     * The migration LOCATION that creates the CLUSTER-WIDE roles the session migrations
+     * depend on.
+     *
+     * <p><strong>THIS LOCATION IS APPLIED FIRST, AND THE ORDER IS THE WHOLE POINT.</strong>
+     * Two of the session schema's migrations own a SECURITY DEFINER function to a NOLOGIN
+     * BYPASSRLS role — V14 ({@code active_session_counts}) and V20
+     * ({@code abandon_expired_sessions}) — and both raise *"the role does not exist"* if the
+     * role is missing. The roles were created by
+     * {@code ekyc-platform-infra/init/03-api-metrics-roles.sql}, and <strong>that script
+     * runs ONCE, on the first boot of an empty data directory</strong> — so a deployment
+     * whose database predates a role never runs that part of it again.
+     *
+     * <p>Measured, not assumed: a database created from the init script as it stood before
+     * {@code ekyc_session_sweeper} was added has {@code ekyc_session_metrics} and not
+     * {@code ekyc_session_sweeper}, and applying V20 to it verbatim fails with
+     * <em>"role \"ekyc_session_sweeper\" does not exist"</em>. The deployment cannot be fixed
+     * by {@code docker compose down -v} — that drops the database, and a real deployment's
+     * database holds the bank's customers' sessions.
+     *
+     * <p><strong>WHY A LOCATION AND NOT A MIGRATION IN THE {@code session} SERIES.</strong>
+     * Because of the order: a {@code session} migration numbered above 20 runs <em>after</em>
+     * V14 and V20, so it could never create the roles they need. And the deeper reason: a
+     * role is a CLUSTER-WIDE object — it is not owned by a schema and has no schema to live
+     * in — so putting it in a schema's series was always a category error. It worked only
+     * because the roles' own creation was pushed off to {@code init/}, where no migration
+     * series could reach it.
+     *
+     * <p>This is the same mechanism the merged-records view already uses for the same kind
+     * of constraint ({@link SchemaDataSourceProperties#RECORD_MIGRATION_LOCATION}, applied
+     * LAST because the view spans two schemas) — here it is applied FIRST, because the roles
+     * must exist before the migrations that use them.
+     */
+    public static final String ROLES_MIGRATION_LOCATION = "roles";
+
+    /**
+     * The schema the roles migration's HISTORY TABLE lives in.
+     *
+     * <p><strong>THE ROLE MIGRATION WRITES NO SCHEMA AT ALL</strong> — a role is a
+     * cluster-wide object. But Flyway needs somewhere to put the history table.
+     *
+     * <p><strong>AND IT MUST NOT BE THE {@code session} SCHEMA — AND THAT WAS FOUND BY
+     * RUNNING THE FIX, NOT BY READING IT.</strong> The roles location is applied FIRST, so
+     * its history table is created before the session series runs. Flyway's own check is
+     * "is the schema non-empty, and is there no history table for it" — and a history table
+     * IS a table, so the roles location's history table made the {@code session} schema
+     * non-empty, and the session series then refused with:
+     *
+     * <pre>
+     *   Found non-empty schema(s) "session" but no schema history table.
+     *   Use baseline() or set baselineOnMigrate to true to initialize the schema history table.
+     * </pre>
+     *
+     * which would have broken **every fresh deployment**, not just the stale ones the fix
+     * is for. The session series has no baseline — correctly, because the session schema
+     * starts empty and the migrations fill it — so there was nothing to fall back on.
+     *
+     * <p>So the history table goes in {@code public}, which exists in every Postgres
+     * database, which no other migration writes into, and which no migration's own history
+     * table can collide with. **A location that runs FIRST must keep its history OUT of the
+     * schemas that run after it.**
+     *
+     * <p><strong>THE MIGRATION STILL RUNS AS THE ADMINISTRATIVE ROLE.</strong> The session
+     * app role is NOBYPASSRLS and holds no grant on {@code pg_authid}, so it cannot create
+     * a role at all — and a migration that could not create the roles would fix nothing.
+     */
+    public static final String ROLES_MIGRATION_SCHEMA = "public";
+
+    /**
+     * The schema whose OWNER pool the roles migration runs against.
+     *
+     * <p><strong>THIS IS A DIFFERENT THING FROM {@link #ROLES_MIGRATION_SCHEMA}, AND THE
+     * DIFFERENCE IS THE POINT.</strong> The history table's SCHEMA says where Flyway's own
+     * bookkeeping lives; this says which CREDENTIAL the DDL runs under. They are separated
+     * because the roles migration writes no schema at all — it creates cluster-wide roles —
+     * but it still needs a credential with {@code CREATEROLE}, and only the administrative
+     * role has that.
+     *
+     * <p>So the history goes in {@code public} and the DDL runs as the administrative owner.
+     * Both are correct for different reasons, and conflating them is how the roles location
+     * ended up making the {@code session} schema non-empty.
+     */
+    public static final String ROLES_MIGRATION_OWNER_SCHEMA = "session";
+
+    /**
      * The bean name for the per-schema Flyway instances.
      */
     public static final String FLYWAY_PREFIX = "schemaFlyway";
@@ -133,6 +217,25 @@ public class FlywayFactory {
             SchemaDataSourceProperties properties) {
 
         Map<String, Flyway> flyways = new LinkedHashMap<>();
+
+        // The CLUSTER-WIDE roles. FIRST, because the session migrations below own
+        // SECURITY DEFINER functions to them and refuse to run without them.
+        //
+        // IT RUNS AGAINST THE ADMINISTRATIVE OWNER — the only role in the platform with
+        // CREATEROLE. The session APP role cannot create a role at all, so a migration run
+        // as it would fix nothing. The administrative owner is the default owner for every
+        // schema that has no owner override, so the session schema's owner pool IS it.
+        DataSource rolesOwner = schemaOwnerDataSources.get(ROLES_MIGRATION_OWNER_SCHEMA);
+        if (rolesOwner == null) {
+            throw new IllegalStateException(
+                    "No owner DataSource configured for schema '" + ROLES_MIGRATION_OWNER_SCHEMA
+                            + "'. The cluster-wide roles cannot be created without it.");
+        }
+        flyways.put(ROLES_MIGRATION_LOCATION,
+                buildFlyway(rolesOwner,
+                        ROLES_MIGRATION_SCHEMA,
+                        ROLES_MIGRATION_LOCATION));
+
         for (String schema : properties.resolvedMigratedSchemas()) {
             DataSource ownerDataSource = schemaOwnerDataSources.get(schema);
             if (ownerDataSource == null) {
@@ -416,11 +519,28 @@ public class FlywayFactory {
         /**
          * Migrates every schema.
          *
-         * <p><strong>THE ORDER IS THE DECLARATION ORDER, AND ONE SCHEMA DEPENDS ON
+         * <p><strong>THE ORDER IS THE DECLARATION ORDER, AND TWO THINGS DEPEND ON
          * ANOTHER.</strong> The map is a {@link LinkedHashMap}, so the iteration order is
-         * {@code SchemaDataSourceProperties.API_SCHEMAS}'s order: auth, client, session,
+         * the order the instances were put into it: the {@code roles} location FIRST, then
+         * {@code SchemaDataSourceProperties.API_SCHEMAS}'s order — auth, client, session,
          * workflow, shared — and then the cross-schema {@code record} location, which is
          * LAST.
+         *
+         * <p><strong>THE {@code roles} LOCATION MUST COME FIRST.</strong> Two of the
+         * session schema's migrations own a SECURITY DEFINER function to a NOLOGIN
+         * BYPASSRLS role — V14 ({@code active_session_counts}) and V20
+         * ({@code abandon_expired_sessions}) — and both raise <em>"the role does not
+         * exist"</em> if the role is missing. The roles were created by
+         * {@code ekyc-platform-infra/init/03-api-metrics-roles.sql}, and <strong>that
+         * script runs ONCE, on the first boot of an empty data directory</strong>, so a
+         * deployment whose database predates a role never runs that part of it again.
+         *
+         * <p>Measured, not assumed: a database created from the init script as it stood
+         * before {@code ekyc_session_sweeper} was added has {@code ekyc_session_metrics} and
+         * not {@code ekyc_session_sweeper}, and applying V20 to it verbatim fails with
+         * <em>role "ekyc_session_sweeper" does not exist</em>. The deployment cannot be
+         * fixed by {@code docker compose down -v} — that drops the database, and a real
+         * deployment's database holds the bank's customers' sessions.
          *
          * <p><strong>{@code session} MUST COME BEFORE {@code workflow}, AND BOTH MUST COME
          * BEFORE {@code record}.</strong> The merged-records view (task 9.8,
@@ -440,10 +560,23 @@ public class FlywayFactory {
         public List<String> migrateAll() {
             List<String> migrated = new ArrayList<>();
 
+            // The cluster-wide roles. FIRST — see the javadoc. The loop below skips it,
+            // because it is not a schema and it is not the cross-schema view.
+            Flyway roles = schemaFlyways.get(ROLES_MIGRATION_LOCATION);
+            if (roles != null) {
+                roles.migrate();
+                migrated.add(ROLES_MIGRATION_LOCATION);
+            }
+
             for (Map.Entry<String, Flyway> entry : schemaFlyways.entrySet()) {
                 // The cross-schema location runs LAST — see the javadoc.
                 if (SchemaDataSourceProperties.RECORD_MIGRATION_LOCATION
                         .equals(entry.getKey())) {
+                    continue;
+                }
+
+                // The roles location already ran, above.
+                if (ROLES_MIGRATION_LOCATION.equals(entry.getKey())) {
                     continue;
                 }
 

@@ -9,6 +9,7 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.Arrays;
+import java.util.List;
 import java.util.Map;
 import javax.sql.DataSource;
 import com.ekyc.api.common.FlywayFactory;
@@ -262,10 +263,12 @@ class FlywayFactoryIT {
     @DisplayName("there is one Flyway instance per schema, not one for all of them")
     void oneInstancePerSchema() {
         assertThat(flyways.keySet())
-                .as("one Flyway instance per API schema — plus the cross-schema `record` "
-                        + "location, which creates the merged view")
-                .containsExactlyInAnyOrder("auth", "client", "session", "workflow", "shared",
-                        "record");
+                .as("one Flyway instance per API schema — plus the cluster-wide `roles` "
+                        + "location, which creates the two NOLOGIN BYPASSRLS roles the session "
+                        + "migrations depend on, and the cross-schema `record` location, "
+                        + "which creates the merged view")
+                .containsExactlyInAnyOrder("roles", "auth", "client", "session", "workflow",
+                        "shared", "record");
     }
 
     @Test
@@ -312,6 +315,34 @@ class FlywayFactoryIT {
         }
     }
 
+    /**
+     * The roles location is applied FIRST, and the record location LAST.
+     *
+     * <p><strong>THE ORDER IS THE MECHANISM, SO IT IS ASSERTED AS AN ORDER — NOT AS A
+     * SET.</strong> A test that asserted "these locations exist" would pass on a system that
+     * ran the roles location LAST, which is a system where the session migrations V14 and
+     * V20 fail with <em>"role does not exist"</em> before the roles location ever runs.
+     *
+     * <p>So this asserts the actual order the runner uses: roles, then the schemas, then
+     * record.
+     */
+    @Test
+    @DisplayName("the roles location runs FIRST and the record location LAST")
+    void theRolesLocationRunsFirstAndTheRecordLocationLast() {
+        FlywayFactory.ApiMigrationRunner runner = new FlywayFactory.ApiMigrationRunner(flyways);
+
+        List<String> order = runner.migrateAll();
+
+        assertThat(order)
+                .as("the cluster-wide `roles` location must be applied FIRST — the session "
+                        + "migrations V14 and V20 own SECURITY DEFINER functions to the roles it "
+                        + "creates and refuse to run without them; and the cross-schema `record` "
+                        + "location must be applied LAST — the merged view resolves "
+                        + "`session.kyc_sessions` when it is CREATED")
+                .containsExactly("roles", "auth", "client", "session", "workflow", "shared",
+                        "record");
+    }
+
     @Test
     @DisplayName("each Flyway instance targets its own schema as default")
     void eachInstanceTargetsItsOwnSchema() {
@@ -325,6 +356,33 @@ class FlywayFactoryIT {
                 continue;
             }
 
+            // The `roles` LOCATION is the other exception, and it is a DIFFERENT KIND of
+            // exception from `record`.
+            //
+            // A role is a CLUSTER-WIDE object: it is not owned by a schema, it is not a
+            // table in one, and it has no schema to live in. So the roles migration
+            // writes no schema at all — and Flyway still needs somewhere to put its
+            // history table.
+            //
+            // It goes in `public`, and it MUST NOT go in `session`.
+            //
+            // THE REASON IT MUST NOT GO IN `session` WAS FOUND BY RUNNING THE FIX, NOT BY
+            // READING IT. The roles location is applied FIRST, so its history table is
+            // created before the session series runs — and a history table IS a table, so
+            // it made the session schema non-empty, and the session series then refused:
+            //
+            //   Found non-empty schema(s) "session" but no schema history table.
+            //
+            // which would have broken EVERY fresh deployment, not just the stale ones the
+            // fix is for. `public` exists in every Postgres database, no other migration
+            // writes into it, and no other migration's history table can collide with it.
+            //
+            // So the roles location's default schema is `public` and its KEY is `roles`,
+            // and the two are deliberately different. It has its own assertion below.
+            if (FlywayFactory.ROLES_MIGRATION_LOCATION.equals(schema)) {
+                continue;
+            }
+
             assertThat(entry.getValue().getConfiguration().getDefaultSchema())
                     .as("the Flyway instance for '%s' must default to that schema", schema)
                     .isEqualTo(schema);
@@ -332,6 +390,49 @@ class FlywayFactoryIT {
                     .as("the Flyway instance for '%s' must manage only that schema", schema)
                     .containsExactly(schema);
         }
+    }
+
+    /**
+     * The roles location's history table lives in {@code public}, and NOT in {@code session}.
+     *
+     * <p><strong>THIS IS THE ASSERTION THAT KEEPS THE FIX FROM BREAKING FRESH
+     * DEPLOYMENTS.</strong> The roles location is applied FIRST, so its history table exists
+     * before the session series runs. Flyway refuses to migrate a non-empty schema that has
+     * no history table, and a history table IS a table — so a roles history table inside
+     * {@code session} would make that schema non-empty and the session series would refuse:
+     *
+     * <pre>
+     *   Found non-empty schema(s) "session" but no schema history table.
+     * </pre>
+     *
+     * <p>That failure was found by running the fix, not by reading it, and it would have
+     * broken every fresh deployment — the normal case — rather than only the stale ones the
+     * fix is for.
+     */
+    @Test
+    @DisplayName("the roles location keeps its history in `public`, not in a schema's")
+    void theRolesLocationKeepsItsHistoryInPublic() {
+        Flyway roles = flyways.get(FlywayFactory.ROLES_MIGRATION_LOCATION);
+
+        assertThat(roles)
+                .as("there must be a Flyway instance for the cluster-wide roles location")
+                .isNotNull();
+
+        assertThat(roles.getConfiguration().getDefaultSchema())
+                .as("the roles location's history table must live in `public` — it is applied "
+                        + "FIRST, and a history table inside `session` would make that schema "
+                        + "non-empty and break the session series on EVERY fresh deployment")
+                .isEqualTo("public");
+
+        assertThat(roles.getConfiguration().getSchemas())
+                .as("the roles location must manage only `public`")
+                .containsExactly("public");
+
+        assertThat(roles.getConfiguration().getTable())
+                .as("the roles location must have its OWN history table — two Flyway instances "
+                        + "cannot share one, and its migration is version 1 like every other "
+                        + "series' first migration")
+                .isEqualTo("flyway_roles_history");
     }
 
     // -------------------------------------------------------------------------

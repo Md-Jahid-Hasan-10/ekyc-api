@@ -116,10 +116,12 @@ class ApiContextIT {
     @DisplayName("one Flyway instance per API schema")
     void oneFlywayInstancePerSchema() {
         assertThat(schemaFlyways.keySet())
-                .as("one Flyway instance per API schema — plus the cross-schema `record` "
-                        + "location, which creates the merged view and is applied LAST")
-                .containsExactlyInAnyOrder("auth", "client", "session", "workflow", "shared",
-                        "record");
+                .as("one Flyway instance per API schema — plus the cluster-wide `roles` "
+                        + "location, which creates the two NOLOGIN BYPASSRLS roles, and the "
+                        + "cross-schema `record` location, which creates the merged view and "
+                        + "is applied LAST")
+                .containsExactlyInAnyOrder("roles", "auth", "client", "session", "workflow",
+                        "shared", "record");
     }
 
     @Test
@@ -161,9 +163,13 @@ class ApiContextIT {
         // context, not just from a hand-built factory.
         var runner = context.getBean(com.ekyc.api.common.FlywayFactory.ApiMigrationRunner.class);
         assertThat(runner.migrateAll())
-                .as("every API schema must migrate — and the cross-schema `record` "
-                        + "location, which creates the merged view, must migrate LAST")
-                .containsExactlyInAnyOrder("auth", "client", "session", "workflow", "shared",
+                .as("every API schema must migrate — and the ORDER IS THE POINT: the "
+                        + "cluster-wide `roles` location must run FIRST, because the session "
+                        + "migrations V14 and V20 own SECURITY DEFINER functions to the roles "
+                        + "it creates and refuse to run without them; and the cross-schema "
+                        + "`record` location must migrate LAST, because the merged view "
+                        + "resolves `session.kyc_sessions` when it is CREATED")
+                .containsExactly("roles", "auth", "client", "session", "workflow", "shared",
                         "record");
     }
 
