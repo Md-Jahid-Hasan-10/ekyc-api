@@ -94,7 +94,22 @@ public class FrameAncestorsInterceptor implements HandlerInterceptor {
      * every relative URL on the page — including the form's action — and that is a way to
      * steal what the customer types without any script at all.
      */
-    private static final String BASE_POLICY = "default-src 'self'; object-src 'none'; base-uri 'self'";
+    /**
+     * The policy for a request whose tenant has no configured origins — and the policy a
+     * tenant with exactly one configured origin also gets.
+     *
+     * <p><strong>PACKAGE-PRIVATE, NOT PRIVATE, AND THAT IS DELIBERATE (D148).</strong>
+     * {@link ContentSecurityPolicyFilter} writes the same three directives as its strict
+     * default, and the two must not drift: the filter's value is what a response carries
+     * when no tenant was established, and the interceptor's is what it carries when the
+     * tenant turned out to have no origins. A change to one that did not change the other
+     * would mean the same request gets two different policies depending on whether the
+     * security chain refused it.
+     *
+     * <p>So the two are asserted equal by a test, in the same package, and that is why the
+     * constant is visible here.
+     */
+    static final String BASE_POLICY = "default-src 'self'; object-src 'none'; base-uri 'self'";
 
     /**
      * The origins this tenant is allowed to frame the flow from.
@@ -148,6 +163,20 @@ public class FrameAncestorsInterceptor implements HandlerInterceptor {
      * handler, so the header is on the response even when the handler FAILS — and a
      * response produced by the exception handler is exactly the response an attacker would
      * try to frame.
+     *
+     * <p><strong>BUT {@code preHandle} HAS A FLOOR, AND IT IS NOT THE DISPATCHER'S FLOOR
+     * (D148).</strong> {@code preHandle} runs <em>inside</em> the dispatcher, so a request
+     * the Spring Security chain refuses <strong>never reaches it</strong> — and the responses
+     * an attacker most wants to frame (the 401, the 403) are exactly the ones with no
+     * policy at all. The task 10.6 scan measured that: the CSP was present on every 200 and
+     * absent from every 401 and every 404.
+     *
+     * <p>So {@link ContentSecurityPolicyFilter} writes the strict policy on the way
+     * <em>in</em>, at a servlet level, and covers every response the service produces. This
+     * interceptor still runs, and on a request that reaches the dispatcher it replaces the
+     * strict policy with the tenant-specific one — which is the right order, because the
+     * strict policy is the safe default and the tenant-specific one is a relaxation granted
+     * only to a request that has already proved which tenant it belongs to.
      */
     @Override
     public boolean preHandle(jakarta.servlet.http.HttpServletRequest request,

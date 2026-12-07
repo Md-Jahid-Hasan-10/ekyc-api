@@ -7,6 +7,8 @@ import jakarta.servlet.http.HttpServletRequest;
 import java.util.Map;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.core.Ordered;
+import org.springframework.core.annotation.Order;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.ExceptionHandler;
@@ -59,8 +61,31 @@ import org.springframework.web.bind.annotation.RestControllerAdvice;
  *       invalid credentials — a credential that did not work — so they get the same status
  *       and the same one-message answer.</li>
  * </ul>
+
+ * <p><strong>WHY THIS ADVICE CARRIES AN EXPLICIT ORDER (D148).</strong> Spring's
+ * {@code ExceptionHandlerExceptionResolver} walks the {@code @RestControllerAdvice} beans in
+ * {@code @Order} order and <strong>the first advice with a matching method wins</strong>.
+ * The specificity of the exception type is consulted <em>within</em> one advice and
+ * <strong>not</strong> across advice beans.
+ *
+ * <p>The global {@code GatewayExceptionHandler} holds an
+ * {@code @ExceptionHandler(Exception.class)}, which matches <strong>every</strong>
+ * exception, and it declares no {@code assignableTypes} — so it applies to this module's
+ * controller too. Without an explicit order the two tie, and the tie-break is by bean
+ * name, which is arbitrary and has put the catch-all first.
+ *
+ * <p>So the order here is explicit, and it puts this advice <strong>before</strong> the
+ * global one. Without it, a designed refusal that this module has already named — a
+ * a bad password — would be swallowed by the catch-all and answered
+ * {@code 500 internal.error}, telling the caller the platform had an internal fault when
+ * the truth was that the caller's password was wrong. That was not hypothetical: it was measured by the task 10.6
+ * scan, and the integration test that proves it goes through the dispatcher
+ * ({@code ErrorMappingIT}) — a unit test of the handler methods could not have caught it,
+ * because it proves the handler BUILDS a response and proves nothing about whether the
+ * handler is ever REACHED.
  */
 @RestControllerAdvice(assignableTypes = AuthController.class)
+@Order(Ordered.HIGHEST_PRECEDENCE + 100)
 public class AuthExceptionHandler {
 
     private static final Logger log = LoggerFactory.getLogger(AuthExceptionHandler.class);

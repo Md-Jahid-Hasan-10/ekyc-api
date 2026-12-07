@@ -238,8 +238,34 @@ class FrameAncestorsIT {
                 .doesNotContain("*");
     }
 
+    /**
+     * A request with NO tenant gets the strict policy — and the header is there even though
+     * the request was REFUSED.
+     *
+     * <p><strong>THIS ASSERTION WAS WRONG, AND IT WAS WRONG IN A DANGEROUS DIRECTION (D148).</strong>
+     * It used to assert that the CSP header was <strong>null</strong> on a 401, with the
+     * reasoning: *"The filter refused before the dispatcher, so the interceptor never ran and
+     * there is no CSP header. That is correct: a refused request is never framed."*
+     *
+     * <p><strong>THE PREMISE WAS TRUE AND THE CONCLUSION WAS FALSE.</strong> The
+     * interceptor really does not run on a refused request — it runs inside the dispatcher,
+     * and the security chain short-circuits before the dispatcher. But "no policy" is not
+     * "not framed". A refusal with no {@code Content-Security-Policy} is a response the
+     * browser will happily render in whatever context the attacker puts it in, and a 401
+     * page is exactly the kind of response an attacker wants to frame — to overlay a fake
+     * login form on the bank's own domain.
+     *
+     * <p><strong>IT WAS MEASURED, NOT ASSUMED.</strong> The task 10.6 scan found the CSP
+     * absent from every 401 and every 404, and the fix is
+     * {@code ContentSecurityPolicyFilter} — a servlet filter, which runs on the way in and
+     * so covers every response the service produces, whoever produced it.
+     *
+     * <p>The strict policy is the right value here: it is the policy for a request whose
+     * tenant is not known, and a request refused by the security chain never established
+     * one.
+     */
     @Test
-    @DisplayName("a request with NO tenant gets the strict policy and no origins")
+    @DisplayName("a request with NO tenant gets the strict policy, even on a refusal")
     void aRequestWithNoTenantGetsTheStrictPolicy() {
         ResponseEntity<String> response = rest.getForEntity("/api/v1/it/probe", String.class);
 
@@ -249,11 +275,14 @@ class FrameAncestorsIT {
         String policy = response.getHeaders()
                 .getFirst(FrameAncestorsInterceptor.CSP_HEADER);
 
-        // The filter refused before the dispatcher, so the interceptor never ran and there
-        // is no CSP header. That is correct: a refused request is never framed.
         assertThat(policy)
-                .as("a refused request is not served, so it needs no framing policy")
-                .isNull();
+                .as("a refused request is still a response a browser will render, and it is "
+                        + "exactly the one an attacker would want to frame")
+                .isNotNull()
+                .contains("default-src 'self'")
+                .contains("object-src 'none'")
+                .contains("base-uri 'self'")
+                .doesNotContain("frame-ancestors");
     }
 
     @Test

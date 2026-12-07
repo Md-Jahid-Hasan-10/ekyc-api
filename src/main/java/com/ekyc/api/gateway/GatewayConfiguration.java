@@ -581,6 +581,29 @@ public class GatewayConfiguration implements WebMvcConfigurer {
     }
 
     /**
+     * The Content-Security-Policy filter.
+     *
+     * <p><strong>ORDER 1 — BEFORE THE FILTERS THAT CAN REFUSE A REQUEST (D148).</strong> The
+     * task 10.6 scan measured the CSP <strong>absent</strong> from every response the Spring
+     * Security chain refused (401) and from every 404, because the interceptor that writes
+     * the policy runs inside the dispatcher and a refused request never reaches it.
+     *
+     * <p>This filter runs before the internal-network filter, the rate limiter and the
+     * authentication filters, so the header is on the response <strong>whatever</strong>
+     * refuses the request. It writes the STRICT policy; the interceptor overwrites it with
+     * the tenant-specific one on a request that reaches the dispatcher.
+     */
+    @Bean
+    public org.springframework.boot.web.servlet.FilterRegistrationBean<ContentSecurityPolicyFilter>
+            contentSecurityPolicyFilterRegistration() {
+        var registration = new org.springframework.boot.web.servlet.FilterRegistrationBean<>(
+                new ContentSecurityPolicyFilter());
+        registration.addUrlPatterns("/*");
+        registration.setOrder(Ordered.HIGHEST_PRECEDENCE + 10);
+        return registration;
+    }
+
+    /**
      * Whether a remote address is inside the platform's network.
      *
      * <p><strong>THE REMOTE ADDRESS IS THE ONLY TRUSTWORTHY SIGNAL.</strong> A header can be

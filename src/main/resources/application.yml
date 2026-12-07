@@ -127,6 +127,42 @@ spring:
     redis:
       host: ${EKYC_REDIS_HOST:localhost}
       port: ${EKYC_REDIS_PORT:6379}
+      # ---------------------------------------------------------------------------
+      # THE REDIS COMMAND TIMEOUT — AND WHY IT IS 500 ms AND NOT THE DEFAULT (D148).
+      #
+      # The task 10.6 scan stopped redis and measured what happened:
+      #
+      #   GET /api/v1/kyc-records   ->  NO RESPONSE, hung past 60 seconds
+      #   GET /actuator/health      ->  NO RESPONSE, hung past 20 seconds
+      #
+      # The CODE was right: `ApiKeyResolver.readFromCache` catches the failure and falls
+      # back to the database, and the log confirms it fired — "API key cache read failed;
+      # falling back to the database: Redis command timed out". The fallback WORKED. It
+      # just took 60 seconds to get there, because Lettuce's default command timeout is
+      # 60 s and the call blocks for it.
+      #
+      # So the defect is a LATENCY BUDGET, not a missing catch. A redis outage turned a
+      # degraded-but-serving API into an API that answers nothing.
+      #
+      # And the worst part: `/actuator/health` hung too, because the health indicator
+      # blocks on the same call — so the container never reported itself unhealthy and a
+      # restart policy never fired. The API did not fail; it stopped answering, while
+      # still reporting itself healthy.
+      #
+      # 500 ms is short enough that the fallback is invisible to a caller and long enough
+      # that a healthy redis on a local network is never missed. The health indicator
+      # then reports redis DOWN promptly, the readiness group fails, and the pod is
+      # taken out of rotation.
+      # ---------------------------------------------------------------------------
+      timeout: ${EKYC_REDIS_TIMEOUT:500ms}
+      connect-timeout: ${EKYC_REDIS_CONNECT_TIMEOUT:500ms}
+      lettuce:
+        pool:
+          enabled: true
+          max-active: 16
+          max-idle: 8
+          min-idle: 1
+          max-wait: 500ms
 
 server:
   port: ${EKYC_API_PORT:8080}

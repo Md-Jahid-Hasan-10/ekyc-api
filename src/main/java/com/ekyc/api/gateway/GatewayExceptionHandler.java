@@ -8,6 +8,8 @@ import java.util.LinkedHashMap;
 import java.util.Map;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.core.Ordered;
+import org.springframework.core.annotation.Order;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
@@ -15,6 +17,7 @@ import org.springframework.http.converter.HttpMessageNotReadableException;
 import org.springframework.security.access.AccessDeniedException;
 import org.springframework.security.core.AuthenticationException;
 import org.springframework.validation.FieldError;
+import org.springframework.web.HttpRequestMethodNotSupportedException;
 import org.springframework.web.bind.MethodArgumentNotValidException;
 import org.springframework.web.bind.MissingServletRequestParameterException;
 import org.springframework.web.bind.annotation.ExceptionHandler;
@@ -51,8 +54,68 @@ import org.springframework.web.servlet.resource.NoResourceFoundException;
  * <p><strong>THE CODE IS A MACHINE-READABLE STRING.</strong> The bank branches on
  * {@code error.code}. It is never a human message, and it never changes once published. The
  * message beside it is for humans and may change at any time.
+ *
+ * <p><strong>THIS ADVICE IS ORDERED LAST, AND THAT IS LOAD-BEARING (D148).</strong>
+ * {@code @RestControllerAdvice} beans are consulted in {@code @Order} order by Spring's
+ * {@code ExceptionHandlerExceptionResolver}, and <strong>the FIRST advice with a matching
+ * method wins</strong>. The specificity of the exception type is only consulted
+ * <em>within</em> one advice; it is <strong>not</strong> consulted across advice beans.
+ *
+ * <p>That is why this advice carries {@code @Order(Ordered.LOWEST_PRECEDENCE)}: it holds an
+ * {@code @ExceptionHandler(Exception.class)}, which matches <strong>every</strong> exception, so
+ * without an explicit order it could be reached first and <strong>swallow every module's
+ * designed refusal</strong> — a {@code RecordNotFound} that should be a 404 would come back as
+ * a 500, and a bank integrating against the platform could not tell a routine "no such record"
+ * from a platform fault. <strong>That was not hypothetical: it was measured</strong> by the
+ * task 10.6 scan. {@code GET /api/v1/kyc-records/{id}} for a record that does not exist
+ * answered <strong>500 {@code internal.error}</strong>, and
+ * {@code GET /api/v1/kyc-records?status=NONSENSE} answered 500 instead of the 422 that names
+ * the legal values. The module advices existed and were correct; they were simply never
+ * reached.
+ *
+ * <p><strong>THE ORDER MUST BE THE OPPOSITE OF THE NATURAL READING.</strong> "The advice that
+ * handles the most general exception should be the most general" is the intuition, and it is
+ * wrong here: the catch-all is the advice that must be consulted <em>last</em>, because it is
+ * the one that matches everything.
+ *
+ * <p><strong>AND THE FIX IS TWO-SIDED, BECAUSE THIS ADVICE ALONE IS NOT ENOUGH (D148).</strong>
+ * The first attempt ordered only this advice, at {@code LOWEST_PRECEDENCE}. That did not
+ * work, and the reason is worth recording because it is easy to get wrong: a bean with
+ * <strong>no</strong> {@code @Order} is also treated as {@code LOWEST_PRECEDENCE}, so the
+ * global advice and the six module advices <strong>tied</strong>.
+ *
+ * <p><strong>THE TIE-BREAK IS THE PACKAGE-SCAN ORDER, AND THAT IS WHY THE FIX HAS TO BE
+ * EXPLICIT ON BOTH SIDES.</strong> {@code ControllerAdviceBean.findAnnotatedBeans} sorts the
+ * advices with {@code OrderComparator.sort}, which is <strong>stable</strong>: advices that
+ * compare equal keep the order in which the container registered them, and the container
+ * registers component-scanned beans in <strong>package-scan order</strong>. The module
+ * advices live in {@code com.ekyc.api.auth}, {@code com.ekyc.api.client},
+ * {@code com.ekyc.api.gateway}, {@code com.ekyc.api.record} and {@code com.ekyc.api.session},
+ * so {@code auth} and {@code client} are registered <em>before</em> this advice and
+ * {@code record} and {@code session} <em>after</em> it.
+ *
+ * <p>That is not a tie-break, it is a coin toss decided by a package name — and it is
+ * <strong>measured</strong>, not inferred. With this advice's {@code @Order} in place and
+ * the module advices' removed, the record and session refusals came back as 500s (this
+ * advice won) while the client's came back as a 404 (the client's advice won). The
+ * <em>same</em> defect, answered two different ways, depending on which package a module
+ * happened to live in.
+ *
+ * <p>So the module advices now carry an explicit
+ * {@code @Order(Ordered.HIGHEST_PRECEDENCE + 100)} and this one carries
+ * {@code LOWEST_PRECEDENCE}. The order is now <em>total</em>: every module advice is
+ * strictly ahead of the catch-all, and the catch-all is strictly behind all of them. No
+ * module's answer depends on where its package sorts.
+ *
+ * <p><strong>THE TEST THAT PROVED IT.</strong> {@code ErrorMappingIT} goes over real HTTP
+ * through the whole chain — filter, security chain, dispatcher, advice — because the
+ * existing {@code GatewayExceptionHandlerTest} calls the handler methods <em>directly</em>.
+ * That proves the handler <strong>builds</strong> a 404. It proves nothing about whether
+ * the handler is ever <strong>reached</strong>. The integration test is the only shape that
+ * can tell.
  */
 @RestControllerAdvice
+@Order(Ordered.LOWEST_PRECEDENCE)
 public class GatewayExceptionHandler {
 
     private static final Logger log = LoggerFactory.getLogger(GatewayExceptionHandler.class);
@@ -180,6 +243,48 @@ public class GatewayExceptionHandler {
 
         return error(HttpStatus.NOT_FOUND, "resource.not_found",
                 "The requested resource does not exist.", Map.of());
+    }
+
+    /**
+     * The path exists but the HTTP method does not.
+     *
+     * <p><strong>THIS IS A 405, NOT A 500, AND IT WAS MEASURED AS A 500 (D148).</strong>
+     * {@code GET /verify/v1/resume} — a POST-only endpoint — came back as
+     * {@code 500 internal.error}, because this advice handled
+     * {@link NoHandlerFoundException} and {@link NoResourceFoundException} (the 404 case) and
+     * <strong>not</strong> {@code HttpRequestMethodNotSupportedException}, so the wrong-method
+     * refusal fell through to the catch-all.
+     *
+     * <p>The 404 case was fixed once already, by running the service and reading the status
+     * codes; the 405 case was simply never done. It is the same defect class and the same
+     * lesson: <strong>a refusal the platform can name deserves the status that names it</strong>,
+     * because a caller that sends the wrong method is a caller that needs to be told what the
+     * right one is.
+     *
+     * <p>The {@code Allow} header is carried, because a 405 without it tells the caller only
+     * that it was wrong, not what would be right.
+     */
+    @ExceptionHandler(HttpRequestMethodNotSupportedException.class)
+    public ResponseEntity<ApiResponse<Void>> handleMethodNotAllowed(
+            HttpRequestMethodNotSupportedException exception, HttpServletRequest request) {
+        ResponseEntity<ApiResponse<Void>> response =
+                error(HttpStatus.METHOD_NOT_ALLOWED, "request.method_not_allowed",
+                        "That HTTP method is not supported for this resource.", Map.of());
+
+        String allow = exception.getSupportedHttpMethods() == null
+                ? null
+                : exception.getSupportedHttpMethods().stream()
+                        .map(Object::toString)
+                        .sorted()
+                        .collect(java.util.stream.Collectors.joining(", "));
+
+        if (allow == null || allow.isBlank()) {
+            return response;
+        }
+
+        return ResponseEntity.status(HttpStatus.METHOD_NOT_ALLOWED)
+                .header(HttpHeaders.ALLOW, allow)
+                .body(response.getBody());
     }
 
     /**

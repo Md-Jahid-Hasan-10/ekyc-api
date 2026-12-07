@@ -196,11 +196,28 @@ public class ClientController {
     /**
      * The tenant's ACTIVE config version.
      *
-     * @return the published version, or null
+     * <p><strong>AN EMPTY SUCCESS WHEN THERE IS NONE, NOT A 500 (D148).</strong> This
+     * endpoint was measured answering <strong>500 {@code internal.error}</strong> for a tenant
+     * with no published version, because it called {@code ApiResponse.success(null, ...)} and
+     * the envelope refuses to carry a null payload. The envelope's own message says what it
+     * wants — {@code ApiResponse.empty(requestId)} — and the envelope is right: a success with
+     * no payload is a shape the contract already defines, and a bank asking "do I have a
+     * published config?" deserves that answer rather than a platform fault.
+     *
+     * <p>The response type is {@code ApiResponse<?>} rather than
+     * {@code ApiResponse<ConfigVersion>} because the two cases carry different payloads —
+     * the version, or nothing — and a generic that can only hold one of them would have to lie
+     * about the other. The serialised JSON is identical in shape to every other success in the
+     * platform, so no consumer has to learn a second envelope.
+     *
+     * @return the published version, or an empty success when there is none
      */
     @GetMapping("/api/v1/client/config-versions/active")
-    public ResponseEntity<ApiResponse<ConfigVersion>> activeConfigVersion() {
+    public ResponseEntity<ApiResponse<?>> activeConfigVersion() {
         ConfigVersion version = configVersionService.activeVersion(currentClientId());
+        if (version == null) {
+            return ResponseEntity.ok(ApiResponse.empty(CorrelationIdHolder.getOrCreate()));
+        }
         return ResponseEntity.ok(ApiResponse.success(version, CorrelationIdHolder.getOrCreate()));
     }
 

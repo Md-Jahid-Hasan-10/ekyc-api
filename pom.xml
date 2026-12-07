@@ -72,6 +72,25 @@
             <groupId>org.springframework.boot</groupId>
             <artifactId>spring-boot-starter-data-redis</artifactId>
         </dependency>
+        <!--
+            commons-pool2 — task 10.6, finding F-03.
+
+            Lettuce's connection POOL needs this on the classpath. Enabling
+            `spring.data.redis.lettuce.pool.enabled` without it makes the
+            LettuceConnectionFactory fail to instantiate with
+            `NoClassDefFoundError: org/apache/commons/pool2/impl/GenericObjectPoolConfig`
+            and the whole context refuses to start.
+
+            The pool is what makes the F-03 fix meaningful. The command timeout bounds
+            how long a request waits on Redis; the pool bounds how many connections are
+            held open while they wait, and how long a caller waits for a free one.
+            Without it, a Redis outage holds every borrowed connection for the full
+            timeout and the API stops answering rather than failing fast.
+        -->
+        <dependency>
+            <groupId>org.apache.commons</groupId>
+            <artifactId>commons-pool2</artifactId>
+        </dependency>
 
         <!--
             The JWT library — task 4.6.
