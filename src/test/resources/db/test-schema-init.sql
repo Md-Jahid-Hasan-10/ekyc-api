@@ -199,6 +199,38 @@ CREATE ROLE ekyc_webhook_app LOGIN PASSWORD 'ekyc_local_dev' NOSUPERUSER NOCREAT
 CREATE SCHEMA webhook AUTHORIZATION ekyc_webhook_app;
 GRANT USAGE ON SCHEMA webhook TO ekyc_webhook_app;
 
+-- ---------------------------------------------------------------------------
+-- ekyc_webhook_service — the WORKER's webhook runner (worker task 9.7).
+--
+-- IT IS NOT HERE FOR THE WORKER'S SAKE — IT IS HERE BECAUSE THE API'S
+-- `shared/V1__create_outbox.sql` GRANTS TO IT.
+--
+-- The API owns the `shared` schema's DDL (decision D8), so the dead
+-- letter's table grant lives in the API's own shared series. And that
+-- grant names this role, which the WORKER's
+-- `ekyc-platform-infra/init/02-worker-roles.sql` creates.
+--
+-- So this fixture mirrors the init script here, and the API's
+-- `db/migration/roles/V1__create_session_roles.sql` creates it too — the
+-- SAME trap the session roles fell into, one link further along the
+-- chain: the init script runs ONCE, so a deployment whose database
+-- predates the role never gets it, and the shared schema then cannot
+-- migrate at all.
+--
+-- THE ATTRIBUTES MUST MATCH `init/02-worker-roles.sql` EXACTLY: LOGIN
+-- (the worker connects as it), and NOT BYPASSRLS (every webhook table
+-- carries default-deny RLS with FORCE).
+--
+-- Measured: with this role absent, 75 integration tests failed with
+-- `role "ekyc_webhook_service" does not exist`, and the deployed
+-- database — whose data directory predates the role — could not migrate
+-- its shared schema either.
+-- ---------------------------------------------------------------------------
+CREATE ROLE ekyc_webhook_service LOGIN PASSWORD 'ekyc_local_dev' NOSUPERUSER NOCREATEDB
+  NOCREATEROLE NOBYPASSRLS;
+GRANT USAGE ON SCHEMA webhook TO ekyc_webhook_service;
+GRANT USAGE ON SCHEMA shared TO ekyc_webhook_service;
+
 CREATE ROLE ekyc_audit_app LOGIN PASSWORD 'ekyc_local_dev' NOSUPERUSER NOCREATEDB
   NOCREATEROLE NOBYPASSRLS;
 CREATE SCHEMA audit AUTHORIZATION ekyc_audit_app;

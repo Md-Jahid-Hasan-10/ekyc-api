@@ -1,7 +1,18 @@
 -- =====================================================================
 --  db/migration/roles/V1__create_session_roles.sql
 --
---  THE TWO NOLOGIN BYPASSRLS ROLES THE SESSION MIGRATIONS DEPEND ON.
+--  THE CLUSTER-WIDE ROLES THE API'S MIGRATIONS DEPEND ON.
+--
+--  Three of them, and they are of TWO DIFFERENT SHAPES:
+--
+--    - `ekyc_session_metrics`   NOLOGIN, BYPASSRLS — owns a function.
+--    - `ekyc_session_sweeper`   NOLOGIN, BYPASSRLS — owns a function.
+--    - `ekyc_webhook_service`   LOGIN,   NOBYPASSRLS — an ordinary role
+--                                    the WORKER connects as.
+--
+--  The first two are the API's own. The third is the WORKER's, and it
+--  is here because the API's `shared` series grants to it — see the
+--  block further down.
 --
 --  -------------------------------------------------------------------
 --  THE PROBLEM THIS SOLVES
@@ -140,6 +151,80 @@ BEGIN
 END $$;
 
 -- ---------------------------------------------------------------------
+--  `ekyc_webhook_service` — the WORKER's webhook runner, and the THIRD
+--  reason this location exists.
+--
+--  Created by `ekyc-platform-infra/init/02-worker-roles.sql` — the
+--  WORKER's roles script — and this migration creates it too, for the
+--  same reason it creates the two above: **the init script runs ONCE**,
+--  on the first boot of an EMPTY data directory, so a deployment whose
+--  database predates the role never runs that part of it again.
+--
+--  **WHY THE API'S MIGRATIONS DEPEND ON A WORKER ROLE AT ALL.**
+--
+--  The API owns the `shared` schema's DDL (decision D8), so the GRANT on
+--  `shared.outbox` — the dead letter — lives in the API's
+--  `shared/V6__grant_webhook_outbox.sql`. And that grant names a role the
+--  WORKER uses. So the API's shared series depends on a role the API
+--  does not otherwise create.
+--
+--  **MEASURED, NOT ASSUMED.** Against the deployed database:
+--
+--    SELECT rolname FROM pg_roles WHERE rolname LIKE 'ekyc_webhook%';
+--
+--    ekyc_webhook_app
+--
+--  — `ekyc_webhook_service` is NOT there, because that container's data
+--  directory predates the role. And the grant fails with:
+--
+--    ERROR:  role "ekyc_webhook_service" does not exist
+--
+--  which fails the whole `shared` schema, and the API's startup with
+--  it. The same trap, one link further along the chain than the sweeper's.
+--
+--  **AND THE TEST FIXTURE HAD THE SAME GAP**, which is how it was
+--  found: the API's `db/test-schema-init.sql` mirrors the infra `init/`
+--  script, and it did not create this role either — so 75 integration
+--  tests failed with the same error. **A fixture that disagrees with
+--  the deployment is a test that passes for the wrong reason, or fails
+--  for the wrong one.**
+--
+--  **THE ATTRIBUTES MUST MATCH `init/02-worker-roles.sql` EXACTLY.**
+--  The role is LOGIN (the worker connects as it), NOT superuser, NOT
+--  a role-creator, and — importantly — **NOT BYPASSRLS**. It is an
+--  ordinary application role with ordinary application rights, and it
+--  reads its tables through the same default-deny RLS policies as every
+--  other worker role.
+--
+--  **AND THE `shared` SCHEMA USAGE IS GRANTED HERE, NOT BY THE
+--  WORKER'S SCRIPT.** The worker owns the `webhook` schema; the API owns
+--  `shared`. The `shared` grant the API's own V6 makes is
+--  `GRANT INSERT, SELECT ON shared.outbox` — the TABLE grant. The
+--  SCHEMA grant is what lets the role resolve `shared.outbox` at all,
+--  so the API grants it here, in the location that runs FIRST.
+--
+--  **AND V6 CREATES THE ROLE TOO.** It is a second line of defence for a
+--  database where the `shared` series runs on its own — the shared
+--  series is migrated by its own instance, and the role must not depend
+--  on another location having run first. Both are idempotent, and both
+--  create the role with the SAME attributes, so whichever runs first
+--  wins and the other is a no-op.
+-- ---------------------------------------------------------------------
+DO $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'ekyc_webhook_service') THEN
+        CREATE ROLE ekyc_webhook_service LOGIN PASSWORD 'ekyc_local_dev'
+          NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS;
+    END IF;
+END $$;
+
+-- The SCHEMA usage, for the reason stated above: the API's own
+-- `shared/V1__create_outbox.sql` grants this role rights ON
+-- `shared.outbox`, and a table grant cannot be resolved without USAGE
+-- on the schema that holds it.
+GRANT USAGE ON SCHEMA shared TO ekyc_webhook_service;
+
+-- ---------------------------------------------------------------------
 --  AND THE PROPERTIES ARE ASSERTED, NOT ASSUMED.
 --
 --  The creation above is idempotent and does NOT repair a role that
@@ -201,5 +286,46 @@ BEGIN
             'ekyc_session_sweeper must have BYPASSRLS — the table carries FORCE ROW '
             'LEVEL SECURITY, so a role without it matches zero rows and the sweep '
             'would silently sweep nothing.';
+    END IF;
+
+    -- -------------------------------------------------------------------
+    --  `ekyc_webhook_service` — THE OPPOSITE SHAPE, AND THAT IS THE POINT.
+    --
+    --  The two roles above are NOLOGIN and BYPASSRLS: they exist only to
+    --  OWN a function, and the function is the only door to their
+    --  privilege. This one is the opposite of both — it LOGs IN, and it
+    --  does NOT bypass RLS.
+    --
+    --  IT MUST LOG IN, because it is an ordinary application role: the
+    --  worker connects as it to write a delivery and to park a dead
+    --  letter. A NOLOGIN version of it would be a role nobody could use.
+    --
+    --  IT MUST NOT BYPASS RLS, and this is the property worth asserting
+    --  rather than assuming. Every webhook table carries default-deny
+    --  RLS with FORCE, and the worker's delivery tables are among them.
+    --  A BYPASSRLS version of this role could read and write EVERY
+    --  tenant's deliveries directly, with no tenant context at all — and
+    --  because it is a LOGIN-capable role, that privilege would be
+    --  reachable by anyone holding the credential.
+    --
+    --  So: a role that can LOG IN must NOT bypass RLS, and a role that
+    --  bypasses RLS must NOT be able to LOG IN. The platform holds
+    --  exactly one of each shape, and this guard keeps it that way.
+    -- -------------------------------------------------------------------
+    SELECT rolcanlogin, rolbypassrls
+      INTO role_can_login, role_bypasses_rls
+      FROM pg_roles WHERE rolname = 'ekyc_webhook_service';
+
+    IF NOT role_can_login THEN
+        RAISE EXCEPTION
+            'ekyc_webhook_service must be able to LOG IN — it is an ordinary application '
+            'role that the worker connects as to write a delivery and park a dead letter.';
+    END IF;
+
+    IF role_bypasses_rls THEN
+        RAISE EXCEPTION
+            'ekyc_webhook_service must NOT have BYPASSRLS — every webhook table carries '
+            'default-deny RLS with FORCE, and a LOGIN-capable role that bypasses it could '
+            'read and write every tenant''s deliveries directly.';
     END IF;
 END $$;
