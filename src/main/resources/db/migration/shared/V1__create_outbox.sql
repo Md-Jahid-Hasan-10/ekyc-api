@@ -147,6 +147,39 @@ CREATE POLICY tenant_isolation ON shared.outbox
 GRANT USAGE ON SCHEMA shared TO ekyc_shared_app;
 GRANT INSERT, SELECT ON shared.outbox TO ekyc_shared_app;
 
+-- ---------------------------------------------------------------------------
+-- ekyc_webhook_service — the webhook module's DEAD LETTER (worker task 9.7).
+--
+-- MASTER.md task 9.7: "RETRY SCHEDULE: 1m, 5m, 30m, 2h, 12h — five attempts,
+-- then the delivery is marked FAILED and the payload goes to the DLT".
+--
+-- The payload must SURVIVE the failure, and it must survive it TOGETHER with
+-- the FAILED mark. A delivery marked FAILED whose payload was never parked is a
+-- payload that is gone: the bank never received the verdict, the platform
+-- cannot replay it, and the FAILED row is all that is left to say so.
+--
+-- So the dead letter is written to THIS table, in the SAME TRANSACTION as the
+-- FAILED update — one transaction, one connection, one commit. A transaction's
+-- connection is bound by DataSource INSTANCE, so the webhook service's pool
+-- must span BOTH `webhook` and `shared`, and the role must hold rights on
+-- both. This grant is the `shared` half of that pairing; the `webhook` half
+-- is in the worker's own webhook/V1__create_webhook_deliveries.sql.
+--
+-- The rights are the SAME as ekyc_shared_app's, and the reasoning is the same:
+-- INSERT to enqueue the dead letter, SELECT for the publisher's claims. Never
+-- UPDATE and never DELETE — a role that could update an outbox row could mark
+-- a dead letter published without it ever having been published, and the whole
+-- point of the dead letter is that it is there.
+--
+-- WHY THE GRANT IS HERE AND NOT IN THE WORKER'S MIGRATION. A grant on a table
+-- lives in the migration of the schema that OWNS the table, and `shared`'s DDL
+-- is the API's (decision D8). The worker's migration would fail with
+-- "relation shared.outbox does not exist" on a fresh deployment, because the
+-- API's migrations have not run yet.
+-- ---------------------------------------------------------------------------
+GRANT USAGE ON SCHEMA shared TO ekyc_webhook_service;
+GRANT INSERT, SELECT ON shared.outbox TO ekyc_webhook_service;
+
 -- The OWNER role needs explicit SELECT/UPDATE too, because the owner
 -- bypasses RLS (it is the table's owner) but does NOT bypass GRANTs on
 -- the table's own privileges when it connects as a non-superuser.
