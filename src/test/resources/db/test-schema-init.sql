@@ -156,9 +156,70 @@ CREATE ROLE ekyc_shared_owner LOGIN PASSWORD 'ekyc_local_dev' NOSUPERUSER NOCREA
 CREATE ROLE ekyc_shared_app LOGIN PASSWORD 'ekyc_local_dev' NOSUPERUSER NOCREATEDB
   NOCREATEROLE NOBYPASSRLS;
 
+-- ---------------------------------------------------------------------------
+-- ekyc_shared_publisher — the outbox's publisher side (worker task 5.3).
+--
+-- THE THIRD `shared` ROLE, and the one this fixture was missing. The
+-- shared schema has two WRITERS with different powers:
+--
+--   ekyc_shared_app       INSERT, SELECT  -- the OutboxWriter (task 5.2)
+--   ekyc_shared_publisher SELECT, UPDATE  -- the poller and publisher (5.3)
+--
+-- The publisher needs UPDATE because it stamps published_at, sets
+-- locked_until, counts attempts and records last_error.
+--
+-- IT IS HERE FOR THE API'S SAKE, exactly like ekyc_webhook_service below.
+-- The API's `shared/V7__grant_publisher_outbox.sql` GRANTS to it, and it
+-- ALSO CREATES it, idempotently:
+--
+--     DO $$
+--     BEGIN
+--         IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'ekyc_shared_publisher') THEN
+--             CREATE ROLE ekyc_shared_publisher LOGIN PASSWORD 'ekyc_local_dev'
+--               NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS;
+--         END IF;
+--     END $$;
+--
+-- That CREATE ROLE runs as `ekyc_shared_owner` — the role the shared
+-- schema's Flyway connects as — and `ekyc_shared_owner` has NOCREATEROLE.
+--
+-- SO WHEN THE ROLE IS ABSENT, THE GUARDED BRANCH FIRES AND THE MIGRATION
+-- DIES WITH:
+--
+--     ERROR: permission denied to create role
+--       Detail: Only roles with the CREATEROLE attribute may create roles.
+--
+-- The guard only prevents the CREATE when the role ALREADY EXISTS. It does
+-- not make the CREATE possible for a role that lacks CREATEROLE. The
+-- fixture must therefore create the role up front — which is also what
+-- production's `ekyc-platform-infra/init/02-worker-roles.sql` does, and
+-- which is why the deployed database migrates cleanly while this fixture
+-- did not.
+--
+-- MEASURED: with this role absent, 103 integration tests across 11 classes
+-- failed with `ApplicationContext failure threshold (1) exceeded`, and the
+-- ROOT cause — the first error in the report, not the cascade — was
+--
+--     Script V7__grant_publisher_outbox.sql failed
+--     SQL State: 42501
+--     ERROR: permission denied to create role
+--
+-- This is the same trap the session roles fell into, one link further along
+-- the chain: a role is a cluster-wide object, the init script runs ONCE on
+-- the first boot of an EMPTY data directory, and a deployment whose data
+-- directory PREDATES the role never gets it again.
+--
+-- THE ATTRIBUTES MUST MATCH `init/02-worker-roles.sql` EXACTLY: LOGIN (the
+-- worker connects as it), and NOT BYPASSRLS (it is an ordinary application
+-- role; every table it touches carries default-deny RLS with FORCE).
+-- ---------------------------------------------------------------------------
+CREATE ROLE ekyc_shared_publisher LOGIN PASSWORD 'ekyc_local_dev' NOSUPERUSER NOCREATEDB
+  NOCREATEROLE NOBYPASSRLS;
+
 CREATE SCHEMA shared AUTHORIZATION ekyc_shared_owner;
 GRANT USAGE ON SCHEMA shared TO ekyc_shared_owner;
 GRANT USAGE ON SCHEMA shared TO ekyc_shared_app;
+GRANT USAGE ON SCHEMA shared TO ekyc_shared_publisher;
 
 -- ---------------------------------------------------------------------------
 -- The worker's nine capability schemas. The API has NO grant on any of them.
