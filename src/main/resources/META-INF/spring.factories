@@ -10,3 +10,29 @@
 # asserted by a test.
 org.springframework.boot.logging.structured.StructuredLoggingJsonMembersCustomizer=\
 com.ekyc.api.common.JsonLoggingConfig
+
+# The prod environment check.
+#
+# Boot runs every `EnvironmentPostProcessor` registered under this key during the
+# ApplicationEnvironmentPreparedEvent -- which fires BEFORE the application context
+# is created. There is no context yet, so there is no component scan yet, so there
+# is no `@ConditionalOnProperty` yet.
+#
+# That is the whole reason this is registered here rather than as a `@Component`.
+#
+# Measured by running the packaged jar under the prod profile with nothing set, the
+# API failed with:
+#
+#     Caused by: org.springframework.util.PlaceholderResolutionException:
+#       Could not resolve placeholder 'EKYC_KAFKA_BOOTSTRAP' in value "${EKYC_KAFKA_BOOTSTRAP}"
+#
+# -- because the Kafka health indicator's `@ConditionalOnProperty` is evaluated
+# during the component scan, and the scan happens inside the
+# ConfigurationClassPostProcessor, which runs before any ordinary post-processor.
+# The validator existed precisely to replace that failure with a message naming
+# the VARIABLE to set, and the scan was winning.
+#
+# Registered through spring.factories, it cannot be defeated by the scan: the
+# file is read before anything else in the boot sequence.
+org.springframework.boot.env.EnvironmentPostProcessor=\
+com.ekyc.api.config.ProfileRequiredEnvEnvironmentPostProcessor

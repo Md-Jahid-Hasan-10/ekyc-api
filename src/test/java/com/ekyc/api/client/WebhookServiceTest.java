@@ -64,7 +64,25 @@ class WebhookServiceTest {
                     }
                 });
 
-        service = new WebhookService(clientJdbcTemplate, tenantScope);
+        service = new WebhookService(clientJdbcTemplate, tenantScope, encryption());
+    }
+
+    /**
+     * The encryption service the secret store's cipher is.
+     *
+     * <p><strong>A REAL ONE, NOT A MOCK.</strong> The test asserts that the stored
+     * ciphertext DECRYPTS back to the secret the bank was handed — and a mock cannot
+     * decrypt anything. A mock here would let the test assert "an argument was passed"
+     * without ever proving that the platform can recover the secret it signed with,
+     * which is the whole question.
+     */
+    private com.ekyc.api.session.FieldEncryptionService encryption() {
+        com.ekyc.api.session.EncryptionProperties properties =
+                new com.ekyc.api.session.EncryptionProperties();
+        properties.setMasterKey(java.util.Base64.getEncoder().encodeToString(
+                "0123456789abcdef0123456789abcdef".getBytes(
+                        java.nio.charset.StandardCharsets.UTF_8)));
+        return new com.ekyc.api.session.FieldEncryptionService(properties);
     }
 
     private com.ekyc.api.gateway.GatewayProperties gatewayProperties() {
@@ -101,6 +119,28 @@ class WebhookServiceTest {
         assertThat(storedHash).isNotEqualTo(created.signingSecret());
         assertThat(storedHash).isEqualTo(
                 com.ekyc.api.gateway.ApiKeyResolver.hashKey(created.signingSecret()));
+
+        // AND THE SECRET IS ALSO STORED ENCRYPTED, AND IT DECRYPTS BACK.
+        //
+        // The hash answers "is this the secret the caller presented?". The ciphertext
+        // answers "what do we sign with?" — and the platform SIGNS with it while the bank
+        // VERIFIES with the same value. A store that held only the hash could not sign,
+        // which is why every delivery used to be rejected by every bank that verifies.
+        byte[] storedCiphertext = (byte[]) arguments[4];
+
+        assertThat(storedCiphertext)
+                .as("the secret must be stored ENCRYPTED as well as hashed — the hash "
+                        + "cannot be signed with")
+                .isNotNull();
+
+        assertThat(new String(storedCiphertext, java.nio.charset.StandardCharsets.UTF_8))
+                .as("the ciphertext must not contain the plaintext")
+                .doesNotContain(created.signingSecret());
+
+        assertThat(encryption().decrypt(storedCiphertext))
+                .as("the ciphertext must decrypt back to the secret the bank was handed — "
+                        + "this is the secret the platform signs with")
+                .isEqualTo(created.signingSecret());
     }
 
     @Test
@@ -145,6 +185,33 @@ class WebhookServiceTest {
     }
 
     @Test
+    @DisplayName("THE WEBHOOK MODULE'S OWN EVENTS ARE ACCEPTED — a bank must be able to "
+            + "subscribe to the events the platform publishes webhooks for")
+    void theWebhookModulesOwnEventsAreAccepted() {
+        // THE CONTROL FOR THE MISSING-NAMES DEFECT.
+        //
+        // The bank subscribes to the WEBHOOK MODULE's events — the worker's
+        // `WebhookEventType`: case.submitted, case.decided, case.corrected. The API's
+        // known-event list did not contain them, so the API REFUSED to create an
+        // endpoint subscribed to any of them, and the platform could not be configured
+        // for webhooks AT ALL.
+        //
+        // This test is the shape only the FIXED list can satisfy: with the three names
+        // absent, `create` throws; with them present, it does not.
+        ClientResponses.CreatedWebhookEndpoint created = service.create(CLIENT_ID,
+                new ClientRequests.CreateWebhookEndpoint("https://bank.example/hook",
+                        List.of("case.submitted", "case.decided", "case.corrected")));
+
+        assertThat(created.signingSecret())
+                .as("the endpoint must be created, and the bank must be handed its secret")
+                .isNotBlank();
+
+        verify(clientJdbcTemplate).update(
+                org.mockito.ArgumentMatchers.contains("INSERT INTO client.webhook_endpoints"),
+                any(Object[].class));
+    }
+
+    @Test
     @DisplayName("An UNKNOWN event name is refused, and the error names it")
     void anUnknownEventIsRefused() {
         assertThatThrownBy(() -> service.create(CLIENT_ID,
@@ -179,7 +246,8 @@ class WebhookServiceTest {
     }
 
     @Test
-    @DisplayName("The known event list is the platform's seventeen topics PLUS the correction")
+    @DisplayName("The known event list is the platform's seventeen topics PLUS the correction "
+            + "PLUS the webhook module's three")
     void theKnownEventListMatchesTheTopics() {
         // The list is closed, and it is the same list as the Kafka topics script — plus the
         // one event that is NOT a topic. A mismatch here would mean an endpoint
@@ -190,8 +258,20 @@ class WebhookServiceTest {
         // verdict from a correction without looking inside the payload — so a bank that
         // subscribes to the verdict topic must NOT receive the correction under the same
         // name, and a bank that wants the correction must be able to ask for it by name.
-        assertThat(WebhookService.KNOWN_EVENTS).hasSize(18);
+        //
+        // AND THE WEBHOOK MODULE'S THREE. These were MISSING, and their absence made the
+        // platform impossible to configure for webhooks: the bank subscribes to the
+        // webhook module's events, the module publishes exactly these three, and the API
+        // REFUSED to create an endpoint subscribed to any of them.
+        //
+        // The refusal was found by RUNNING the endpoint creation against the live API —
+        // a 422 naming `case.decided`, `case.submitted` and `case.corrected` as unknown,
+        // when they are the platform's own webhook events.
+        assertThat(WebhookService.KNOWN_EVENTS).hasSize(21);
         assertThat(WebhookService.KNOWN_EVENTS).contains(
+                "case.submitted",
+                "case.decided",
+                "case.corrected",
                 "audit.event",
                 "document.uploaded",
                 "document.quality_checked",
