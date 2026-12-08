@@ -62,20 +62,20 @@ class ProfileSplitTest {
     /**
      * The probe application WITH the validator.
      *
-     * <p><strong>WHY THE VALIDATOR IS IMPORTED RATHER THAN SCANNED.</strong> The runner does
-     * not component-scan, so {@link ProfileRequiredEnvValidator} would never be registered —
-     * and the tests that assert it refuses to start would prove nothing.
+     * <p><strong>WHY THE VALIDATOR IS NOT A BEAN HERE.</strong> The check does not run in
+     * the bean factory at all — it runs in an
+     * {@link org.springframework.boot.env.EnvironmentPostProcessor}, during the
+     * {@code ApplicationEnvironmentPreparedEvent}, before the context exists. Registering
+     * it as a bean would put it in the very phase the check had to escape.
      *
-     * <p><strong>WHY {@code @Import} AND NOT THE {@code @Profile} ANNOTATION.</strong> A
-     * plain {@code @Import} bypasses the profile condition: the bean would be created in EVERY
-     * profile, including the sandbox. That is wrong for the real application and wrong for
-     * this test, so the validator is imported through a nested configuration that carries the
-     * same {@code @Profile("prod")} condition the real bean has. The behaviour under test is
-     * then the real behaviour.
+     * <p>So this test calls {@link ProfileRequiredEnvValidator#check} directly against the
+     * runner's environment. The WIRING — that the check really runs before the scan in the
+     * real application — is proved separately, by
+     * {@code ValidatorRunsBeforeTheComponentScanTest}, which drives the real
+     * {@link org.springframework.boot.SpringApplication}.
      */
     @Configuration(proxyBeanMethods = false)
     @Profile(PROD)
-    @Import(ProfileRequiredEnvValidator.class)
     static class ProbeWithValidator {
     }
 
@@ -92,10 +92,16 @@ class ProfileSplitTest {
     }
 
     /**
-     * The same runner, but WITH the {@link ProfileRequiredEnvValidator} registered.
+     * The same runner, but WITH the validator's environment check applied.
+     *
+     * <p>The check is applied as an {@link ApplicationContextInitializer} — the earliest
+     * hook the runner offers — so a failure surfaces as the context's startup failure and
+     * the assertions can read it the same way they read any other startup failure.
      */
     private ApplicationContextRunner runnerWithValidator(String profile, String... properties) {
         return baseRunner(profile, properties)
+                .withInitializer(context -> ProfileRequiredEnvEnvironmentPostProcessor
+                        .checkIfProd(context.getEnvironment()))
                 .withUserConfiguration(ProbeApplication.class)
                 .withUserConfiguration(ProbeWithValidator.class);
     }
@@ -123,7 +129,14 @@ class ProfileSplitTest {
     /**
      * The values every prod-profile run needs so that the assertions under test are the only
      * thing that varies. Without these, every prod assertion would also be testing "and the
-     * other fourteen variables are set", which is noise.
+     * other variables are set", which is noise.
+     *
+     * <p><strong>THIS LIST GREW ON 09 DEC 2026, AND THE GROWTH WAS THE POINT.</strong> It
+     * listed sixteen variables — the ones the validator's map happened to know about. The
+     * prod profile declares twenty-seven bare placeholders, so eleven of these were missing
+     * from this fixture, and a test could therefore "pass" while the prod profile was
+     * missing the Kafka TLS variables entirely. The fixture now lists every bare
+     * placeholder in the prod profile.
      */
     private static String[] prodEnvironment() {
         return new String[] {
@@ -137,12 +150,26 @@ class ProfileSplitTest {
             "EKYC_DB_OWNER_SHARED_PASSWORD=prod-shared-password",
             "EKYC_KAFKA_BOOTSTRAP=prod-kafka:9092",
             "EKYC_KAFKA_GROUP=ekyc-api",
+            "EKYC_KAFKA_SASL_JAAS_CONFIG=org.apache.kafka.common.security.plain.PlainLoginModule "
+                    + "required username=\"ekyc-api\" password=\"prod-kafka-password\";",
+            "EKYC_KAFKA_TRUSTSTORE_LOCATION=/opt/kafka/truststore.jks",
+            "EKYC_KAFKA_TRUSTSTORE_PASSWORD=prod-truststore-password",
             "EKYC_REDIS_HOST=prod-redis",
             "EKYC_REDIS_PASSWORD=prod-redis-password",
             "EKYC_CORS_ALLOWED_ORIGINS=https://dashboard.bank.example",
             "EKYC_ENCRYPTION_MASTER_KEY=prod-master-key",
             "EKYC_JWT_SECRET=prod-jwt-secret",
-            "EKYC_WEB_BASE_URL=https://flow.bank.example"
+            "EKYC_WEB_BASE_URL=https://flow.bank.example",
+            "EKYC_OCR_PROVIDER=textract",
+            "EKYC_OCR_MODEL_VERSION=1.0",
+            "EKYC_LIVENESS_PROVIDER=rekognition-liveness",
+            "EKYC_LIVENESS_MODEL_VERSION=1.0",
+            "EKYC_FACE_PROVIDER=rekognition-face-match",
+            "EKYC_FACE_MODEL_VERSION=1.0",
+            "EKYC_SCREENING_PROVIDER=prod-screening",
+            "EKYC_SCREENING_MODEL_VERSION=1.0",
+            "EKYC_EMAIL_PROVIDER=ses",
+            "EKYC_SMS_PROVIDER=sslwireless"
         };
     }
 

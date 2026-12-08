@@ -768,3 +768,117 @@ jobs:
       - name: Remove the container
         if: always()
         run: docker rm -f ekyc-api-smoke || true
+
+      # ---------------------------------------------------------------------------
+      # THE IMAGE IS SAVED SO THE PUBLISH JOB PUSHES EXACTLY THIS ARTEFACT.
+      #
+      # The point of passing the artefact between jobs is that the image
+      # pushed is the image that was tested above. A rebuild in the publish
+      # job could produce a different one — and the whole value of the smoke
+      # test above evaporates if what gets published is not what it ran.
+      #
+      # The same shape the worker's pipeline uses, and the reason it uses
+      # it is written there: its publish job originally asked the build
+      # action to build as well as push, and failed on every run because
+      # the job has no checkout and therefore no build context.
+      # ---------------------------------------------------------------------------
+      - name: Save the image
+        run: |
+          docker save \
+            ekyc-api:${{ github.sha }} \
+            | gzip > api-image.tar.gz
+
+      - name: Upload the image
+        uses: actions/upload-artifact@v4
+        with:
+          name: api-image
+          path: api-image.tar.gz
+          retention-days: 1
+
+  # -------------------------------------------------------------------
+  #  JOB 3 — push the image to the container registry.
+  #
+  #  WHY THIS JOB EXISTS — A MEASURED GAP IN THE DEPLOYMENT PATH.
+  #
+  #  Task 10.9's finding F-1 was "there is no production deployment path".
+  #  Measured on 09 Dec 2026 across the three application repositories:
+  #
+  #    - the WORKER pipeline pushed to ghcr.io, and the WEB pipeline
+  #      pushed to ghcr.io;
+  #    - THIS pipeline did NOT. It built the image with `load: true,
+  #      push: false`, and its own comment said why: there was no
+  #      registry, so there was nothing to push to.
+  #
+  #  That reason had since stopped being true. The other two pipelines
+  #  chose GHCR, and they published there. So a registry WAS chosen —
+  #  the API was simply never updated to match. And a deployment cannot
+  #  pull an image that was never pushed, which meant the API — the
+  #  component that owns the production environment validator — was the
+  #  one image a production deployment could not obtain.
+  #
+  #  The registry path matches the other two exactly:
+  #
+  #      ghcr.io/md-jahid-hasan-10/ekyc-api/ekyc-api
+  #
+  #  GHCR requires the path to be lowercase, and the repository owner is
+  #  `Md-Jahid-Hasan-10` with capitals, so the path is lowercased by
+  #  the shell and written to $GITHUB_ENV — the same two lines the
+  #  worker's pipeline uses, and for the same reason: GitHub does not
+  #  lowercase `github.repository_owner` for you.
+  #
+  #  IT RUNS ONLY ON MAIN, AND ONLY ON A PUSH. `latest` is a moving
+  #  target; the SHA tag is the one that matters, because it pins a
+  #  deployment to the commit it was tested at.
+  # -------------------------------------------------------------------
+  publish:
+    name: Push the image
+    runs-on: ubuntu-latest
+    needs: image
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+
+    permissions:
+      contents: read
+      packages: write
+
+    steps:
+      - name: Download the image
+        uses: actions/download-artifact@v4
+        with:
+          name: api-image
+          path: api-image.tar.gz
+
+      - name: Load the image
+        run: docker load --input api-image.tar.gz
+
+      - name: Log in to the container registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Lowercase the registry path
+        shell: bash
+        run: |
+          echo "REGISTRY_PATH=${GITHUB_REPOSITORY,,}/ekyc-api" >> "$GITHUB_ENV"
+
+      # THE IMAGE IS ALREADY BUILT AND ALREADY LOADED. It is tagged and
+      # pushed; it is NOT built again.
+      #
+      # A `docker/build-push-action` here would fail: this job has no
+      # checkout, so it has no build context, and the action builds an
+      # image even when it is only asked to push one. The worker's
+      # pipeline failed on exactly this and the fix was the same:
+      # `docker tag` + `docker push` do exactly what is needed and
+      # nothing else.
+      - name: Tag and push
+        shell: bash
+        run: |
+          docker tag \
+            ekyc-api:${{ github.sha }} \
+            ghcr.io/${{ env.REGISTRY_PATH }}:${{ github.sha }}
+          docker tag \
+            ekyc-api:${{ github.sha }} \
+            ghcr.io/${{ env.REGISTRY_PATH }}:latest
+          docker push ghcr.io/${{ env.REGISTRY_PATH }}:${{ github.sha }}
+          docker push ghcr.io/${{ env.REGISTRY_PATH }}:latest

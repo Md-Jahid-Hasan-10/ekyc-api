@@ -5,14 +5,9 @@ import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import org.springframework.beans.BeansException;
-import org.springframework.beans.factory.config.BeanFactoryPostProcessor;
-import org.springframework.beans.factory.config.ConfigurableListableBeanFactory;
-import org.springframework.context.annotation.Profile;
 import org.springframework.core.env.ConfigurableEnvironment;
 import org.springframework.core.env.Environment;
 import org.springframework.core.env.PropertySource;
-import org.springframework.stereotype.Component;
 
 /**
  * Refuses to start the {@code prod} profile when an environment variable it depends on is
@@ -68,10 +63,45 @@ import org.springframework.stereotype.Component;
  * carries development defaults, and the base file carries them too — that is where local work
  * happens. The missing-variable failure is a production concern only, and a validator that
  * fired in the sandbox would stop every developer from running the API.
+ *
+ * <p><strong>WHY THE MAP GREW — A MEASURED GAP, NOT A HYPOTHESIS.</strong> This map was
+ * written when the prod profile declared sixteen bare placeholders. The profile has since
+ * grown to twenty-seven, and the map was not updated with it. Measured on 09 Dec 2026 by
+ * loading the real prod configuration with only the sixteen mapped variables set: the
+ * validator reported <strong>no missing variables at all</strong> — while thirteen bare
+ * placeholders, including the three Kafka TLS variables, sat unresolved.
+ *
+ * <p>Thirteen unguarded variables, of two kinds:
+ *
+ * <ul>
+ *   <li><strong>The Kafka TLS variables.</strong> {@code EKYC_KAFKA_SASL_JAAS_CONFIG},
+ *       {@code EKYC_KAFKA_TRUSTSTORE_LOCATION} and {@code EKYC_KAFKA_TRUSTSTORE_PASSWORD}.
+ *       These are the three that matter most: they are what make {@code SASL_SSL} mean
+ *       anything. Unset, they produce a client that believes it is talking TLS over SASL
+ *       and is not — the exact condition the prod profile's own comment says must not
+ *       happen, and it happened anyway, because nothing checked.</li>
+ *   <li><strong>The ten provider variables.</strong> The provider NAMES. The separate
+ *       {@link ProdProfileProviderGuard} refuses a mock provider under prod, so a missing
+ *       name does not produce a silent mock — but it produces a confusing failure, or a
+ *       binding failure, in a class that has nothing to do with the cause.</li>
+ * </ul>
+ *
+ * <p>The gap was invisible to every existing test, because every existing test set the
+ * variables from the MAP. Adding a bare placeholder to the YAML without adding it to the
+ * map was a no-op for the suite. {@code ProfileRequiredEnvValidatorTest} now re-derives the
+ * bare set from the YAML and asserts the map covers it, so that gap cannot reopen.
+ *
+ * <p><strong>WHY IT IS NOT A {@code @Component}.</strong> It was one, and that was wrong.
+ * A {@code @Component} implementing {@link BeanFactoryPostProcessor} is registered during
+ * the component scan — which is itself performed by the
+ * {@code ConfigurationClassPostProcessor}, a {@code BeanFactoryPostProcessor} that runs
+ * BEFORE every ordinary post-processor. So the validator ran too late to matter.
+ *
+ * <p>{@link ProfileRequiredEnvEnvironmentPostProcessor} runs it instead, from
+ * {@code META-INF/spring.factories} — which is read before the application context is
+ * created, so before the scan exists to beat it.
  */
-@Component
-@Profile("prod")
-public class ProfileRequiredEnvValidator implements BeanFactoryPostProcessor {
+public class ProfileRequiredEnvValidator {
 
     /**
      * The property paths the prod profile requires from the environment, and the environment
@@ -98,8 +128,21 @@ public class ProfileRequiredEnvValidator implements BeanFactoryPostProcessor {
         requirements.put("ekyc.datasources.owner-passwords.shared", "EKYC_DB_OWNER_SHARED_PASSWORD");
         requirements.put("spring.kafka.bootstrap-servers", "EKYC_KAFKA_BOOTSTRAP");
         requirements.put("spring.kafka.consumer.group-id", "EKYC_KAFKA_GROUP");
+        requirements.put("spring.kafka.properties.sasl.jaas.config", "EKYC_KAFKA_SASL_JAAS_CONFIG");
+        requirements.put("spring.kafka.properties.ssl.truststore.location", "EKYC_KAFKA_TRUSTSTORE_LOCATION");
+        requirements.put("spring.kafka.properties.ssl.truststore.password", "EKYC_KAFKA_TRUSTSTORE_PASSWORD");
         requirements.put("spring.data.redis.host", "EKYC_REDIS_HOST");
         requirements.put("spring.data.redis.password", "EKYC_REDIS_PASSWORD");
+        requirements.put("ekyc.providers.ocr.name", "EKYC_OCR_PROVIDER");
+        requirements.put("ekyc.providers.ocr.model-version", "EKYC_OCR_MODEL_VERSION");
+        requirements.put("ekyc.providers.liveness.name", "EKYC_LIVENESS_PROVIDER");
+        requirements.put("ekyc.providers.liveness.model-version", "EKYC_LIVENESS_MODEL_VERSION");
+        requirements.put("ekyc.providers.face-match.name", "EKYC_FACE_PROVIDER");
+        requirements.put("ekyc.providers.face-match.model-version", "EKYC_FACE_MODEL_VERSION");
+        requirements.put("ekyc.providers.screening.name", "EKYC_SCREENING_PROVIDER");
+        requirements.put("ekyc.providers.screening.model-version", "EKYC_SCREENING_MODEL_VERSION");
+        requirements.put("ekyc.providers.email.name", "EKYC_EMAIL_PROVIDER");
+        requirements.put("ekyc.providers.sms.name", "EKYC_SMS_PROVIDER");
         requirements.put("ekyc.cors.allowed-origins", "EKYC_CORS_ALLOWED_ORIGINS");
         requirements.put("ekyc.encryption.master-key", "EKYC_ENCRYPTION_MASTER_KEY");
         requirements.put("ekyc.jwt.secret", "EKYC_JWT_SECRET");
@@ -108,31 +151,69 @@ public class ProfileRequiredEnvValidator implements BeanFactoryPostProcessor {
     }
 
     /**
-     * <strong>WHY THIS CLASS HAS A NO-ARG CONSTRUCTOR.</strong> A
-     * {@link BeanFactoryPostProcessor} is instantiated by the container during
-     * <em>bean-definition processing</em>, which happens before autowiring and before any
-     * dependency — including {@link Environment} — can be resolved. A constructor taking an
-     * {@code Environment} therefore fails with "No default constructor found", which is
-     * exactly the kind of unhelpful failure this class exists to replace.
+     * <strong>WHY THIS CLASS IS NOT A BEAN AT ALL.</strong> It was a
+     * {@code @Component} implementing {@link BeanFactoryPostProcessor}, and that was wrong
+     * twice over.
      *
-     * <p>The environment is obtained from the bean factory instead: it is registered there as
-     * the singleton {@code environment} bean, and
-     * {@code ConfigurableListableBeanFactory.getBean(Environment.class)} finds it without
-     * triggering autowiring of this post-processor.
+     * <p>First: a component-scanned post-processor is registered during the component scan,
+     * which is itself performed by the {@code ConfigurationClassPostProcessor} — a
+     * {@code BeanFactoryPostProcessor} that runs BEFORE every ordinary post-processor. So
+     * an ordinary post-processor cannot beat the scan.
+     *
+     * <p>Second, and worse: the API's {@code KafkaHealthIndicator} carries
+     * {@code @ConditionalOnProperty(prefix = "spring.kafka", name = "bootstrap-servers")},
+     * and that condition is evaluated during the scan. Under the prod profile the property
+     * is the bare placeholder {@code ${EKYC_KAFKA_BOOTSTRAP}}, and the condition's
+     * resolution throws.
+     *
+     * <p>Measured by running the packaged jar under the prod profile with nothing set, the
+     * actual failure was:
+     *
+     * <pre>{@code
+     * Caused by: org.springframework.util.PlaceholderResolutionException:
+     *   Could not resolve placeholder 'EKYC_KAFKA_BOOTSTRAP' in value "${EKYC_KAFKA_BOOTSTRAP}"
+     * }</pre>
+     *
+     * <p>That is the EXACT failure this class exists to replace, and it was winning.
+     *
+     * <p><strong>WHERE THE CHECK RUNS NOW.</strong>
+     * {@link ProfileRequiredEnvEnvironmentPostProcessor} — an
+     * {@link org.springframework.boot.env.EnvironmentPostProcessor}, registered through
+     * {@code META-INF/spring.factories}. It runs during the
+     * {@code ApplicationEnvironmentPreparedEvent}, which fires BEFORE the application
+     * context is created at all — so before the scan, before any condition is evaluated,
+     * and before any bean is created.
+     *
+     * <p>Measured: at that point the prod profile's YAML is already loaded (the raw value
+     * of {@code spring.kafka.bootstrap-servers} reads
+     * {@code ${EKYC_KAFKA_BOOTSTRAP}}) and the active profile is already {@code prod}. So
+     * the check sees everything it needs.
+     *
+     * <p><strong>WHY {@code spring.factories} AND NOT THE COMPONENT SCAN.</strong> The
+     * {@code spring.factories} file is read before anything else in the boot sequence. A
+     * validator registered there cannot be defeated by the scan, because the scan has not
+     * happened yet.
      */
     public ProfileRequiredEnvValidator() {
     }
 
     /**
-     * Fails the startup if any required variable is unresolved.
+     * The check itself, over an environment.
      *
-     * @param beanFactory the bean factory being post-processed
+     * <p><strong>WHY IT IS STATIC.</strong> The check is called from
+     * {@link ProfileRequiredEnvEnvironmentPostProcessor}, which is instantiated by the
+     * framework before the context exists and therefore cannot have anything autowired into
+     * it. A static method takes the environment as an argument and needs nothing else.
+     *
+     * @param environment the environment to check
      * @throws IllegalStateException naming every missing variable
      */
-    @Override
-    public void postProcessBeanFactory(ConfigurableListableBeanFactory beanFactory)
-            throws BeansException {
-        Environment environment = resolveEnvironment(beanFactory);
+    public static void check(Environment environment) {
+        if (environment == null) {
+            throw new IllegalStateException(
+                    "Cannot validate the required environment variables: no Environment is "
+                            + "available, so the check would silently pass.");
+        }
 
         List<String> missing = new ArrayList<>();
 
@@ -166,24 +247,6 @@ public class ProfileRequiredEnvValidator implements BeanFactoryPostProcessor {
     }
 
     /**
-     * Finds the {@link Environment} the container is running with.
-     *
-     * <p>The {@code environment} bean is registered by the context long before this
-     * post-processor runs, so this lookup always succeeds. It is still guarded, because a
-     * missing environment would mean the validator silently checks nothing — which is the
-     * exact class of bug this class exists to catch.
-     */
-    private Environment resolveEnvironment(ConfigurableListableBeanFactory beanFactory) {
-        Environment resolved = beanFactory.getBean(Environment.class);
-        if (resolved == null) {
-            throw new IllegalStateException(
-                    "Cannot validate the required environment variables: no Environment is registered "
-                            + "in the bean factory, so the check would silently pass.");
-        }
-        return resolved;
-    }
-
-    /**
      * Reads a property, distinguishing "resolved to a value" from "is an unresolved
      * placeholder".
      *
@@ -206,7 +269,7 @@ public class ProfileRequiredEnvValidator implements BeanFactoryPostProcessor {
      *
      * @return the resolved value, or the raw placeholder text when it cannot be resolved
      */
-    private String readRaw(Environment environment, String propertyPath) {
+    private static String readRaw(Environment environment, String propertyPath) {
         try {
             return environment.getProperty(propertyPath);
         } catch (org.springframework.util.PlaceholderResolutionException e) {
@@ -220,7 +283,7 @@ public class ProfileRequiredEnvValidator implements BeanFactoryPostProcessor {
      * Returns the raw, unresolved text of a property — the placeholder as written in the
      * configuration file.
      */
-    private String rawValueOf(Environment environment, String propertyPath) {
+    private static String rawValueOf(Environment environment, String propertyPath) {
         if (!(environment instanceof ConfigurableEnvironment configurableEnvironment)) {
             return null;
         }
