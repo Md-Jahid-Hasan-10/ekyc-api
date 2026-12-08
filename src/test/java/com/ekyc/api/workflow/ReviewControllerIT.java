@@ -16,6 +16,7 @@ import java.util.List;
 import java.util.UUID;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
+import org.junit.jupiter.api.extension.ExtendWith;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
@@ -28,6 +29,7 @@ import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.test.context.DynamicPropertyRegistry;
+import com.ekyc.api.common.RedisTestContainer;
 import org.springframework.test.context.DynamicPropertySource;
 import org.testcontainers.containers.PostgreSQLContainer;
 import org.testcontainers.junit.jupiter.Container;
@@ -159,6 +161,8 @@ import org.testcontainers.utility.MountableFile;
  */
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT)
 @Testcontainers
+
+@ExtendWith(RedisTestContainer.Extension.class)
 class ReviewControllerIT {
 
     @Container
@@ -174,6 +178,7 @@ class ReviewControllerIT {
 
     @DynamicPropertySource
     static void properties(DynamicPropertyRegistry registry) {
+        RedisTestContainer.configure(registry);
         registry.add("ekyc.datasources.url", POSTGRES::getJdbcUrl);
         registry.add("ekyc.datasources.owner-username", POSTGRES::getUsername);
         registry.add("ekyc.datasources.owner-password", POSTGRES::getPassword);

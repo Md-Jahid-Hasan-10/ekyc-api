@@ -2,11 +2,9 @@ package com.ekyc.api.gateway;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import com.ekyc.api.common.BlackHoleRedis;
 import com.ekyc.api.common.IntegrationTestSecrets;
 import java.io.IOException;
-import java.net.InetSocketAddress;
-import java.net.ServerSocket;
-import java.net.Socket;
 import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.PreparedStatement;
@@ -127,7 +125,7 @@ class RedisOutageIT {
     /**
      * The black hole, running for the whole class.
      *
-     * <p><strong>WHY THIS IS NOT A {@code @Configuration} CLASS WITH A {@code @Bean}.</strong>
+     * <p><strong>IT IS A SOCKET, NOT A BEAN, AND IT IS NOT A {@code @Configuration}.</strong>
      * A nested {@code @Configuration} inside the test class is auto-detected by
      * {@code @SpringBootTest} as a candidate <em>primary</em> configuration class. It then
      * REPLACES {@code EkycApiApplication} rather than joining it, and the context fails to
@@ -139,66 +137,10 @@ class RedisOutageIT {
      *
      * <p>So the black hole is started and stopped by the test class itself, in
      * {@code @BeforeAll} / {@code @AfterAll}. It needs no Spring involvement: it is a
-     * socket, not a bean.
+     * socket, not a bean. It lives in {@link BlackHoleRedis} because a second outage
+     * test needs one too.
      */
-    private static BlackHole blackHole;
-
-    /**
-     * A TCP server that accepts connections and never answers.
-     *
-     * <p>Deliberately tiny and deliberately not a redis. The point is not to emulate redis
-     * — it is to be a server that <strong>accepts</strong> and then <strong>never
-     * replies</strong>, which is the condition that makes the command timeout the thing
-     * that bounds the wait.
-     */
-    static final class BlackHole implements AutoCloseable {
-
-        private final ServerSocket serverSocket;
-        private final Thread acceptor;
-
-        BlackHole(int port) throws IOException {
-            this.serverSocket = new ServerSocket();
-            this.serverSocket.setReuseAddress(true);
-            this.serverSocket.bind(new InetSocketAddress("127.0.0.1", port));
-
-            this.acceptor = new Thread(() -> {
-                while (!serverSocket.isClosed()) {
-                    try {
-                        Socket connection = serverSocket.accept();
-                        // Read whatever arrives, and never write anything back. The
-                        // connection is deliberately NOT closed: a closed connection would
-                        // fail fast, and a fast failure is the condition this test is NOT
-                        // about.
-                        connection.setSoTimeout(0);
-                        new Thread(() -> {
-                            try {
-                                byte[] buffer = new byte[4096];
-                                while (connection.getInputStream().read(buffer) >= 0) {
-                                    // Keep reading. Keep the socket open. Say nothing.
-                                }
-                            } catch (IOException ignored) {
-                                // The socket was closed on shutdown. Nothing to do.
-                            }
-                        }).start();
-                    } catch (IOException exception) {
-                        if (serverSocket.isClosed()) {
-                            return;
-                        }
-                    }
-                }
-            }, "black-hole-redis");
-            this.acceptor.setDaemon(true);
-        }
-
-        void start() {
-            this.acceptor.start();
-        }
-
-        @Override
-        public void close() throws IOException {
-            this.serverSocket.close();
-        }
-    }
+    private static BlackHoleRedis blackHole;
 
     @DynamicPropertySource
     static void datasourceProperties(DynamicPropertyRegistry registry) {
@@ -237,7 +179,7 @@ class RedisOutageIT {
      */
     @org.junit.jupiter.api.BeforeAll
     static void startTheBlackHole() throws IOException {
-        blackHole = new BlackHole(BLACK_HOLE_REDIS_PORT);
+        blackHole = new BlackHoleRedis(BLACK_HOLE_REDIS_PORT);
         blackHole.start();
     }
 
@@ -368,4 +310,5 @@ class RedisOutageIT {
                         + "reads, and what a restart policy keys on")
                 .contains("\"status\":\"DOWN\"");
     }
+
 }
