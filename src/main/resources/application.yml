@@ -189,6 +189,53 @@ management:
     web:
       exposure:
         include: health,info,prometheus,metrics
+  # ---------------------------------------------------------------------------
+  # THE HTTP REQUEST TIMER MUST BE A HISTOGRAM, NOT A SUMMARY.
+  #
+  # Task 10.9 (F-7). This block is one setting, and it is load-bearing.
+  #
+  # Spring Boot's HTTP server timer publishes a SUMMARY by default: a _count, a
+  # _sum and a _max. It publishes a _bucket series ONLY when a histogram is
+  # configured -- which, until now, it was not, in any of this API's three yml
+  # files.
+  #
+  # The consequence was a dead alert. The recording rule
+  #   ekyc:http_latency_p95:rate5m
+  # is
+  #   histogram_quantile(0.95,
+  #     sum by (uri, le) (rate(http_server_requests_seconds_bucket{job="ekyc-api"}[5m])))
+  # and with no buckets, histogram_quantile has nothing to work with and returns
+  # an EMPTY VECTOR -- forever, and silently. The API's p95-latency alert
+  # (ApiLatencyHigh) could never fire. Every Prometheus rule reported
+  # health: ok the whole time, because Prometheus evaluates an empty result
+  # SUCCESSFULLY -- a rule's health says the rule was evaluated, not that it
+  # can fire.
+  #
+  # A percentile cannot be computed from a summary. This block is what turns the
+  # timer into a histogram, so the buckets exist and the percentile can be
+  # computed.
+  #
+  # PROVEN WITH A D110 BREAK IN BOTH DIRECTIONS against the running stack
+  # (ekyc-platform-infra, task 10.9):
+  #
+  #   probe absent -> http_server_requests_seconds_bucket: 0 series
+  #                   ekyc:http_latency_p95:rate5m:          0 series
+  #   probe present-> http_server_requests_seconds_bucket: 69 series
+  #                   ekyc:http_latency_p95:rate5m:          2 series, p95 = 0.022s
+  #   probe reverted-> back to 0 and 0
+  #
+  # THE COST: one histogram per URI. Two URIs were carrying traffic, and this
+  # produced 69 bucket series. That is a real, bounded cost -- and it is the
+  # price of an alert that can fire at all.
+  #
+  # The leaf key CONTAINS A DOT. "http.server.requests" is ONE key, not three,
+  # and splitting the property path on "." would leave "requests" as the leaf
+  # and silently configure nothing.
+  # ---------------------------------------------------------------------------
+  metrics:
+    distribution:
+      percentiles-histogram:
+        http.server.requests: true
   endpoint:
     health:
       probes:
