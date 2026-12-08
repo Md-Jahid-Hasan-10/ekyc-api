@@ -6,11 +6,13 @@ import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.lenient;
+import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import com.ekyc.api.common.TenantContextInterceptor.TenantIdentity;
+import com.ekyc.api.observability.ApiMetrics;
 import com.ekyc.contracts.envelope.Environment;
 import jakarta.servlet.FilterChain;
 import java.util.List;
@@ -375,5 +377,97 @@ class RateLimitFilterTest {
                 .anySatisfy(key -> assertThat(key).contains("ip:10.1.2.3"));
         assertThat(counters.keySet())
                 .noneSatisfy(key -> assertThat(key).contains("1.2.3.4"));
+    }
+
+    // ---------------------------------------------------------------------------
+    // F-03a — the degraded ceiling.
+    //
+    // The product owner's decision, recorded in writing on 2026-12-08: fail open, with a
+    // BOUNDED degraded ceiling and an alarm. The existing fail-open test above pins the
+    // first half; these pin the second half, which is the half that stops "fail open"
+    // from meaning "no limit at all".
+    // ---------------------------------------------------------------------------
+
+    @Test
+    @DisplayName("a Redis outage is BOUNDED — the request is refused once the degraded "
+            + "ceiling is passed")
+    void aRedisOutageIsBounded() throws Exception {
+        givenResolvableCredentials();
+        when(redisTemplate.execute(any(org.springframework.data.redis.core.script.RedisScript.class),
+                anyList(), anyString())).thenThrow(new RuntimeException("redis is down"));
+
+        // The request goes to a path that is NOT the resume endpoint, so the applicable
+        // limits are the tenant limit (600 -> a ceiling of 60) and the IP limit
+        // (300 -> a ceiling of 30). The IP limit is the tighter of the two, so the
+        // ceiling that binds is 30.
+        RateLimitFilter filter = filter();
+
+        for (int i = 0; i < 30; i++) {
+            MockHttpServletResponse response = new MockHttpServletResponse();
+            filter.doFilter(request("/api/v1/thing", API_KEY, null), response, chain);
+            assertThat(response.getStatus())
+                    .as("request %d must still be within the degraded ceiling", i + 1)
+                    .isEqualTo(200);
+        }
+
+        MockHttpServletResponse over = new MockHttpServletResponse();
+        filter.doFilter(request("/api/v1/thing", API_KEY, null), over, chain);
+
+        assertThat(over.getStatus())
+                .as("a Redis outage must not mean NO limit — the degraded ceiling of 30 "
+                        + "for the 300/min IP limit must still refuse the 31st request")
+                .isEqualTo(429);
+    }
+
+    @Test
+    @DisplayName("the degraded ceiling refuses WITHOUT refusing every request")
+    void theDegradedCeilingRefusesWithoutRefusingEveryRequest() throws Exception {
+        givenResolvableCredentials();
+        when(redisTemplate.execute(any(org.springframework.data.redis.core.script.RedisScript.class),
+                anyList(), anyString())).thenThrow(new RuntimeException("redis is down"));
+
+        RateLimitFilter filter = filter();
+
+        MockHttpServletResponse first = new MockHttpServletResponse();
+        filter.doFilter(request("/api/v1/thing", API_KEY, null), first, chain);
+
+        assertThat(first.getStatus())
+                .as("the first request in a Redis outage must be served — failing closed "
+                        + "would turn a dependency outage into a platform outage")
+                .isEqualTo(200);
+
+        verify(chain, atLeastOnce()).doFilter(any(), any());
+    }
+
+    @Test
+    @DisplayName("the degraded ceiling is ALARMED — the fallback is never silent")
+    void theDegradedCeilingIsAlarmed() throws Exception {
+        givenResolvableCredentials();
+        when(redisTemplate.execute(any(org.springframework.data.redis.core.script.RedisScript.class),
+                anyList(), anyString())).thenThrow(new RuntimeException("redis is down"));
+
+        ApiMetrics metrics = mock(ApiMetrics.class);
+        RateLimitFilter filter = new RateLimitFilter(redisTemplate, properties, apiKeyResolver,
+                sessionTokenResolver, metrics);
+
+        filter.doFilter(request("/api/v1/thing", API_KEY, null),
+                new MockHttpServletResponse(), chain);
+
+        verify(metrics, atLeastOnce()).recordRateLimitDegradedMode();
+    }
+
+    @Test
+    @DisplayName("with Redis healthy the degraded alarm does NOT fire")
+    void withRedisHealthyTheDegradedAlarmDoesNotFire() throws Exception {
+        givenResolvableCredentials();
+
+        ApiMetrics metrics = mock(ApiMetrics.class);
+        RateLimitFilter filter = new RateLimitFilter(redisTemplate, properties, apiKeyResolver,
+                sessionTokenResolver, metrics);
+
+        filter.doFilter(request("/api/v1/thing", API_KEY, null),
+                new MockHttpServletResponse(), chain);
+
+        verify(metrics, never()).recordRateLimitDegradedMode();
     }
 }
