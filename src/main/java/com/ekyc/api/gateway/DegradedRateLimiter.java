@@ -144,7 +144,7 @@ public class DegradedRateLimiter {
      * limit's ceiling (30) share one counter. The consequence would be the worst kind of
      * bug — a limit that cannot bind. If the general IP limit's 30 were consumed first, the
      * resume limit would have refused at 30 instead of 3, and the enumeration surface the
-     * whole fallback exists to protect would have been six times wider than the decision
+     * whole fallback exists to protect would have been ten times wider than the decision
      * said it was.
      *
      * @param dimension which counter the limit counts against
