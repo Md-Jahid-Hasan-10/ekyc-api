@@ -841,11 +841,34 @@ jobs:
       packages: write
 
     steps:
+      # NO `path:` HERE — AND THAT IS LOAD-BEARING.
+      #
+      # The first version of this job downloaded with `path: api-image.tar.gz`,
+      # and it failed on its first run with:
+      #
+      #     error during connect: Post "http://%2Fvar%2Frun%2Fdocker.sock/v1.54/images/load?quiet=1":
+      #     read api-image.tar.gz: is a directory
+      #
+      # `actions/download-artifact`'s `path:` is a DIRECTORY to extract INTO.
+      # The artefact's single member is already named `api-image.tar.gz`, so
+      # extracting into a directory of that name produced a directory called
+      # `api-image.tar.gz` CONTAINING a file called `api-image.tar.gz` — and
+      # `docker load --input` was handed the directory.
+      #
+      # The worker's publish job does NOT pass `path:` and has never failed
+      # this way. So this job now uses the same shape: download with no
+      # `path:`, and the artefact's member lands in the workspace as the
+      # file `api-image.tar.gz`.
+      #
+      # The same mistake was made twice on this job — first with
+      # `docker/build-push-action` (which BUILDS, and this job has no
+      # checkout and therefore no build context), and then with `path:`.
+      # Both failures said something precise, and neither was a flaky
+      # infrastructure problem.
       - name: Download the image
         uses: actions/download-artifact@v4
         with:
           name: api-image
-          path: api-image.tar.gz
 
       - name: Load the image
         run: docker load --input api-image.tar.gz
