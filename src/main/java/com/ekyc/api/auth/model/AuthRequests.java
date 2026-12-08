@@ -101,4 +101,31 @@ public final class AuthRequests {
             @NotBlank String invitationToken,
             @NotBlank String password) {
     }
+
+    /**
+     * The invitation request — invite a staff member to the calling tenant.
+     *
+     * <p><strong>THERE IS NO INVITER-SUPPLIED PASSWORD IN THIS REQUEST EITHER, AND THERE
+     * MUST NOT BE.</strong> The invitation carries a token and the invitee sets their own
+     * password through the accept-invite flow. A field here would mean the bank generated a
+     * password, wrote it down, and sent it — and every one of those places is a place it can
+     * leak from. The record is structurally incapable of carrying one.
+     *
+     * <p><strong>ONE ROLE PER INVITATION.</strong> {@code auth.user_roles} has
+     * {@code UNIQUE (user_id, role)}, and a person who holds both MAKER and CHECKER defeats
+     * the four-eyes rule on every case they touch. The staffing matrix assigns roles per
+     * person, and this endpoint honours that by asking for one role — so the separation is
+     * something the API cannot express away by accident.
+     *
+     * <p><strong>AND THE TENANT IS NOT IN THIS RECORD.</strong> The tenant comes from the
+     * caller's token. A caller that could name its own tenant could invite staff into
+     * another bank's tenant — and the invited staff would then be a reviewer there.
+     *
+     * @param email the address to invite
+     * @param role  the role the invitee will hold
+     */
+    public record Invite(
+            @NotBlank @Email String email,
+            @NotBlank String role) {
+    }
 }

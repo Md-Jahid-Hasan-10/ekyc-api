@@ -5,6 +5,7 @@ import com.ekyc.api.auth.model.PasswordResetToken;
 import com.ekyc.api.auth.model.UserInvitation;
 import com.ekyc.api.auth.model.UserRole;
 import java.sql.Timestamp;
+import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
 import java.util.Optional;
@@ -84,6 +85,26 @@ public class InvitationService {
         this.passwordService = passwordService;
         this.properties = properties;
         this.tenantScope = tenantScope;
+    }
+
+    // -------------------------------------------------------------------------
+    //  The invitation's lifetime
+    // -------------------------------------------------------------------------
+
+    /**
+     * How long an invitation stays usable.
+     *
+     * <p><strong>EXPOSED SO THE CALLER CAN STATE IT, NOT TO DUPLICATE THE RULE.</strong> The
+     * expiry is written by {@link #invite} from this same value, so a caller that reports
+     * the expiry reports what was actually stored. The value lives here rather than in the
+     * caller precisely because the caller must not be able to state a different one — an
+     * administrator who could set a 100-year expiry could leave a standing invitation
+     * behind them, and the seven-day window is a security property.
+     *
+     * @return the invitation's lifetime
+     */
+    public Duration invitationTtl() {
+        return properties.getInvitationTtl();
     }
 
     // -------------------------------------------------------------------------

@@ -1,14 +1,20 @@
 package com.ekyc.api.auth;
 
 import com.ekyc.api.auth.model.AuthRequests;
+import com.ekyc.api.auth.model.InvitationResponse;
 import com.ekyc.api.auth.model.LoginRequest;
 import com.ekyc.api.auth.model.LoginResponse;
 import com.ekyc.api.auth.model.TokenResponse;
+import com.ekyc.api.auth.model.UserRole;
 import com.ekyc.api.common.CorrelationIdHolder;
 import com.ekyc.contracts.api.ApiResponse;
 import jakarta.validation.Valid;
+import java.time.Instant;
+import java.util.Arrays;
+import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.stream.Collectors;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.http.HttpStatus;
@@ -66,6 +72,18 @@ public class AuthController {
      * agreement is asserted by a test rather than left to a reader.
      */
     public static final String AUTH_PATH_PREFIX = "/api/v1/auth/";
+
+    /**
+     * The roles that may invite staff.
+     *
+     * <p><strong>ADMINISTRATIVE ROLES ONLY, AND NOT "ANY ROLE".</strong> An invitation
+     * creates somebody who will be able to review cases, so the people who may issue one
+     * are the people who administer the tenant — not the people who work in it. A MAKER
+     * who could invite could create the second pair of eyes on a case and defeat the
+     * four-eyes rule by themselves.
+     */
+    private static final List<String> ADMINISTRATOR_ROLES =
+            List.of("TENANT_ADMIN", "PLATFORM_ADMIN");
 
     private final AuthService authService;
 
@@ -216,6 +234,54 @@ public class AuthController {
         return ResponseEntity.ok(ApiResponse.empty(CorrelationIdHolder.getOrCreate()));
     }
 
+    /**
+     * Invites a staff member to the calling tenant.
+     *
+     * <p><strong>ONLY A TENANT ADMIN MAY INVITE, AND THAT IS THE POINT OF THE ENDPOINT.</strong>
+     * An invitation creates somebody who can then REVIEW CASES. If a MAKER could invite,
+     * then a reviewer could mint a second reviewer — and the four-eyes rule, which is about
+     * two distinct people, would be defeated by one person creating another. So the check is
+     * on the STORED roles, and it is a check for an administrative role specifically.
+     *
+     * <p><strong>THE ROLES ARE READ FROM THE DATABASE, NOT FROM THE TOKEN.</strong> The
+     * token carries the roles the user held when it was issued; a role granted or revoked
+     * since then lives only in the table. A check that read the token would honour a
+     * revoked admin role until the token expired.
+     *
+     * <p><strong>AND THE INVITATION CARRIES NO PASSWORD.</strong> There is deliberately no
+     * password field on the request and none on the service. The invitation carries a
+     * token, and the invitee sets their own password when they accept it.
+     *
+     * <p><strong>THE TOKEN IS IN THE RESPONSE BECAUSE THERE IS NO EMAIL PROVIDER YET.</strong>
+     * That is task 10.4 and it belongs to another owner. The token is shown once, and the
+     * pilot operating procedure says it must be handed over personally. The day the mail
+     * provider lands, this response stops carrying it.
+     *
+     * @param request the invitation
+     * @return the invitation, with its token
+     */
+    @PostMapping("/dashboard/v1/auth/invitations")
+    public ResponseEntity<ApiResponse<InvitationResponse>> invite(
+            @Valid @RequestBody AuthRequests.Invite request) {
+
+        UUID userId = currentUserId();
+        UUID clientId = currentClientId();
+
+        requireAdministrator(clientId, userId);
+
+        UserRole role = resolveRole(request.role());
+
+        String token = invitationService.invite(clientId, request.email(), role, userId);
+
+        InvitationResponse response = new InvitationResponse(
+                request.email(),
+                role.code(),
+                token,
+                Instant.now().plus(invitationService.invitationTtl()));
+
+        return ResponseEntity.ok(ApiResponse.success(response, CorrelationIdHolder.getOrCreate()));
+    }
+
     // -------------------------------------------------------------------------
     //  Helpers
     // -------------------------------------------------------------------------
@@ -261,5 +327,69 @@ public class AuthController {
         }
 
         return identity.clientId();
+    }
+
+    /**
+     * Refuses a caller who may not administer staff.
+     *
+     * <p><strong>THE CHECK IS FOR AN ADMINISTRATIVE ROLE, NOT FOR "SOME ROLE".</strong> The
+     * reviewer routes accept a MAKER, a CHECKER or an admin, because any of them may act on
+     * a case. This endpoint is different in kind: it creates a person who will be able to
+     * act on cases. A MAKER who could invite would be able to create the second pair of
+     * eyes on a case and defeat the four-eyes rule by himself.
+     *
+     * <p><strong>THE ROLES COME FROM THE TABLE.</strong> See the method's own javadoc in
+     * {@link AuthService#rolesOf} — the token's roles can be stale, and a revoked admin
+     * role must stop working now, not when the token expires.
+     *
+     * @param clientId the tenant
+     * @param userId   the caller
+     */
+    private void requireAdministrator(UUID clientId, UUID userId) {
+        List<String> roles = authService.rolesOf(clientId, userId);
+
+        boolean isAdministrator = roles.stream()
+                .anyMatch(ADMINISTRATOR_ROLES::contains);
+
+        if (!isAdministrator) {
+            log.warn("User {} of tenant {} attempted to invite a staff member without an "
+                    + "administrative role", userId, clientId);
+            throw new AuthExceptions.Forbidden(
+                    "Only a tenant administrator may invite staff.");
+        }
+    }
+
+    /**
+     * The role the invitation names.
+     *
+     * <p><strong>AN UNKNOWN ROLE IS A 422, NOT A 400.</strong> The request is well-formed —
+     * it is the VALUE that is not one the platform knows. The house pattern for that is the
+     * one {@code record.unknown_status} sets: a 422 that names the legal values, so the
+     * caller is told which roles exist rather than being told their request was malformed.
+     *
+     * @param code the role code the caller sent
+     * @return the role
+     */
+    private UserRole resolveRole(String code) {
+        UserRole role = null;
+
+        for (UserRole candidate : UserRole.values()) {
+            if (candidate.code().equals(code)) {
+                role = candidate;
+                break;
+            }
+        }
+
+        if (role == null) {
+            throw new AuthExceptions.Unprocessable(
+                    "auth.unknown_role",
+                    "That role is not one the platform knows. Valid values are: "
+                            + Arrays.stream(UserRole.values())
+                                    .map(UserRole::code)
+                                    .collect(Collectors.joining(", ")) + ".",
+                    Map.of("role", code));
+        }
+
+        return role;
     }
 }

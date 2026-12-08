@@ -393,14 +393,16 @@ public class ReviewService {
      * rather than by ordinal, so reordering either enum cannot silently move a case to
      * the wrong queue.
      *
+     * <p><strong>AND THE MAPPING ITSELF LIVES IN THE TABLE, NOT HERE.</strong> This method
+     * and {@link VerdictService}'s twin used to carry a private copy each. The table is
+     * where both vocabularies are defined, so it is where the mapping belongs — and one
+     * copy cannot drift from another.
+     *
      * @param role the queue the reviewer acted in
      * @return the staff role
      */
     private DecisionStateMachine.Role staffRole(KycApplication.ReviewerRole role) {
-        return switch (role) {
-            case MAKER -> DecisionStateMachine.Role.MAKER;
-            case CHECKER -> DecisionStateMachine.Role.CHECKER;
-        };
+        return DecisionStateMachine.staffRole(role);
     }
 
     /**

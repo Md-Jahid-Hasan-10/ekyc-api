@@ -261,6 +261,12 @@ public class GatewayExceptionHandler {
      * because a caller that sends the wrong method is a caller that needs to be told what the
      * right one is.
      *
+     * <p><strong>NOTE, FOR A READER WHO FINDS THE OLD CODE IN THIS JAVADOC.</strong> The
+     * catch-all's code was {@code internal.error} when the measurement above was taken. It is
+     * now {@link #UNMAPPED_FAILURE_CODE} — see F-07 in the findings list. The measurement is
+     * still accurate about what the platform <em>did</em>; the code it answers with has
+     * since changed.
+     *
      * <p>The {@code Allow} header is carried, because a 405 without it tells the caller only
      * that it was wrong, not what would be right.
      */
@@ -340,6 +346,32 @@ public class GatewayExceptionHandler {
     // -------------------------------------------------------------------------
 
     /**
+     * The code carried by a genuinely unmapped failure.
+     *
+     * <p><strong>IT NAMES THE REQUEST'S OUTCOME, NOT THE PLATFORM'S HANDLER TABLE (F-07).</strong>
+     * It used to be {@code internal.error}, and that value was a small leak: it told an
+     * attacker the request had reached an <em>unmapped exception path</em>, as opposed to a
+     * mapped one — a one-bit distinction between "the platform has a handler for this" and
+     * "the platform does not". A caller who can tell those apart can enumerate the
+     * platform's handler table, and the handler table is the map of what the platform does
+     * not handle.
+     *
+     * <p>The fix is the one F-07 prescribed: a <strong>single generic code</strong> for the
+     * genuinely unmapped ones, with the <strong>detail kept in the log</strong> where it
+     * already is. {@code request.failed} says what happened to the request and nothing about
+     * the platform's internals — and it is drawn from the same vocabulary as the codes
+     * around it ({@code request.malformed}, {@code request.bad_parameter},
+     * {@code request.method_not_allowed}), so the family reads as one family.
+     *
+     * <p><strong>WHY THE STATUS CODE STAYS 500.</strong> The status is the honest answer:
+     * the platform did fail, and the bank's integration needs to know that the request did
+     * not succeed. It is the CODE that was carrying the extra information, and the code is
+     * what this change removes. A 500 is not a secret — every HTTP client can see it — but
+     * the code is where the platform's vocabulary leaks.
+     */
+    public static final String UNMAPPED_FAILURE_CODE = "request.failed";
+
+    /**
      * An unexpected failure.
      *
      * <p><strong>The ONLY place in the API that logs a stack trace, and the only place that
@@ -358,7 +390,7 @@ public class GatewayExceptionHandler {
                 request.getMethod(), request.getRequestURI(), correlationId, exception);
 
         ResponseEntity<ApiResponse<Void>> response = error(HttpStatus.INTERNAL_SERVER_ERROR,
-                "internal.error", GENERIC_ERROR_MESSAGE, Map.of());
+                UNMAPPED_FAILURE_CODE, GENERIC_ERROR_MESSAGE, Map.of());
 
         // The correlation ID is ALSO in the body, as the requestId. A support engineer who
         // has only the customer's screenshot can still find the log line.

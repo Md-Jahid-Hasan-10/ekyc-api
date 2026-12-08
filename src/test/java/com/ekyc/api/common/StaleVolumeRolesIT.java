@@ -109,6 +109,28 @@ class StaleVolumeRolesIT {
     private static final String WEBHOOK_SERVICE_ROLE = "ekyc_webhook_service";
 
     /**
+     * The WORKER's risk-grade writer — and the FOURTH link in the same chain.
+     *
+     * <p><strong>THIS ROLE IS DIFFERENT FROM THE OTHER THREE, AND THE DIFFERENCE IS THE
+     * POINT.</strong> The three above are each created by TWO migrations — the roles
+     * location AND the series that owns the table it is granted on — so no test can tell
+     * which one did it. {@code ekyc_risk_projection} is created by {@code roles/V3} and
+     * <strong>NOTHING ELSE</strong>: {@code workflow/V12__grant_risk_projection.sql} only
+     * GRANTS to it and asserts that it exists, and it deliberately does not create it.
+     *
+     * <p><strong>SO IT IS THE ROLE THAT PROVES THE ROLES LOCATION.</strong> If the roles
+     * location did not create this role, {@code workflow/V12} would fail with
+     * <em>"role ekyc_risk_projection does not exist"</em> — and the only way that could
+     * ever be reached is by the roles location running first.
+     *
+     * <p><strong>AND IT IS DROPPED HERE FOR THE SAME REASON THE OTHER THREE ARE.</strong>
+     * The test fixture builds this role too, so a test that did not drop it would pass
+     * whether or not the migration created it — the shape D140 is about: a test that
+     * cannot tell its own mechanism from a side effect.
+     */
+    private static final String RISK_PROJECTION_ROLE = "ekyc_risk_projection";
+
+    /**
      * The properties the roles migration must leave behind, for BOTH roles.
      *
      * <p><strong>THE PROPERTIES ARE THE ASSERTION, NOT THE EXISTENCE.</strong> A role that
@@ -147,7 +169,8 @@ class StaleVolumeRolesIT {
     static void makeTheDatabaseLookStale() {
         // The fixture must have built these roles, or this file proves nothing: a role that
         // was NEVER there is not the same as one that was LOST. Captured BEFORE the drop.
-        for (String role : new String[] {METRICS_ROLE, SWEEPER_ROLE, WEBHOOK_SERVICE_ROLE}) {
+        for (String role : new String[] {METRICS_ROLE, SWEEPER_ROLE, WEBHOOK_SERVICE_ROLE,
+                RISK_PROJECTION_ROLE}) {
             FIXTURE_BUILT_THE_ROLE.put(role, roleExists(role));
         }
 
@@ -164,9 +187,15 @@ class StaleVolumeRolesIT {
         execute("REVOKE ALL ON ALL TABLES IN SCHEMA shared FROM " + WEBHOOK_SERVICE_ROLE);
         execute("REVOKE ALL ON SCHEMA webhook FROM " + WEBHOOK_SERVICE_ROLE);
 
+        // The risk projection holds USAGE on `workflow` and a column-scoped UPDATE on
+        // `workflow.kyc_applications`. A role that still holds a grant cannot be dropped.
+        execute("REVOKE ALL ON SCHEMA workflow FROM " + RISK_PROJECTION_ROLE);
+        execute("REVOKE ALL ON ALL TABLES IN SCHEMA workflow FROM " + RISK_PROJECTION_ROLE);
+
         execute("DROP ROLE IF EXISTS " + METRICS_ROLE);
         execute("DROP ROLE IF EXISTS " + SWEEPER_ROLE);
         execute("DROP ROLE IF EXISTS " + WEBHOOK_SERVICE_ROLE);
+        execute("DROP ROLE IF EXISTS " + RISK_PROJECTION_ROLE);
     }
 
     /**
@@ -316,6 +345,132 @@ class StaleVolumeRolesIT {
                         + "read and write every tenant's deliveries directly",
                         WEBHOOK_SERVICE_ROLE)
                 .isFalse();
+    }
+
+    /**
+     * The risk-grade writer is created by the ROLES LOCATION — and by nothing else.
+     *
+     * <p><strong>THIS IS THE TEST THAT PROVES THE ROLES LOCATION DOES ANYTHING AT
+     * ALL.</strong> The other three roles are each created by two migrations, so a test
+     * cannot tell which one created them. This role is created by {@code roles/V3} alone:
+     * {@code workflow/V12__grant_risk_projection.sql} grants to it and asserts that it
+     * exists, and deliberately does not create it.
+     *
+     * <p><strong>AND THE ROLE IS DROPPED BEFORE THE MIGRATIONS RUN</strong>, so the
+     * fixture's copy cannot stand in for the migration's. Without the drop, this test
+     * would pass with the creation removed — which is exactly the shape D140 is about,
+     * and exactly what was measured: removing {@code roles/V3}'s creation left this file
+     * entirely green.
+     *
+     * <p>The properties are the assertion, not the existence. A role that exists and can
+     * LOG IN is worse than one that is missing: a BYPASSRLS role that can connect could
+     * write any tenant's risk grade with no tenant context at all, and because it is
+     * LOGIN-capable that privilege would be reachable by anyone holding the credential.
+     */
+    @Test
+    @DisplayName("the roles location creates the risk-grade writer, and it is the only one that does")
+    void theRolesLocationCreatesTheRiskGradeWriter() {
+        assertTheFixtureBuiltTheRole(RISK_PROJECTION_ROLE);
+
+        migrationRunner().migrateAll();
+
+        Map<String, Boolean> properties = roleProperties(RISK_PROJECTION_ROLE);
+
+        assertThat(properties.get("canLogin"))
+                .as("%s must be able to LOG IN — it is an ordinary application role that the "
+                        + "worker connects as to write the risk grade onto the case",
+                        RISK_PROJECTION_ROLE)
+                .isTrue();
+
+        assertThat(properties.get("bypassRls"))
+                .as("%s must NOT have BYPASSRLS — the risk grade is a tenant's grade, and a "
+                        + "LOGIN-capable role that bypasses RLS could write any tenant's grade "
+                        + "directly", RISK_PROJECTION_ROLE)
+                .isFalse();
+    }
+
+    /**
+     * The guard FIRES on a wrongly-shaped role — this is the D140 control case.
+     *
+     * <p><strong>WHY THIS TEST EXISTS, AND IT IS A GAP THAT WAS MEASURED.</strong>
+     * {@code roles/V3} asserts that the risk-grade writer can LOG IN and does NOT bypass
+     * RLS. Every other test in this file asserts the role's properties AFTER the
+     * migrations ran — and the fixture creates the role with the CORRECT properties, so
+     * the guard never fires and the assertions it makes are never exercised.
+     *
+     * <p>Measured: removing the {@code BYPASSRLS} assertion from {@code roles/V3} left this
+     * entire file GREEN. A guard that is never fired is not a guard.
+     *
+     * <p><strong>AND THE SHAPE IS THE OTHER WAY ROUND FROM THE OTHER TESTS, DELIBERATELY.</strong>
+     * Every other test here drops the role and lets the migration CREATE it — so the
+     * migration's own creation path is what makes the assertions pass. This test does the
+     * opposite: it hands the migration a role that ALREADY EXISTS WITH THE WRONG SHAPE, so
+     * the creation block is a no-op (it is idempotent) and the GUARD is the only thing that
+     * can fail. Only the guard can make this test red.
+     *
+     * <p>Two shapes are checked, one per assertion:
+     *
+     * <ul>
+     *   <li>{@code LOGIN BYPASSRLS} — the dangerous one. A role that can connect and can
+     *       bypass RLS could write any tenant's risk grade with no tenant context at all.
+     *   <li>{@code NOLOGIN NOBYPASSRLS} — the useless one. It exists, so the migration
+     *       would otherwise accept it, and then the worker could not connect as it.
+     * </ul>
+     */
+    @Test
+    @DisplayName("the roles migration REFUSES a risk-grade writer with the wrong shape")
+    void theRolesMigrationRefusesARiskGradeWriterWithTheWrongShape() {
+        // Shape 1: LOGIN BYPASSRLS — the dangerous combination.
+        dropTheRiskProjectionRole();
+        execute("CREATE ROLE " + RISK_PROJECTION_ROLE + " LOGIN BYPASSRLS NOSUPERUSER "
+                + "NOCREATEDB NOCREATEROLE");
+
+        org.assertj.core.api.Assertions
+                .assertThatThrownBy(() -> migrationRunner().migrateAll())
+                .as("the migration must REFUSE a LOGIN BYPASSRLS risk-grade writer — the "
+                        + "creation block is idempotent, so a wrongly-shaped role that "
+                        + "already exists is silently accepted unless the guard catches it")
+                .hasMessageContaining("ekyc_risk_projection must NOT have BYPASSRLS");
+
+        // Shape 2: NOLOGIN NOBYPASSRLS — the role exists but nobody can connect as it.
+        dropTheRiskProjectionRole();
+        execute("CREATE ROLE " + RISK_PROJECTION_ROLE + " NOLOGIN NOSUPERUSER "
+                + "NOCREATEDB NOCREATEROLE NOBYPASSRLS");
+
+        org.assertj.core.api.Assertions
+                .assertThatThrownBy(() -> migrationRunner().migrateAll())
+                .as("the migration must REFUSE a NOLOGIN risk-grade writer — it is an "
+                        + "ordinary application role the worker connects as, and a NOLOGIN "
+                        + "version of it would be a role nobody could use")
+                .hasMessageContaining("ekyc_risk_projection must be able to LOG IN");
+
+        // Leave the database clean: the role gone, so the migration can create it properly
+        // for the other tests, and so no BYPASSRLS role is left behind for them to trip on.
+        dropTheRiskProjectionRole();
+    }
+
+    /**
+     * Removes the risk-grade writer, and forgets that the roles location was applied.
+     *
+     * <p><strong>WHY THE HISTORY TABLE IS DROPPED TOO, AND IT IS THE WHO POINT OF THIS
+     * TEST.</strong> A migration's guard runs when the migration RUNS. If the roles series
+     * has already been applied, {@code migrateAll()} is a no-op for it and the guard never
+     * executes — so the test would assert nothing.
+     *
+     * <p>So the roles location's history is reset, and the migration runs again against a
+     * role that already exists with the WRONG shape. The creation block is idempotent and
+     * changes nothing; the guard is the only thing that can fail.
+     *
+     * <p>The history table is {@code public.flyway_roles_history} — the roles location is
+     * not a schema, so it gets its own table by the
+     * {@code flyway_%s_history} pattern, and it lives in {@code public} because the roles
+     * location is applied FIRST and must not make a later schema non-empty.
+     */
+    private static void dropTheRiskProjectionRole() {
+        execute("REVOKE ALL ON SCHEMA workflow FROM " + RISK_PROJECTION_ROLE);
+        execute("REVOKE ALL ON ALL TABLES IN SCHEMA workflow FROM " + RISK_PROJECTION_ROLE);
+        execute("DROP ROLE IF EXISTS " + RISK_PROJECTION_ROLE);
+        execute("DROP TABLE IF EXISTS public.flyway_roles_history");
     }
 
     /**

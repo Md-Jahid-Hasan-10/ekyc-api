@@ -193,7 +193,7 @@ class GatewayExceptionHandlerTest {
                         + "jdbc:postgresql://localhost:5432/ekyc?user=ek_admin"), request);
 
         String json = assertEnvelope(response, HttpStatus.INTERNAL_SERVER_ERROR,
-                "internal.error");
+                GatewayExceptionHandler.UNMAPPED_FAILURE_CODE);
 
         // The message must say nothing about what failed.
         assertThat(json).doesNotContain("database");
@@ -201,6 +201,53 @@ class GatewayExceptionHandlerTest {
         assertThat(json).doesNotContain("jdbc:");
         assertThat(json).doesNotContain("ek_admin");
         assertThat(json).contains("requestId");
+    }
+
+    @Test
+    @DisplayName("F-07: the code does not tell the caller the request hit an UNMAPPED path")
+    void theCodeDoesNotAnnounceThatThePathWasUnmapped() throws Exception {
+        ResponseEntity<ApiResponse<Void>> response = handler.handleUnexpected(
+                new IllegalStateException("boom"), request);
+
+        String json = assertEnvelope(response, HttpStatus.INTERNAL_SERVER_ERROR,
+                GatewayExceptionHandler.UNMAPPED_FAILURE_CODE);
+
+        // THE ONE-BIT LEAK, AND WHAT IT IS.
+        //
+        // The code used to be `internal.error`, and that value told the caller the request
+        // had reached an UNMAPPED exception path — as opposed to a mapped one. A caller who
+        // can tell those apart can enumerate the platform's handler table, and the handler
+        // table is the map of what the platform does NOT handle. The distinction is one bit,
+        // and it is about the platform's internals rather than about the caller's request.
+        //
+        // The fix F-07 prescribed is a SINGLE GENERIC CODE for the genuinely unmapped
+        // cases, with the detail kept in the log where it already is. So the code must no
+        // longer carry the word "internal" — that word IS the announcement.
+        assertThat(json)
+                .as("the code must not announce that the request reached an unmapped handler "
+                        + "path — `internal` IS the announcement, and it told a caller whether "
+                        + "the platform had a handler for what it sent")
+                .doesNotContain("internal");
+
+        // AND IT MUST NOT BE THE OLD VALUE EITHER, under any spelling.
+        assertThat(json)
+                .as("the old code must be gone — it is the value the finding names")
+                .doesNotContain("internal.error");
+    }
+
+    @Test
+    @DisplayName("F-07: the unmapped code is drawn from the SAME vocabulary as the mapped ones")
+    void theUnmappedCodeIsInTheSameFamilyAsTheMappedOnes() throws Exception {
+        // The house rule for a code is that it names the CALLER'S situation, in the same
+        // vocabulary as its neighbours. `request.malformed`, `request.bad_parameter`,
+        // `request.method_not_allowed` and `resource.not_found` all name the request's
+        // outcome. The unmapped code must read as one of them, not as a different kind of
+        // thing — a differently-shaped code is itself a distinguisher.
+        assertThat(GatewayExceptionHandler.UNMAPPED_FAILURE_CODE)
+                .as("the unmapped failure's code must be drawn from the request.* family, so "
+                        + "the codes in the envelope form one family and a caller cannot "
+                        + "tell which family a refusal came from")
+                .startsWith("request.");
     }
 
     @Test

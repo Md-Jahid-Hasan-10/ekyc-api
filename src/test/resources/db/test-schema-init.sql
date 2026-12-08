@@ -231,6 +231,37 @@ CREATE ROLE ekyc_webhook_service LOGIN PASSWORD 'ekyc_local_dev' NOSUPERUSER NOC
 GRANT USAGE ON SCHEMA webhook TO ekyc_webhook_service;
 GRANT USAGE ON SCHEMA shared TO ekyc_webhook_service;
 
+-- ---------------------------------------------------------------------------
+-- ekyc_risk_projection — the WORKER's risk-grade writer (worker task 9.4's
+-- write-back; scenarios #8 and #15).
+--
+-- A separate role from the API's own `ekyc_workflow_app`, and a separate role
+-- from the worker's `ekyc_risk_service`, for the same reason on both sides:
+-- the module that COMPUTES a grade must not also DECIDE what the case says
+-- about it, and the module that DECIDES what the case says must not be able to
+-- compute a grade.
+--
+-- And the write it holds is NOT a table-level UPDATE. A whole-row UPDATE on
+-- workflow.kyc_applications would let the worker change `status`, and `status`
+-- is the workflow's authority. So this role holds a COLUMN-SCOPED UPDATE on
+-- exactly two columns — `risk_grade` and `risk_score` — and NOTHING else on
+-- that table. The grant is made by workflow/V12__grant_risk_projection.sql,
+-- because the API owns that table.
+--
+-- The role is ALSO created by the API's db/migration/roles location, because a
+-- role is a cluster-wide object and this init script runs ONCE, on the first
+-- boot of an EMPTY data directory. The two must AGREE, and the roles
+-- migration's guard asserts the properties on whatever exists.
+--
+-- IT ALSO DOES NOT BYPASS RLS. It is an ordinary application role the worker
+-- connects as; a BYPASSRLS version could write any tenant's risk grade with no
+-- tenant context at all — and because it is LOGIN-capable, that privilege would
+-- be reachable by anyone holding the credential.
+-- ---------------------------------------------------------------------------
+CREATE ROLE ekyc_risk_projection LOGIN PASSWORD 'ekyc_local_dev' NOSUPERUSER NOCREATEDB
+  NOCREATEROLE NOBYPASSRLS;
+GRANT USAGE ON SCHEMA workflow TO ekyc_risk_projection;
+
 CREATE ROLE ekyc_audit_app LOGIN PASSWORD 'ekyc_local_dev' NOSUPERUSER NOCREATEDB
   NOCREATEROLE NOBYPASSRLS;
 CREATE SCHEMA audit AUTHORIZATION ekyc_audit_app;

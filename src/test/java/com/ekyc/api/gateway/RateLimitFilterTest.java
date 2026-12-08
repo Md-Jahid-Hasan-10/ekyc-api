@@ -4,7 +4,10 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.lenient;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import com.ekyc.api.common.TenantContextInterceptor.TenantIdentity;
@@ -282,6 +285,24 @@ class RateLimitFilterTest {
                 .anySatisfy(value -> assertThat(value).isEqualTo(1L));
     }
 
+    /**
+     * F-03a — the rate limiter's behaviour when redis is unreachable.
+     *
+     * <p><strong>THE CHOICE IS THE PRODUCT'S, AND IT IS STILL OPEN.</strong> Failing OPEN
+     * means a redis outage removes the limit on the enumeration surface but the api stays
+     * up. Failing CLOSED means a redis outage takes the api down. <strong>This test pins
+     * the CURRENT choice — fail open — so that it cannot be changed by accident, in
+     * either direction, by somebody who did not know it was a decision.</strong>
+     *
+     * <p><strong>THE D110 BREAK WAS RUN AND OBSERVED.</strong> Changing the {@code count
+     * < 0} branch to refuse instead of continue turns THIS test red — one test only, so
+     * the break fires on exactly the mechanism it is about.
+     *
+     * <p><strong>AND THE CHAIN IS ASSERTED, NOT JUST THE STATUS.</strong> The status alone
+     * cannot tell "the request was allowed" from "the request was allowed and then the
+     * chain did nothing". Verifying the chain was invoked says the request actually
+     * reached the rest of the pipeline — which is what "the api stays up" means.
+     */
     @Test
     @DisplayName("a Redis outage fails OPEN — the request is allowed through")
     void aRedisOutageFailsOpen() throws Exception {
@@ -295,6 +316,50 @@ class RateLimitFilterTest {
 
         // A rate limiter that fails closed is a denial-of-service amplifier.
         assertThat(response.getStatus()).isEqualTo(200);
+
+        // AND THE CHAIN WAS INVOKED — so the request really did go through, rather than
+        // the filter having written a 200 and stopped.
+        verify(chain, atLeastOnce()).doFilter(any(), any());
+    }
+
+    /**
+     * F-03a's D140 CONTROL — and this is the one that makes the test above mean
+     * something.
+     *
+     * <p><strong>WHY IT IS NEEDED.</strong> The fail-open test asserts the request was
+     * allowed. It cannot, on its own, tell "redis being down does not stop the request"
+     * from "the limiter never ran at all". If somebody broke the limiter so that it
+     * stopped counting — and therefore stopped refusing — the fail-open test would stay
+     * GREEN, because a limiter that never refuses also lets the request through.
+     *
+     * <p><strong>THIS TEST IS THE OTHER DIRECTION: WITH REDIS HEALTHY, THE LIMIT STILL
+     * FIRES.</strong> So the two together say: the limiter works when redis is up, and
+     * the request is allowed when redis is down. The first cannot stand in for the
+     * second, and the second cannot stand in for the first.
+     *
+     * <p>And it is the property that makes the fail-open choice survivable: the limit is
+     * off during an outage, and it is back the moment redis is.
+     */
+    @Test
+    @DisplayName("with Redis healthy the limit still fires — the outage is what changes it")
+    void withRedisHealthyTheLimitStillFires() throws Exception {
+        givenResolvableCredentials();
+
+        // The counter is already past the limit.
+        when(redisTemplate.execute(any(org.springframework.data.redis.core.script.RedisScript.class),
+                anyList(), anyString())).thenReturn(10_000L);
+
+        MockHttpServletResponse response = new MockHttpServletResponse();
+
+        filter().doFilter(request("/api/v1/thing", API_KEY, null), response, chain);
+
+        assertThat(response.getStatus())
+                .as("the limit must still fire when redis is healthy — otherwise the "
+                        + "fail-open test proves nothing, because a limiter that never "
+                        + "refuses anything would also let the request through")
+                .isEqualTo(429);
+
+        verify(chain, never()).doFilter(any(), any());
     }
 
     @Test
