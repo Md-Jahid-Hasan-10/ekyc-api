@@ -213,6 +213,15 @@ public class GatewayConfiguration implements WebMvcConfigurer {
 
     private final ApiMetrics apiMetrics;
 
+    /**
+     * The bounded in-memory fallback the rate limiter uses while Redis is unreachable.
+     *
+     * <p>It is injected rather than constructed, because the fallback's counters are
+     * per-process state: a second instance of it would enforce twice the ceiling it is
+     * meant to enforce, which is the opposite of what a fallback is for.
+     */
+    private final DegradedRateLimiter degradedRateLimiter;
+
     public GatewayConfiguration(
             TenantContextInterceptor tenantContextInterceptor,
             FrameAncestorsInterceptor frameAncestorsInterceptor,
@@ -226,7 +235,8 @@ public class GatewayConfiguration implements WebMvcConfigurer {
             org.springframework.jdbc.core.JdbcTemplate sessionJdbcTemplate,
             org.springframework.data.redis.core.StringRedisTemplate redisTemplate,
             UrlBasedCorsConfigurationSource corsConfigurationSource,
-            ApiMetrics apiMetrics) {
+            ApiMetrics apiMetrics,
+            DegradedRateLimiter degradedRateLimiter) {
         this.tenantContextInterceptor = tenantContextInterceptor;
         this.frameAncestorsInterceptor = frameAncestorsInterceptor;
         this.apiKeyResolver = apiKeyResolver;
@@ -238,6 +248,7 @@ public class GatewayConfiguration implements WebMvcConfigurer {
         this.redisTemplate = redisTemplate;
         this.corsConfigurationSource = corsConfigurationSource;
         this.apiMetrics = apiMetrics;
+        this.degradedRateLimiter = degradedRateLimiter;
     }
 
     // -------------------------------------------------------------------------
@@ -513,7 +524,7 @@ public class GatewayConfiguration implements WebMvcConfigurer {
             rateLimitFilterRegistration() {
         var registration = new org.springframework.boot.web.servlet.FilterRegistrationBean<>(
                 new RateLimitFilter(redisTemplate, gatewayProperties, apiKeyResolver,
-                        sessionTokenResolver, apiMetrics));
+                        sessionTokenResolver, apiMetrics, degradedRateLimiter));
         registration.addUrlPatterns("/*");
         registration.setOrder(Ordered.HIGHEST_PRECEDENCE + 30);
         return registration;

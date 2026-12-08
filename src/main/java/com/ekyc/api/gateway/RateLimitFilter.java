@@ -53,10 +53,30 @@ import org.springframework.web.filter.OncePerRequestFilter;
  * is free reconnaissance: it tells an attacker precisely how fast they can scrape before
  * being noticed, and how much of their own budget they have left.
  *
- * <p><strong>WHY A REDIS FAILURE FAILS OPEN.</strong> If Redis is unreachable, the request is
- * allowed through. A rate limiter that fails closed is a denial-of-service amplifier: an
- * attacker who can make Redis slow takes the whole API down with it. The platform would
- * rather lose its rate limiting during a Redis outage than lose the API.
+ * <p><strong>WHY A REDIS FAILURE FAILS OPEN — AND WHY "OPEN" IS NOT "UNBOUNDED".</strong>
+ * If Redis is unreachable, the request is allowed through. A rate limiter that fails closed
+ * is a denial-of-service amplifier: an attacker who can make Redis slow takes the whole API
+ * down with it. The platform would rather lose its rate limiting during a Redis outage than
+ * lose the API.
+ *
+ * <p><strong>THE DECISION, AND WHO MADE IT.</strong> Finding F-03a is a product decision,
+ * not an engineering one, and it was made and recorded in writing by the product owner on
+ * 2026-12-08: <strong>fail open, with a bounded degraded ceiling and an alarm.</strong> The
+ * reasoning is in {@code 10.6-scan/FINDINGS.md} §6b.2.
+ *
+ * <p>The choice is between a <em>partial</em> outage and a <em>total</em> one. Failing
+ * closed would protect the enumeration surface completely, at the cost of refusing every
+ * request while the dependency is down — and the refusal would then be the attacker's to
+ * trigger. Failing open keeps the API serving, but on its own it means the limit is simply
+ * <em>off</em>, and the endpoints most worth attacking — {@code /verify/v1/resume} and
+ * {@code /verify/v1/otp/*} — are exactly the ones a customer-facing attacker enumerates.
+ *
+ * <p><strong>SO "OFF" IS NOT WHAT HAPPENS.</strong> When the shared counter is unavailable
+ * the request is still counted, against an in-memory ceiling that is a tenth of the normal
+ * limit ({@link DegradedRateLimiter}). The platform is <em>up but bounded</em>, not up and
+ * unbounded. The fallback cannot restore the shared counting — each instance counts only
+ * its own requests — which is exactly why its ceiling is a strict fraction of the real one
+ * and why the fallback is alarmed rather than silent.
  */
 public class RateLimitFilter extends OncePerRequestFilter {
 
@@ -120,6 +140,14 @@ public class RateLimitFilter extends OncePerRequestFilter {
      */
     private final ApiMetrics metrics;
 
+    /**
+     * The bounded in-memory fallback used while Redis is unreachable.
+     *
+     * <p>See {@link DegradedRateLimiter} for why the fallback cannot be the real limiter
+     * and why its ceiling is a fraction of the normal limit.
+     */
+    private final DegradedRateLimiter degradedLimiter;
+
     public RateLimitFilter(StringRedisTemplate redisTemplate, GatewayProperties properties,
             ApiKeyResolver apiKeyResolver, SessionTokenResolver sessionTokenResolver) {
         this(redisTemplate, properties, apiKeyResolver, sessionTokenResolver, null);
@@ -137,11 +165,29 @@ public class RateLimitFilter extends OncePerRequestFilter {
     public RateLimitFilter(StringRedisTemplate redisTemplate, GatewayProperties properties,
             ApiKeyResolver apiKeyResolver, SessionTokenResolver sessionTokenResolver,
             ApiMetrics metrics) {
+        this(redisTemplate, properties, apiKeyResolver, sessionTokenResolver, metrics,
+                new DegradedRateLimiter());
+    }
+
+    /**
+     * Creates a filter with an explicit degraded fallback.
+     *
+     * @param redisTemplate       the counter store
+     * @param properties          the gateway's configuration
+     * @param apiKeyResolver      resolves an API key to its tenant
+     * @param sessionTokenResolver resolves a session token to its tenant
+     * @param metrics             the platform's meters; may be null in tests
+     * @param degradedLimiter     the bounded fallback used while Redis is unreachable
+     */
+    public RateLimitFilter(StringRedisTemplate redisTemplate, GatewayProperties properties,
+            ApiKeyResolver apiKeyResolver, SessionTokenResolver sessionTokenResolver,
+            ApiMetrics metrics, DegradedRateLimiter degradedLimiter) {
         this.redisTemplate = redisTemplate;
         this.properties = properties;
         this.apiKeyResolver = apiKeyResolver;
         this.sessionTokenResolver = sessionTokenResolver;
         this.metrics = metrics;
+        this.degradedLimiter = degradedLimiter;
     }
 
     @Override
@@ -161,8 +207,28 @@ public class RateLimitFilter extends OncePerRequestFilter {
         for (Limit limit : limits) {
             long count = increment(limit);
             if (count < 0) {
-                // The counter is unavailable. Fail OPEN for this dimension and keep
-                // going — see the class javadoc.
+                // THE COUNTER IS UNAVAILABLE. This is NOT "no limit" — it is the
+                // DEGRADED CEILING, which is a tenth of the normal limit, counted
+                // in this process only.
+                //
+                // The request is still allowed through if it is within the degraded
+                // ceiling, because the outage is not the caller's fault and refusing
+                // everything would turn a dependency outage into a platform outage.
+                // But it is BOUNDED, which is the whole point of the F-03a decision:
+                // "up but unprotected" was the risk the decision had to remove.
+                //
+                // The fallback is alarmed on every degraded decision, so the window in
+                // which the platform is running on a fallback is visible to an operator
+                // rather than silent and indefinite.
+                if (metrics != null) {
+                    metrics.recordRateLimitDegradedMode();
+                }
+                if (!degradedLimiter.allows(limit.dimension(), limit.subject(), limit.name(),
+                        limit.requestsPerMinute())) {
+                    recordRejection(limit);
+                    writeRateLimited(response, limit);
+                    return;
+                }
                 continue;
             }
             if (count > limit.requestsPerMinute()) {

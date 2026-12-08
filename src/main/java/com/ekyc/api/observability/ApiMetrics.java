@@ -99,6 +99,24 @@ public class ApiMetrics {
     private final Map<String, Counter> rateLimitRejections = new ConcurrentHashMap<>();
 
     /**
+     * The number of times the rate limiter fell back to its degraded in-memory ceiling.
+     *
+     * <p><strong>THIS IS THE ALARM FOR F-03a, AND IT IS A COUNTER BECAUSE THE MODE IS
+     * AN EVENT, NOT A STATE.</strong> The fallback is active whenever Redis is unreachable,
+     * and a counter that increments on every degraded decision is what an alerting rule
+     * watches with {@code rate(...[5m]) > 0}: it fires when the platform is running on the
+     * fallback and stops firing when Redis returns. A gauge of "is the fallback active"
+     * would answer the same question, but a gauge that is sampled and then forgotten still
+     * leaves the operator with no record that the fallback was ever engaged — and the
+     * fallback being engaged at all is the thing worth knowing about.
+     *
+     * <p>It is registered eagerly so the series exists with its zero value from startup, for
+     * the same reason the gauges are: an alerting rule against a metric that does not exist
+     * yet evaluates to "no data", not to "zero".
+     */
+    private final Counter rateLimitDegradedMode;
+
+    /**
      * The registry. Everything above is registered against it.
      */
     private final MeterRegistry registry;
@@ -117,6 +135,14 @@ public class ApiMetrics {
 
         Gauge.builder("ekyc.kyc.sessions.active", activeSessions, AtomicLong::get)
                 .description("KYC sessions currently in flight, across all tenants.")
+                .register(registry);
+
+        // The degraded-mode counter is registered HERE, with the gauges, for the same
+        // reason: an alerting rule against a metric that does not exist yet evaluates to
+        // "no data" rather than to zero, and "no data" does not page anybody.
+        rateLimitDegradedMode = Counter.builder("ekyc.rate.limit.degraded")
+                .description("Rate-limit decisions taken on the degraded in-memory ceiling, "
+                        + "because Redis was unreachable.")
                 .register(registry);
 
         // The per-status gauges cannot all be registered up front, because the set of
@@ -305,5 +331,23 @@ public class ApiMetrics {
                         .tag("limit", n)
                         .register(registry))
                 .increment();
+    }
+
+    /**
+     * Records that the rate limiter took a decision on its degraded in-memory ceiling
+     * rather than on the shared Redis counter.
+     *
+     * <p><strong>THE ALARM, AND IT IS COUNTED RATHER THAN LOGGED.</strong> A log line
+     * records that the fallback was used; a metric records how often, and a metric is
+     * what an alerting rule can watch. The deployment's recording rules can alert on
+     * {@code rate(ekyc_rate_limit_degraded_total[5m]) > 0} — the platform is running on a
+     * fallback — without anyone reading logs.
+     *
+     * <p>It is incremented once per degraded <em>decision</em>, so a burst of requests
+     * during an outage produces a rate proportional to the traffic, which is what an
+     * operator wants to see: the traffic that the fallback was bounding.
+     */
+    public void recordRateLimitDegradedMode() {
+        rateLimitDegradedMode.increment();
     }
 }

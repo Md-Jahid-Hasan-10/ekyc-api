@@ -7,6 +7,7 @@ import java.net.ServerSocket;
 import javax.sql.DataSource;
 import com.fasterxml.jackson.databind.JsonNode;
 import org.junit.jupiter.api.DisplayName;
+import org.junit.jupiter.api.extension.ExtendWith;
 import org.junit.jupiter.api.Test;
 import com.ekyc.api.common.IntegrationTestSecrets;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -20,6 +21,7 @@ import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
 import org.springframework.test.context.DynamicPropertyRegistry;
+import com.ekyc.api.common.RedisTestContainer;
 import org.springframework.test.context.DynamicPropertySource;
 import org.testcontainers.containers.PostgreSQLContainer;
 import org.testcontainers.junit.jupiter.Container;
@@ -53,6 +55,8 @@ import org.testcontainers.utility.MountableFile;
  */
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT)
 @Testcontainers
+
+@ExtendWith(RedisTestContainer.Extension.class)
 class ActuatorHealthIT {
 
     @Container
@@ -66,6 +70,7 @@ class ActuatorHealthIT {
 
     @DynamicPropertySource
     static void datasourceProperties(DynamicPropertyRegistry registry) {
+        RedisTestContainer.configure(registry);
         registry.add("ekyc.datasources.url", POSTGRES::getJdbcUrl);
         registry.add("ekyc.datasources.owner-username", POSTGRES::getUsername);
         registry.add("ekyc.datasources.owner-password", POSTGRES::getPassword);
