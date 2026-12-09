@@ -776,18 +776,40 @@ class WorkflowScenariosIT {
     }
 
     /**
-     * Reads the tenant's outbox rows of one event type.
+     * Reads the tenant's outbox rows of one event type, on one topic.
      *
      * <p><strong>THE READ IS SCOPED, AND IT IS SCOPED THE SAME WAY THE PUBLISHER'S IS.</strong>
      * The outbox carries {@code client_id} and an RLS policy, so a read that does not
      * establish the tenant sees nothing — which is the fail-closed behaviour the whole
      * platform depends on.
      *
+     * <p><strong>THE TOPIC IS PART OF THE KEY.</strong> One event is written on TWO
+     * topics — its own, and {@code audit.event} — because the audit consumer subscribes to
+     * {@code audit.event} and nothing else, and the webhook consumer subscribes to
+     * {@code session.submitted} and {@code workflow.verdict_final} and nothing else. So a
+     * read by event type alone would return BOTH rows, and an "exactly one event"
+     * assertion would count the audit copy as a second event.
+     *
      * @param tenant    the tenant
      * @param eventType the event name
      * @return the rows, oldest first
      */
     private static List<Map<String, Object>> outboxEvents(UUID tenant, String eventType) {
+        return outboxEventsOnTopic(tenant, eventType,
+                com.ekyc.api.workflow.CorrectionService.TOPIC_VERDICT_CORRECTED);
+    }
+
+    /**
+     * Reads the tenant's outbox rows of one event type, on one named topic.
+     *
+     * @param tenant    the tenant
+     * @param eventType the event name
+     * @param topic     the topic the event is published on
+     * @return the rows, oldest first
+     */
+    private static List<Map<String, Object>> outboxEventsOnTopic(UUID tenant,
+            String eventType,
+            String topic) {
         return sharedTemplate.execute((org.springframework.jdbc.core.ConnectionCallback<
                 List<Map<String, Object>>>) connection -> {
             try (java.sql.Statement setting = connection.createStatement()) {
@@ -797,11 +819,12 @@ class WorkflowScenariosIT {
             try (java.sql.PreparedStatement statement = connection.prepareStatement("""
                     SELECT event_id, topic, event_type, aggregate_id, payload
                     FROM shared.outbox
-                    WHERE client_id = ? AND event_type = ?
+                    WHERE client_id = ? AND event_type = ? AND topic = ?
                     ORDER BY created_at
                     """)) {
                 statement.setObject(1, tenant);
                 statement.setString(2, eventType);
+                statement.setString(3, topic);
                 try (java.sql.ResultSet results = statement.executeQuery()) {
                     while (results.next()) {
                         Map<String, Object> row = new java.util.LinkedHashMap<>();

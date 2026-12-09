@@ -76,6 +76,15 @@ public class WorkflowOutboxWriter {
             VALUES (?, ?, ?, ?, ?, ?::jsonb, ?, ?, ?, now(), NULL, 0)
             """;
 
+    /**
+     * The audit topic.
+     *
+     * <p><strong>THE AUDIT CONSUMER'S ONLY SUBSCRIPTION.</strong> It reads
+     * {@code audit.event} and nothing else — so an event that is not on this topic does
+     * not enter the audit trail, whatever else it is published on.
+     */
+    public static final String TOPIC_AUDIT = "audit.event";
+
     private final JdbcTemplate workflowJdbcTemplate;
 
     private final Environment environment;
@@ -95,12 +104,29 @@ public class WorkflowOutboxWriter {
     }
 
     /**
-     * Writes one event.
+     * Writes one event, on its own topic AND on {@code audit.event}.
      *
      * <p><strong>IT IS CALLED FROM INSIDE THE CALLER'S TRANSACTION, AND IT OPENS NONE OF
      * ITS OWN.</strong> There is no {@code @Transactional} here on purpose: a second
      * transaction manager would bind the write to a different connection, and the outbox
      * row would no longer commit with the correction it belongs to.
+     *
+     * <p><strong>EACH EVENT IS WRITTEN TWICE — ONCE ON ITS OWN TOPIC, ONCE ON
+     * {@code audit.event}.</strong> This is not duplication; it is two different consumers
+     * with two different subscriptions. The audit consumer reads {@code audit.event} and
+     * nothing else. The webhook consumer reads {@code session.submitted} and
+     * {@code workflow.verdict_final} and nothing else. So an event written only on its own
+     * topic would never reach the audit trail, and an event written only on
+     * {@code audit.event} would never reach the bank. Publishing to the wrong topic looks
+     * exactly like "the consumer is broken" when it is only misrouted — and the two
+     * subscriptions are the reason one row is not enough.
+     *
+     * <p><strong>THE EVENT ID IS DELIBERATELY THE SAME ON BOTH ROWS.</strong> It is one
+     * event, going to two consumers, and the audit consumer dedups on it. The two rows
+     * differ only in their topic — and the outbox's uniqueness is on
+     * {@code (event_id, topic)}, so the same event id on the same topic is still rejected
+     * while the same event id on a different topic is a different publication of the same
+     * fact. See {@code shared/V11__outbox_event_id_per_topic.sql}.
      *
      * @param eventId       the event's id — the idempotency key, minted by the caller
      * @param aggregateType what the event is about — {@code "kyc_application"}
@@ -148,6 +174,25 @@ public class WorkflowOutboxWriter {
                 correlationId,
                 clientId,
                 environment.name());
+
+        // THE SAME EVENT, ON THE AUDIT TOPIC.
+        //
+        // The audit consumer subscribes to `audit.event` and NOTHING else, so this second
+        // row is what puts the event into the audit trail. The event id is deliberately
+        // THE SAME — it is one event, going to two consumers, and the audit consumer
+        // dedups on it. The two rows differ only in their topic.
+        if (!TOPIC_AUDIT.equals(topic)) {
+            workflowJdbcTemplate.update(INSERT_OUTBOX_SQL,
+                    eventId,
+                    aggregateType,
+                    aggregateId,
+                    TOPIC_AUDIT,
+                    envelope.eventType(),
+                    body.toString(),
+                    correlationId,
+                    clientId,
+                    environment.name());
+        }
     }
 
     /**

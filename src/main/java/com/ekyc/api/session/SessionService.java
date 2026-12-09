@@ -229,6 +229,17 @@ public class SessionService {
 
     private final SecureRandom random = new SecureRandom();
 
+    /**
+     * The session's events, written to the outbox.
+     *
+     * <p><strong>IT MAY BE NULL, AND WHEN IT IS THE SESSION IS STILL CREATED.</strong> A
+     * missing outbox writer must never stop a customer from starting a journey — the
+     * event is a record of what happened, and losing a record is bad, but a session that
+     * cannot be created because a recorder is missing is worse. The same rule the step
+     * engine applies to its metrics.
+     */
+    private final SessionOutboxWriter outboxWriter;
+
     public SessionService(
             @Qualifier("sessionJdbcTemplate")
             JdbcTemplate sessionJdbcTemplate,
@@ -240,6 +251,32 @@ public class SessionService {
             FieldEncryptionService encryption,
             SessionUniquenessService uniquenessService,
             UniquenessRepository uniquenessRepository) {
+        this(sessionJdbcTemplate, clientJdbcTemplate, tenantScope, clientTenantScope,
+                properties, encryption, uniquenessService, uniquenessRepository, null);
+    }
+
+    /**
+     * Creates a session service that also writes the session's events.
+     *
+     * <p>This is the constructor the production wiring uses. The eight-argument one is
+     * kept so that a test which exercises the session's own rules does not have to build
+     * an outbox writer — the rules are the same either way.
+     *
+     * @param outboxWriter the outbox writer, or null
+     */
+    @org.springframework.beans.factory.annotation.Autowired
+    public SessionService(
+            @Qualifier("sessionJdbcTemplate")
+            JdbcTemplate sessionJdbcTemplate,
+            @Qualifier("clientJdbcTemplate")
+            JdbcTemplate clientJdbcTemplate,
+            SessionTenantScope tenantScope,
+            com.ekyc.api.client.ClientTenantScope clientTenantScope,
+            SessionProperties properties,
+            FieldEncryptionService encryption,
+            SessionUniquenessService uniquenessService,
+            UniquenessRepository uniquenessRepository,
+            SessionOutboxWriter outboxWriter) {
         this.sessionJdbcTemplate = sessionJdbcTemplate;
         this.clientJdbcTemplate = clientJdbcTemplate;
         this.tenantScope = tenantScope;
@@ -248,6 +285,7 @@ public class SessionService {
         this.encryption = encryption;
         this.uniquenessService = uniquenessService;
         this.uniquenessRepository = uniquenessRepository;
+        this.outboxWriter = outboxWriter;
     }
 
     /**
@@ -432,11 +470,81 @@ public class SessionService {
                 sessionId.get(), clientId, STATUS_IN_PROGRESS, configVersionId,
                 pinnedSteps.size(), handoffExpiresAt);
 
+        // THE SESSION'S CREATION IS AN EVENT, AND IT IS WRITTEN HERE.
+        //
+        // INSIDE THE CALLER'S TRANSACTION, on the SESSION pool — the same connection the
+        // session row and its step rows were written on. So the event commits with the
+        // session, or not at all: there is no window in which a session exists and the
+        // platform has no record of it, and no window in which the platform has a record
+        // of a session that does not exist.
+        //
+        // The event id is DERIVED FROM THE SESSION ID, so a retried creation produces the
+        // SAME event id and the consumer deduplicates it. A producer that minted a fresh
+        // id per attempt would defeat deduplication completely.
+        writeSessionEvent(clientId, sessionId.get(), SessionOutboxWriter.EVENT_SESSION_CREATED,
+                SessionOutboxWriter.TOPIC_SESSION_CREATED, now,
+                SessionOutboxWriter.payload(sessionId.get(), request.customerReference()),
+                null);
+
         return new SessionResponses.CreatedSession(
                 sessionId.get(),
                 handoffUrl(sessionId.get(), handoffCode),
                 handoffCode,
                 expiresAt);
+    }
+
+    /**
+     * Writes one session event to the outbox.
+     *
+     * <p><strong>IT IS CALLED FROM INSIDE THE CALLER'S TRANSACTION, AND IT OPENS NONE OF
+     * ITS OWN.</strong> The outbox row must commit with the session change that caused
+     * it, and a second transaction manager would bind the write to a different
+     * connection — which would be a dual write, and the outbox pattern exists precisely
+     * to avoid those.
+     *
+     * <p><strong>A MISSING WRITER IS NOT AN ERROR.</strong> When there is no writer — a
+     * test that does not care about events — the event is simply not written. The
+     * customer's journey proceeds either way, because a missing recorder must never stop
+     * a customer.
+     *
+     * @param clientId  the tenant
+     * @param sessionId the session
+     * @param eventType the event type
+     * @param topic     the event's own topic
+     * @param occurredAt when it happened
+     * @param payload   the sanitised body
+     * @param stepType  the step, when the event is about a step
+     */
+    private void writeSessionEvent(UUID clientId,
+            UUID sessionId,
+            String eventType,
+            String topic,
+            Instant occurredAt,
+            java.util.Map<String, Object> payload,
+            String stepType) {
+
+        if (outboxWriter == null) {
+            return;
+        }
+
+        UUID eventId = SessionOutboxWriter.eventIdFor(sessionId, eventType, stepType);
+        UUID correlationId = SessionOutboxWriter.correlationIdFor(
+                com.ekyc.api.common.CorrelationIdHolder.get(), eventId);
+
+        outboxWriter.write(
+                eventId,
+                sessionId,
+                topic,
+                outboxWriter.envelope(
+                        eventId,
+                        eventType,
+                        occurredAt,
+                        clientId,
+                        correlationId,
+                        null,
+                        payload),
+                correlationId,
+                clientId);
     }
 
     /**

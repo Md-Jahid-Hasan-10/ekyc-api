@@ -103,10 +103,12 @@ class OtpModuleIT {
         properties.setOwnerPassword(POSTGRES.getPassword());
         properties.setOwnerUsernames(Map.of(
                 "session", POSTGRES.getUsername(),
-                "client", POSTGRES.getUsername()));
+                "client", POSTGRES.getUsername(),
+                "shared", POSTGRES.getUsername()));
         properties.setOwnerPasswords(Map.of(
                 "session", POSTGRES.getPassword(),
-                "client", POSTGRES.getPassword()));
+                "client", POSTGRES.getPassword(),
+                "shared", POSTGRES.getPassword()));
 
         Map<String, DataSource> ownerDataSources =
                 new SchemaDataSourceConfig().schemaOwnerDataSources(properties);
@@ -115,6 +117,12 @@ class OtpModuleIT {
         Map<String, Flyway> flyways = factory.schemaFlyways(ownerDataSources, properties);
         flyways.get("client").migrate();
         flyways.get("session").migrate();
+        // THE OUTBOX LIVES IN `shared`, AND THE SESSION'S GRANT ON IT LIVES IN THE
+        // SHARED SCHEMA'S OWN MIGRATIONS — so `shared` migrates AFTER `session`,
+        // exactly as the production runner does. Without it the step event's insert
+        // would fail for want of a table, and the test below would fail for the wrong
+        // reason.
+        flyways.get("shared").migrate();
 
         Map<String, DataSource> appDataSources =
                 new SchemaDataSourceConfig().schemaDataSources(properties);
@@ -145,9 +153,26 @@ class OtpModuleIT {
         repository = new OtpRepository(sessionTemplate);
         sender = new RecordingSender();
 
+        // THE OUTBOX WRITER, ON THE SESSION POOL.
+        //
+        // The outbox lives in `shared` and the session in `session`, and the writer
+        // cannot be on the shared pool without breaking the outbox's atomicity — so the
+        // session role is granted INSERT on `shared.outbox` and the write happens on the
+        // session pool, inside the caller's transaction.
+        //
+        // The writer is passed to the OTP service HERE, explicitly, because the OTP
+        // service completes the OTP steps itself and so is the only thing that can
+        // publish their completion. A service constructed with the seven-argument
+        // constructor has no writer and publishes nothing — which is why this test
+        // builds it the way production builds it.
+        com.ekyc.api.session.SessionOutboxWriter outboxWriter =
+                new com.ekyc.api.session.SessionOutboxWriter(sessionTemplate,
+                        gatewayProperties);
+
         otpService = new OtpService(repository, sender, new OtpCodeGenerator(), otpProperties,
                 encryption, tenantScope,
-                new com.ekyc.api.session.step.SessionStepRepository(sessionTemplate));
+                new com.ekyc.api.session.step.SessionStepRepository(sessionTemplate),
+                outboxWriter);
     }
 
     // -------------------------------------------------------------------------
@@ -219,6 +244,90 @@ class OtpModuleIT {
         // not on the key order — the key order is the database's business.
         assertThat(result).contains("\"phoneBound\": true").contains("\"channel\": \"PHONE\"");
         assertThat(result).doesNotContain("01712345678");
+    }
+
+    @Test
+    @DisplayName("a verified code PUBLISHES the step completion to the outbox")
+    void aVerifiedCodePublishesTheStepCompletionToTheOutbox() throws SQLException {
+        UUID tenant = seedTenant();
+        UUID sessionId = createSession(tenant, "CUST-EVENT");
+
+        otpService.issueForPhone(tenant, sessionId, "01712345678");
+        String code = sender.lastCode();
+        otpService.verify(tenant, sessionId, OtpChannel.PHONE, code);
+
+        // THE STEP COMPLETION IS AN EVENT, AND IT IS ON TWO TOPICS.
+        //
+        // Two rows, because there are two consumers with two different subscriptions: the
+        // audit consumer reads `audit.event` and nothing else, and the webhook consumer
+        // reads the domain topic. Publishing to only one of them looks exactly like
+        // "the consumer is broken" when it is only misrouted.
+        assertThat(outboxRowsFor(sessionId, "session.step_completed")).isEqualTo(1);
+        assertThat(outboxRowsFor(sessionId, "audit.event")).isEqualTo(1);
+    }
+
+    @Test
+    @DisplayName("the step event names the STEP, and carries no customer contact")
+    void theStepEventNamesTheStepAndCarriesNoCustomerContact()
+            throws SQLException, java.io.IOException {
+        UUID tenant = seedTenant();
+        UUID sessionId = createSession(tenant, "CUST-EVENT-BODY");
+
+        otpService.issueForPhone(tenant, sessionId, "01712345678");
+        String code = sender.lastCode();
+        otpService.verify(tenant, sessionId, OtpChannel.PHONE, code);
+
+        String payload = queryString("SELECT payload::text FROM shared.outbox "
+                + "WHERE aggregate_id = '" + sessionId + "' "
+                + "AND topic = 'session.step_completed'");
+
+        com.fasterxml.jackson.databind.JsonNode envelope =
+                com.ekyc.contracts.ContractMapper.mapper().readTree(payload);
+
+        assertThat(envelope.get("eventType").asText()).isEqualTo("session.step_completed");
+        assertThat(envelope.get("clientId").asText()).isEqualTo(tenant.toString());
+
+        // THE STEP IS NAMED. The bank has to know WHICH step completed — an event that
+        // says "a step completed" is useless to a bank running a configurable journey.
+        assertThat(envelope.get("payload").get("stepType").asText()).isEqualTo("PHONE_OTP");
+        assertThat(envelope.get("payload").get("status").asText()).isEqualTo("SUCCESS");
+
+        // PRD §15: the contact itself never leaves.
+        //
+        // Asserted on the PARSED payload, so the check is about the fields that are
+        // there — not about a word that happens not to appear in the serialised text.
+        assertThat(envelope.get("payload").has("phoneNumber")).isFalse();
+        assertThat(payload).doesNotContain("01712345678");
+    }
+
+    @Test
+    @DisplayName("a REPLAYED verification is REFUSED, and publishes no second event")
+    void aReplayedVerificationIsRefusedAndPublishesNoSecondEvent() throws SQLException {
+        UUID tenant = seedTenant();
+        UUID sessionId = createSession(tenant, "CUST-REPLAY");
+
+        otpService.issueForPhone(tenant, sessionId, "01712345678");
+        String code = sender.lastCode();
+        otpService.verify(tenant, sessionId, OtpChannel.PHONE, code);
+
+        assertThat(outboxRowsFor(sessionId, "session.step_completed")).isEqualTo(1);
+
+        // THE SAME CODE, AGAIN.
+        //
+        // The code is SPENT — a challenge is marked verified once, and a second
+        // verification of the same code finds no live challenge to admit. So the replay
+        // is refused before it can complete anything.
+        //
+        // And because the event is written ONLY when the completion actually HAPPENED,
+        // a refused replay writes nothing. The two properties are asserted separately,
+        // because either alone would be satisfiable by accident: a refusal that still
+        // wrote an event would be a duplicate the bank would see twice, and a silent
+        // success that wrote no event would be a missing fact.
+        assertThatThrownBy(() -> otpService.verify(tenant, sessionId, OtpChannel.PHONE, code))
+                .isInstanceOf(SessionExceptions.Unprocessable.class);
+
+        assertThat(outboxRowsFor(sessionId, "session.step_completed")).isEqualTo(1);
+        assertThat(outboxRowsFor(sessionId, "audit.event")).isEqualTo(1);
     }
 
     @Test
@@ -758,6 +867,14 @@ class OtpModuleIT {
     private Connection ownerConnection() throws SQLException {
         return DriverManager.getConnection(POSTGRES.getJdbcUrl(), POSTGRES.getUsername(),
                 POSTGRES.getPassword());
+    }
+
+    /**
+     * Counts the outbox rows for one session on one topic.
+     */
+    private Integer outboxRowsFor(UUID sessionId, String topic) throws SQLException {
+        return queryInt("SELECT count(*) FROM shared.outbox WHERE aggregate_id = '"
+                + sessionId + "' AND topic = '" + topic + "'");
     }
 
     /**

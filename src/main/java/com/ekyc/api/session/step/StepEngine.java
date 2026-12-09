@@ -124,9 +124,19 @@ public class StepEngine {
      */
     private final ApiMetrics metrics;
 
+    /**
+     * The session's events, written to the outbox.
+     *
+     * <p><strong>OPTIONAL, AND A MISSING ONE IS NOT AN ERROR.</strong> When it is absent
+     * the step's completion is simply not published — the customer's step is still taken
+     * and the session still advances. A missing recorder must never stop a customer from
+     * taking a step, for the same reason a missing meter must not.
+     */
+    private final com.ekyc.api.session.SessionOutboxWriter outboxWriter;
+
     public StepEngine(StepRegistry registry, SessionStepRepository repository,
             SessionTenantScope tenantScope) {
-        this(registry, repository, tenantScope, null, null);
+        this(registry, repository, tenantScope, null, null, null);
     }
 
     /**
@@ -141,10 +151,9 @@ public class StepEngine {
      * @param tenantScope the tenant scope
      * @param metrics     the platform's meters
      */
-    @org.springframework.beans.factory.annotation.Autowired
     public StepEngine(StepRegistry registry, SessionStepRepository repository,
             SessionTenantScope tenantScope, ApiMetrics metrics) {
-        this(registry, repository, tenantScope, metrics, null);
+        this(registry, repository, tenantScope, metrics, null, null);
     }
 
     /**
@@ -163,11 +172,43 @@ public class StepEngine {
     public StepEngine(StepRegistry registry, SessionStepRepository repository,
             SessionTenantScope tenantScope, ApiMetrics metrics,
             SessionTerminalStatusService terminalStatusService) {
+        this(registry, repository, tenantScope, metrics, terminalStatusService, null);
+    }
+
+    /**
+     * Creates a step engine that also publishes the session's events.
+     *
+     * <p><strong>THIS IS THE CONSTRUCTOR SPRING USES, AND IT MUST BE.</strong> The
+     * {@link Autowired} annotation is on THIS one, not on a shorter overload, because
+     * the writer is what makes the step-completion event exist.
+     *
+     * <p><strong>THE MEASURED DEFECT THIS FIXES.</strong> The annotation used to be on
+     * the four-argument constructor, which passes {@code null} for the outbox writer.
+     * Spring therefore built the step engine with NO writer, and
+     * {@code writeStepCompleted} returned early on every call — so a step that PASSED
+     * wrote no event. The journey produced a {@code session.created} and nothing else.
+     *
+     * <p>It was invisible from the outside: the step was taken, the customer was told
+     * it succeeded, the session advanced, and the only thing missing was the event the
+     * bank was owed. The writer's own contract — "a missing writer is not an error" —
+     * is what made it silent.
+     *
+     * <p>So the writer goes on the constructor Spring picks. There is no shorter
+     * constructor for Spring to pick by mistake.
+     *
+     * @param outboxWriter the outbox writer
+     */
+    @org.springframework.beans.factory.annotation.Autowired
+    public StepEngine(StepRegistry registry, SessionStepRepository repository,
+            SessionTenantScope tenantScope, ApiMetrics metrics,
+            SessionTerminalStatusService terminalStatusService,
+            com.ekyc.api.session.SessionOutboxWriter outboxWriter) {
         this.registry = registry;
         this.repository = repository;
         this.tenantScope = tenantScope;
         this.metrics = metrics;
         this.terminalStatusService = terminalStatusService;
+        this.outboxWriter = outboxWriter;
     }
 
     /**
@@ -411,6 +452,26 @@ public class StepEngine {
                     stepType, sessionId, outcome.status(),
                     recorded.get().attempts(), definition.maxAttempts());
 
+            // THE STEP'S COMPLETION IS AN EVENT, AND IT IS WRITTEN HERE.
+            //
+            // INSIDE THE SCOPE, ON THE SESSION POOL — the same transaction that recorded
+            // the attempt, the status update and the result row. So the event commits
+            // with them, or not at all.
+            //
+            // IT IS WRITTEN FOR A PASSED STEP, AND ONLY FOR A PASSED STEP. A step that
+            // FAILED is not a completed step — it is an attempt that did not succeed, and
+            // the customer may well take it again. Publishing "the step is done" for a
+            // failed step would tell the bank the journey had advanced when it had not.
+            // The session's own terminal failure is published separately, by the
+            // terminal-status service.
+            //
+            // `isPassed()` IS THE PLATFORM'S OWN PREDICATE — it is what the replay guard
+            // uses to decide a step may not be taken again — so the event and the guard
+            // cannot disagree about what "passed" means.
+            if (outcome.status().isPassed()) {
+                writeStepCompleted(clientId, sessionId, stepType, recorded.get().attempts(), now);
+            }
+
             return AttemptDecision.attempted(new StepAttempt(stepType, outcome.status(),
                     recorded.get().attempts(), definition.maxAttempts(), outcome.reasonCode(),
                     outcome.providerName(), outcome.modelVersion()));
@@ -428,6 +489,60 @@ public class StepEngine {
         }
 
         return decision.attempt();
+    }
+
+    /**
+     * Writes the step's completion to the outbox.
+     *
+     * <p><strong>IT IS CALLED FROM INSIDE THE ATTEMPT'S SCOPE, AND IT OPENS NONE OF ITS
+     * OWN.</strong> The event must commit with the attempt that caused it — the step's
+     * status, its result row and the event are one fact.
+     *
+     * <p><strong>A MISSING WRITER IS NOT AN ERROR.</strong> When there is no writer the
+     * event is simply not published; the customer's step is still taken.
+     *
+     * @param clientId the tenant
+     * @param sessionId the session
+     * @param stepType  the step
+     * @param attempts  how many attempts it took
+     * @param now       when it completed
+     */
+    private void writeStepCompleted(UUID clientId,
+            UUID sessionId,
+            StepType stepType,
+            int attempts,
+            Instant now) {
+
+        if (outboxWriter == null) {
+            return;
+        }
+
+        UUID eventId = com.ekyc.api.session.SessionOutboxWriter.eventIdFor(sessionId,
+                com.ekyc.api.session.SessionOutboxWriter.EVENT_SESSION_STEP_COMPLETED,
+                stepType.name());
+
+        UUID correlationId = com.ekyc.api.session.SessionOutboxWriter.correlationIdFor(
+                com.ekyc.api.common.CorrelationIdHolder.get(), eventId);
+
+        outboxWriter.write(
+                eventId,
+                sessionId,
+                com.ekyc.api.session.SessionOutboxWriter.TOPIC_SESSION_STEP_COMPLETED,
+                outboxWriter.envelope(
+                        eventId,
+                        com.ekyc.api.session.SessionOutboxWriter.EVENT_SESSION_STEP_COMPLETED,
+                        now,
+                        clientId,
+                        correlationId,
+                        null,
+                        com.ekyc.api.session.SessionOutboxWriter.stepPayload(
+                                sessionId,
+                                stepType.name(),
+                                StepStatus.SUCCESS.name(),
+                                attempts,
+                                null)),
+                correlationId,
+                clientId);
     }
 
     /**

@@ -90,4 +90,37 @@ public final class SessionResponses {
             Instant expiresAt,
             Instant createdAt) {
     }
+
+    /**
+     * The submitted session, as the customer sees it.
+     *
+     * <p><strong>THIS IS THE SHAPE THE FRONTEND ALREADY EXPECTS.</strong>
+     * {@code ekyc-web}'s {@code verifyApi.submitApplication()} declares
+     * {@code SubmitResponse} with exactly these three fields — {@code recordId},
+     * {@code status} and an optional {@code applicationId} — and the {@code SubmitStep}
+     * screen was written against it. The route did not exist on this side, so the shape
+     * was a contract with no implementation behind it. It is implemented here, in the
+     * shape the client already speaks, rather than in a shape the client would have to be
+     * changed to match.
+     *
+     * <p><strong>THE {@code recordId} IS THE SESSION'S ID.</strong> The bank's merged
+     * record view keys on the session — {@code workflow.kyc_record_view} joins the
+     * application onto the session and exposes the session's id as {@code session_id} —
+     * and the frontend's own record list keys its rows on the same value. So the id the
+     * customer is handed back is the id the bank's reviewer will see.
+     *
+     * <p><strong>AND THE STATUS IS THE CASE'S STATUS, NOT THE SESSION'S.</strong> After a
+     * submission both say PENDING_MAKER, but the CASE's status is the one that will
+     * change — PENDING_MAKER → PENDING_CHECKER → ACCEPTED — so it is the one the client
+     * is told.
+     *
+     * @param recordId      the record's id — the session's id
+     * @param status        the case's status
+     * @param applicationId the case's id
+     */
+    public record SubmittedSession(
+            UUID recordId,
+            String status,
+            UUID applicationId) {
+    }
 }

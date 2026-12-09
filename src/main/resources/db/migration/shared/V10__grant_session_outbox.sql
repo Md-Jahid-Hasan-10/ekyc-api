@@ -1,0 +1,97 @@
+-- =====================================================================
+--  db/migration/shared/V10__grant_session_outbox.sql  —  task 5.4 follow-up
+--
+--  THE SESSION MODULE'S RIGHT TO WRITE THE SESSION'S EVENTS.
+--
+--  PRD §9.2 and MASTER.md task 1.4 name four session events:
+--  session.created, session.step_completed, session.submitted and
+--  session.abandoned. Until this grant existed, the API wrote exactly
+--  ONE event — verdict.corrected, from the workflow module — so a real
+--  customer journey produced no outbox row at all, and therefore no
+--  audit row and no bank webhook.
+--
+--  -------------------------------------------------------------------
+--  WHY THIS GRANT IS IN THE SHARED SCHEMA AND NOT THE SESSION ONE
+--
+--  Because the shared schema OWNS the outbox, and the house rule is
+--  that a table and the privileges on it are changed by the migration
+--  that owns the table — decision D43, "RLS policies live in the owning
+--  migration".
+--
+--  The ordering also works in our favour: `shared` migrates AFTER
+--  `session`, so by the time this migration runs, both `shared.outbox`
+--  and `ekyc_session_app` exist. A grant in the session schema's
+--  migrations would fail on a fresh database, because `shared.outbox`
+--  would not exist yet.
+--
+--  -------------------------------------------------------------------
+--  WHY THE SESSION ROLE GETS A CROSS-SCHEMA GRANT AT ALL
+--
+--  The platform's rule is one role per schema, and the "no
+--  cross-schema queries" rule is enforced by Postgres through
+--  schema-level USAGE grants. The session role holds USAGE on `session`
+--  and nothing else.
+--
+--  This grant is the sanctioned exception, and it is the THIRD one in
+--  the platform — the first is the workflow role (V5), the second is
+--  the worker's audit consumer. The exception is needed because of
+--  ATOMICITY:
+--
+--    * the session's transaction runs on the SESSION pool. The outbox
+--      lives in the SHARED schema, on a DIFFERENT pool. Writing the
+--      outbox row from the shared pool would be a DUAL WRITE across two
+--      transactions — the exact dual-write problem the outbox pattern
+--      exists to solve:
+--
+--        - the session commits and the outbox row does not -> the bank
+--          is never told the case was submitted, and nothing anywhere
+--          records that it happened;
+--        - the outbox row commits and the session does not -> the bank
+--          is told about a submission that never happened.
+--
+--  Writing the row on the SESSION pool, inside the session's own
+--  transaction, is what makes the guarantee hold: the row commits with
+--  the session or not at all. That is the whole point of the outbox.
+--
+--  -------------------------------------------------------------------
+--  WHY THE GRANT IS AS NARROW AS IT IS
+--
+--    ekyc_session_app   session + shared
+--                       SELECT, INSERT, UPDATE, DELETE (session tables)
+--                       INSERT (shared.outbox)        <-- THIS GRANT
+--
+--  INSERT and nothing else:
+--
+--    * no SELECT — the session module writes events, it never reads the
+--      outbox back. A role that could read every tenant's outbox rows
+--      could read every event the platform has ever emitted.
+--    * no UPDATE, no DELETE — an outbox row that can be edited or erased
+--      is not an audit trail. The publisher (a different role) is what
+--      stamps `published_at`.
+--    * no rights on any OTHER table in `shared` — not `consumer_dedup`,
+--      not `security_events`. The grant names one table.
+--
+--  -------------------------------------------------------------------
+--  WHY `shared.outbox`'s OWN POLICY IS SATISFIED BY THE WRITE
+--
+--  `shared.outbox` carries row-level security with the same policy every
+--  tenant-scoped table has:
+--
+--      USING (client_id = NULLIF(current_setting('app.client_id', true), '')::uuid)
+--
+--  The session writes run inside `SessionTenantScope`, which applies
+--  `set_config('app.client_id', ?, true)` — transaction-scoped — before
+--  the work runs. So the outbox insert carries the same tenant as the
+--  session it belongs to, and the policy's WITH CHECK accepts it.
+--
+--  AND THE FAIL-CLOSED DIRECTION HOLDS. An insert with no tenant context
+--  matches no policy and is REFUSED by the database. So an event row can
+--  never be written for a tenant the session was not created for.
+-- =====================================================================
+
+-- The schema-level privilege. The session role needs USAGE on `shared` to
+-- resolve `shared.outbox`'s name at all.
+GRANT USAGE ON SCHEMA shared TO ekyc_session_app;
+
+-- The table-level privilege. INSERT and nothing else.
+GRANT INSERT ON shared.outbox TO ekyc_session_app;

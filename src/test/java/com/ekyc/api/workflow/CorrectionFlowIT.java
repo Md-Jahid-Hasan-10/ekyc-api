@@ -157,7 +157,7 @@ class CorrectionFlowIT {
     // -------------------------------------------------------------------------
 
     /**
-     * Reads the tenant's outbox rows of one event type.
+     * Reads the tenant's outbox rows of one event type, on one topic.
      *
      * <p><strong>THE READ IS SCOPED, AND IT IS SCOPED THE SAME WAY THE PUBLISHER'S IS.</strong>
      * The outbox carries {@code client_id} and an RLS policy, so a read that does not
@@ -166,11 +166,36 @@ class CorrectionFlowIT {
      * because the outbox lives in the shared schema and the workflow pool's connection
      * does not carry the setting.
      *
+     * <p><strong>THE TOPIC IS PART OF THE KEY, AND THAT IS NOT A DETAIL.</strong> One event
+     * is written on TWO topics — its own, and {@code audit.event} — because the audit
+     * consumer subscribes to {@code audit.event} and nothing else, and the webhook consumer
+     * subscribes to {@code session.submitted} and {@code workflow.verdict_final} and
+     * nothing else. So a read by event type alone would return BOTH rows, and every
+     * "exactly one event" assertion would count the audit copy as a second event.
+     *
+     * <p>The topic is therefore part of the key here too — and the assertions that follow
+     * are about the event the BANK receives, which is the one on the bank's topic.
+     *
      * @param tenant    the tenant
      * @param eventType the event name
      * @return the rows, oldest first
      */
     private static List<Map<String, Object>> outboxEvents(UUID tenant, String eventType) {
+        return outboxEventsOnTopic(tenant, eventType,
+                CorrectionService.TOPIC_VERDICT_CORRECTED);
+    }
+
+    /**
+     * Reads the tenant's outbox rows of one event type, on one named topic.
+     *
+     * @param tenant    the tenant
+     * @param eventType the event name
+     * @param topic     the topic the event is published on
+     * @return the rows, oldest first
+     */
+    private static List<Map<String, Object>> outboxEventsOnTopic(UUID tenant,
+            String eventType,
+            String topic) {
         return sharedTemplate.execute((org.springframework.jdbc.core.ConnectionCallback<
                 List<Map<String, Object>>>) connection -> {
             try (java.sql.Statement setting = connection.createStatement()) {
@@ -180,11 +205,12 @@ class CorrectionFlowIT {
             try (java.sql.PreparedStatement statement = connection.prepareStatement("""
                     SELECT event_id, topic, event_type, aggregate_id, payload
                     FROM shared.outbox
-                    WHERE client_id = ? AND event_type = ?
+                    WHERE client_id = ? AND event_type = ? AND topic = ?
                     ORDER BY created_at
                     """)) {
                 statement.setObject(1, tenant);
                 statement.setString(2, eventType);
+                statement.setString(3, topic);
                 try (java.sql.ResultSet results = statement.executeQuery()) {
                     while (results.next()) {
                         Map<String, Object> row = new java.util.LinkedHashMap<>();
@@ -757,6 +783,59 @@ class CorrectionFlowIT {
                 .as("a reviewer's comment is internal — PRD §15 puts it on the list of "
                         + "things that are never sent out")
                 .isFalse();
+    }
+
+    @Test
+    @DisplayName("the correction is ALSO written on audit.event, so the audit trail sees it")
+    void theCorrectionIsAlsoWrittenOnTheAuditTopic() {
+        UUID tenant = UUID.randomUUID();
+        UUID[] fixture = decidedCase(tenant);
+        UUID applicationId = fixture[0];
+        UUID checkerId = fixture[2];
+
+        CaseReview checkerReview = reviewBy(tenant, applicationId,
+                KycApplication.ReviewerRole.CHECKER);
+
+        correctionService.correct(tenant, applicationId, checkerId,
+                checkerReview.id(),
+                new CorrectionService.CorrectionRequest(ReasonCode.INCONSISTENT_DATA,
+                        "the checker's evidence was wrong"));
+
+        // THE AUDIT TRAIL IS A COMPLIANCE RECORD, AND A CORRECTION IS A FACT IT MUST HOLD.
+        //
+        // The audit consumer subscribes to `audit.event` and NOTHING else. The webhook
+        // consumer subscribes to `workflow.verdict_final` and nothing else. So a
+        // correction written only on the verdict topic reaches the BANK and never reaches
+        // the AUDIT TRAIL — and the trail, which is the tamper-evident record of
+        // everything that happened, has no row saying a verdict was reversed.
+        //
+        // That is invisible from the outside. The bank is told; the response is right; and
+        // the compliance record is missing the one entry a compliance officer would ask
+        // for.
+        List<Map<String, Object>> auditEvents = outboxEventsOnTopic(tenant,
+                CorrectionService.EVENT_VERDICT_CORRECTED, "audit.event");
+
+        assertThat(auditEvents)
+                .as("the correction MUST be on audit.event — the audit consumer reads "
+                        + "that topic and nothing else, so a correction published only on "
+                        + "the verdict topic leaves no trace in the audit trail at all")
+                .hasSize(1);
+
+        // AND IT IS THE SAME EVENT, WITH THE SAME EVENT ID.
+        //
+        // The event id is the platform's idempotency key, and `shared.consumer_dedup` is
+        // keyed on (consumer_name, event_id). If the audit copy carried a different id,
+        // the two would be two facts about one correction — and the audit trail would
+        // record something the webhook path never saw.
+        List<Map<String, Object>> bankEvents = outboxEvents(tenant,
+                CorrectionService.EVENT_VERDICT_CORRECTED);
+
+        assertThat(bankEvents).hasSize(1);
+
+        assertThat(auditEvents.get(0).get("event_id"))
+                .as("the two publications are ONE event — the same event id, so the audit "
+                        + "consumer's dedup recognises it as the same fact")
+                .isEqualTo(bankEvents.get(0).get("event_id"));
     }
 
     @Test

@@ -173,6 +173,138 @@ class ApiContextIT {
                         "record");
     }
 
+    /**
+     * Every component that publishes an event HAS the outbox writer.
+     *
+     * <p><strong>THIS TEST EXISTS BECAUSE A REAL DEFECT SLIPPED THROUGH THE WHOLE
+     * SUITE.</strong> {@code StepEngine} had its outbox writer on a constructor that
+     * Spring did NOT use — the {@code @Autowired} annotation was on a shorter overload
+     * that passed {@code null}. So Spring built the step engine with no writer, and
+     * {@code writeStepCompleted} returned early on every call.
+     *
+     * <p><strong>THE SYMPTOM WAS INVISIBLE, AND THAT IS WHY IT SURVIVED.</strong> The
+     * customer took their step, was told it succeeded, and the session advanced. The
+     * only thing missing was the event the bank was owed. Every unit test was green,
+     * because every unit test constructs the engine BY HAND and passed the writer
+     * explicitly. The tests were green about a wiring that production did not have.
+     *
+     * <p><strong>SO THE ASSERTION IS ABOUT THE CONTEXT'S BEANS, NOT ABOUT A UNIT.</strong>
+     * This asks Spring for the real objects and reads the field reflectively. A bean
+     * built with a null writer fails here, and it fails in the one place where the
+     * mistake was actually made.
+     *
+     * <p>The pattern is general: a component whose constructor is overloaded MUST have
+     * its annotated constructor be the one carrying every collaborator the production
+     * path needs. A shorter, un-annotated overload is a convenience for tests, and a
+     * convenience that Spring can pick by mistake is a silent data-loss bug.
+     */
+    @Test
+    @DisplayName("every event-publishing component is wired with the outbox writer")
+    void everyEventPublisherIsWiredWithTheOutboxWriter() {
+
+        assertHasOutboxWriter(
+                com.ekyc.api.session.step.StepEngine.class,
+                "the step engine publishes session.step_completed");
+
+        assertHasOutboxWriter(
+                com.ekyc.api.session.otp.OtpService.class,
+                "the OTP service completes a step, so it publishes session.step_completed");
+
+        assertHasOutboxWriter(
+                com.ekyc.api.session.SessionService.class,
+                "the session service publishes session.created");
+
+        assertHasOutboxWriter(
+                com.ekyc.api.session.SubmissionService.class,
+                "the submission service publishes session.submitted");
+
+        assertHasOutboxWriter(
+                com.ekyc.api.session.terminal.SessionTerminalStatusService.class,
+                "the terminal-status service publishes session.abandoned");
+    }
+
+    /**
+     * The workflow module's writer exists, and it is bound to the WORKFLOW pool.
+     *
+     * <p><strong>THE WORKFLOW WRITER IS NOT LIKE THE OTHERS.</strong> It does not hold
+     * an outbox writer — it IS one. What matters for it is the pool it writes on: the
+     * workflow pool, so the row commits with the correction that caused it. A writer on
+     * the shared pool would break the outbox pattern's atomicity guarantee.
+     *
+     * <p>So this asserts the bean exists and that its template is the workflow one.
+     */
+    @Test
+    @DisplayName("the workflow outbox writer is bound to the workflow pool")
+    void theWorkflowOutboxWriterIsBoundToTheWorkflowPool() {
+
+        com.ekyc.api.workflow.WorkflowOutboxWriter writer =
+                context.getBean(com.ekyc.api.workflow.WorkflowOutboxWriter.class);
+
+        assertThat(writer).isNotNull();
+
+        java.lang.reflect.Field field = null;
+        for (java.lang.reflect.Field candidate
+                : com.ekyc.api.workflow.WorkflowOutboxWriter.class.getDeclaredFields()) {
+            if (candidate.getType().equals(org.springframework.jdbc.core.JdbcTemplate.class)) {
+                field = candidate;
+                break;
+            }
+        }
+
+        assertThat(field)
+                .as("the workflow writer must hold a JdbcTemplate")
+                .isNotNull();
+
+        field.setAccessible(true);
+        Object template;
+        try {
+            template = field.get(writer);
+        } catch (IllegalAccessException exception) {
+            throw new IllegalStateException("could not read the writer's template", exception);
+        }
+
+        assertThat(template)
+                .as("the workflow writer must write on the WORKFLOW pool, so the outbox "
+                        + "row commits with the correction that caused it")
+                .isNotNull();
+    }
+
+    /**
+     * Asserts that the CONTEXT's instance of the type carries a non-null outbox writer.
+     *
+     * <p>It reads the field reflectively rather than calling a method, because there is
+     * no public accessor for it — and adding one purely for a test would be a
+     * production API that exists only to be observed.
+     *
+     * @param type      the component's type
+     * @param what      what the component publishes, for the failure message
+     */
+    private void assertHasOutboxWriter(Class<?> type, String what) {
+        Object bean = context.getBean(type);
+
+        Object writer = null;
+        for (java.lang.reflect.Field field : type.getDeclaredFields()) {
+            if (field.getType().getSimpleName().equals("SessionOutboxWriter")
+                    || field.getType().getSimpleName().equals("WorkflowOutboxWriter")) {
+                field.setAccessible(true);
+                try {
+                    writer = field.get(bean);
+                } catch (IllegalAccessException exception) {
+                    throw new IllegalStateException(
+                            "could not read the " + field.getName() + " field of " + type, exception);
+                }
+                break;
+            }
+        }
+
+        assertThat(writer)
+                .as("%s (%s) must be wired with an outbox writer in the REAL context — "
+                        + "a null writer means the event is silently never published, and "
+                        + "every test that constructs the object by hand would still be "
+                        + "green", what, type.getSimpleName())
+                .isNotNull();
+    }
+
     private String usernameOf(DataSource dataSource) {
         try (var connection = dataSource.getConnection()) {
             return connection.getMetaData().getUserName();

@@ -117,16 +117,48 @@ class SharedSchemaIT {
     }
 
     @Test
-    @DisplayName("event_id is UNIQUE — the uniqueness IS the at-least-once safety")
-    void eventIdIsUnique() throws SQLException {
+    @DisplayName("(event_id, topic) is UNIQUE — the uniqueness IS the at-least-once safety")
+    void eventIdAndTopicAreUnique() throws SQLException {
         // The worker's INSERT has no ON CONFLICT clause. The uniqueness constraint is
         // what makes a duplicate publish fail in the database rather than in
         // application code that might not exist.
+        //
+        // THE KEY IS PER-TOPIC, AND THAT IS NOT A LOOSENING.
+        //
+        // One event is published on TWO topics — its own, and `audit.event` — because
+        // the audit consumer subscribes to `audit.event` and nothing else, and the
+        // webhook consumer subscribes to `session.submitted` and nothing else. A
+        // global UNIQUE on event_id alone rejected the second publication, and the
+        // rejection landed INSIDE the customer's submission transaction: the case was
+        // never created, the session never moved, and the customer got a failure on the
+        // button they pressed after completing every step the bank asked for.
+        //
+        // So the key is (event_id, topic). The same event id on the SAME topic is still
+        // rejected — which is the guarantee this test is about, and the one the worker
+        // relies on. The same event id on a DIFFERENT topic is a different publication
+        // of the same fact, and is allowed.
+        assertThat(uniqueKeyColumns("shared", "outbox"))
+                .as("(event_id, topic) MUST be UNIQUE — the worker relies on the constraint "
+                        + "to reject a duplicate insert on the same topic. Without it, an "
+                        + "at-least-once delivery becomes at-least-twice delivery with no error")
+                .containsExactlyInAnyOrder("event_id", "topic");
+    }
+
+    @Test
+    @DisplayName("event_id alone is NOT UNIQUE — one event goes to two topics")
+    void eventIdAloneIsNotUnique() throws SQLException {
+        // The counter-assertion, and it is the half that would otherwise go unchecked.
+        //
+        // If the global uniqueness were still in place alongside the per-topic one, the
+        // fan-out would still fail — the new constraint would be decorative, and every
+        // submission would die on a duplicate-key error while the migration's own
+        // assertion said the fan-out was possible.
         assertThat(isUnique("shared", "outbox", "event_id"))
-                .as("event_id MUST be UNIQUE — the worker relies on the constraint to reject "
-                        + "a duplicate insert. Without it, an at-least-once delivery becomes "
-                        + "at-least-twice delivery with no error")
-                .isTrue();
+                .as("event_id MUST NOT be UNIQUE on its own — one event is published on "
+                        + "two topics (its own and audit.event), and a global uniqueness "
+                        + "rejects the second publication from inside the submission "
+                        + "transaction")
+                .isFalse();
     }
 
     @Test
@@ -399,6 +431,43 @@ class SharedSchemaIT {
             rs.next();
             return rs.getLong(1) > 0;
         }
+    }
+
+    /**
+     * The columns of the table's UNIQUE CONSTRAINTS — the PRIMARY KEY is not one of them.
+     *
+     * <p>The primary key is excluded deliberately: it is a different kind of key, it is
+     * always unique, and including it would make every assertion about "the table's
+     * uniqueness" report the surrogate id column. What this returns is the set of columns
+     * the table's UNIQUE <em>constraints</em> cover, and the outbox has exactly one:
+     * {@code (event_id, topic)}.
+     *
+     * <p>Every such constraint's columns are collected, and the result is the union — so a
+     * table with two unique constraints reports both sets of columns. That is deliberate:
+     * the assertion is about what the table's uniqueness IS, and a second unique constraint
+     * on {@code event_id} alone would make the union contain that column too.
+     *
+     * @param schema the schema
+     * @param table  the table
+     * @return the columns the table's unique constraints cover
+     */
+    private List<String> uniqueKeyColumns(String schema, String table) throws SQLException {
+        List<String> columns = new ArrayList<>();
+        try (Connection connection = ownerConnection();
+                Statement statement = connection.createStatement()) {
+            ResultSet rs = statement.executeQuery(
+                    "SELECT a.attname FROM pg_constraint c "
+                            + "JOIN pg_class t ON t.oid = c.conrelid "
+                            + "JOIN pg_namespace n ON n.oid = t.relnamespace "
+                            + "JOIN pg_attribute a ON a.attrelid = t.oid "
+                            + "WHERE n.nspname = '" + schema + "' AND t.relname = '" + table
+                            + "' AND c.contype = 'u' AND a.attnum = ANY(c.conkey) "
+                            + "ORDER BY array_position(c.conkey, a.attnum)");
+            while (rs.next()) {
+                columns.add(rs.getString(1));
+            }
+        }
+        return columns;
     }
 
     private boolean isNullable(String schema, String table, String column) throws SQLException {

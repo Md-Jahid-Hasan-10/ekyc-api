@@ -27,6 +27,12 @@ import org.junit.jupiter.api.Test;
  * does not call the service at all while the gate is closed</strong>. With the gate's
  * wait removed, the sweep calls the service immediately — and this test goes RED. The
  * two tests together cover both: the effect (integration) and the ordering (unit).
+ *
+ * <p><strong>AND IT ASSERTS ON {@code abandonExpiredSessionsAndPublish}, NOT ON
+ * {@code abandonExpiredSessions}.</strong> The sweep now calls the publishing variant,
+ * because the count-returning one cannot say WHICH session was abandoned and the
+ * {@code session.abandoned} event needs to say exactly that. Asserting on the old
+ * method would let the sweep call something else entirely and still pass.
  */
 class SessionAbandonmentSweepTest {
 
@@ -65,7 +71,7 @@ class SessionAbandonmentSweepTest {
         Thread.sleep(500);
 
         verify(service, never())
-                .abandonExpiredSessions(any(Instant.class), anyInt());
+                .abandonExpiredSessionsAndPublish(any(Instant.class), anyInt());
 
         assertThat(sweeping.getCount())
                 .as("the sweep must still be waiting for the gate — a gate that is closed "
@@ -80,7 +86,7 @@ class SessionAbandonmentSweepTest {
                 .isTrue();
 
         verify(service)
-                .abandonExpiredSessions(any(Instant.class), anyInt());
+                .abandonExpiredSessionsAndPublish(any(Instant.class), anyInt());
     }
 
     /**
@@ -103,7 +109,7 @@ class SessionAbandonmentSweepTest {
         sweep.sweep();
 
         verify(service)
-                .abandonExpiredSessions(any(Instant.class), anyInt());
+                .abandonExpiredSessionsAndPublish(any(Instant.class), anyInt());
     }
 
     /**
@@ -136,6 +142,6 @@ class SessionAbandonmentSweepTest {
                 .isLessThan(Duration.ofSeconds(20));
 
         verify(service)
-                .abandonExpiredSessions(any(Instant.class), anyInt());
+                .abandonExpiredSessionsAndPublish(any(Instant.class), anyInt());
     }
 }

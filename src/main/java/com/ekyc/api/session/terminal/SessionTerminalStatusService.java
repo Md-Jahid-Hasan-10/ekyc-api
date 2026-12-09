@@ -1,6 +1,7 @@
 package com.ekyc.api.session.terminal;
 
 import java.time.Instant;
+import java.util.List;
 import java.util.UUID;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -61,8 +62,42 @@ public class SessionTerminalStatusService {
 
     private final SessionTerminalRepository repository;
 
+    /**
+     * The session's events, written to the outbox.
+     *
+     * <p><strong>OPTIONAL, AND A MISSING ONE IS NOT AN ERROR.</strong> The sweep is
+     * housekeeping — it must never be the reason a session stays IN_PROGRESS. When the
+     * writer is absent the sessions are still abandoned; only the event is not published.
+     */
+    private final com.ekyc.api.session.SessionOutboxWriter outboxWriter;
+
+    /**
+     * The session's tenant scope.
+     *
+     * <p><strong>THE EVENT WRITES NEED IT, AND THE SWEEP ITSELF MUST NOT RUN INSIDE
+     * IT.</strong> The sweep is a cross-tenant write; the event write is a tenant-scoped
+     * one. So the scope is opened around each event write, and never around the sweep.
+     */
+    private final com.ekyc.api.session.SessionTenantScope sessionScope;
+
     public SessionTerminalStatusService(SessionTerminalRepository repository) {
+        this(repository, null, null);
+    }
+
+    /**
+     * Creates a terminal-status service that also publishes the abandonment events.
+     *
+     * @param repository   the terminal-status repository
+     * @param outboxWriter the outbox writer, or null
+     * @param sessionScope the session's tenant scope, or null
+     */
+    @org.springframework.beans.factory.annotation.Autowired
+    public SessionTerminalStatusService(SessionTerminalRepository repository,
+            com.ekyc.api.session.SessionOutboxWriter outboxWriter,
+            com.ekyc.api.session.SessionTenantScope sessionScope) {
         this.repository = repository;
+        this.outboxWriter = outboxWriter;
+        this.sessionScope = sessionScope;
     }
 
     /**
@@ -159,5 +194,127 @@ public class SessionTerminalStatusService {
         }
 
         return abandoned;
+    }
+
+    /**
+     * Sweeps the expired sessions into ABANDONED, and publishes an event for each one.
+     *
+     * <p><strong>THIS IS THE VERSION THE SCHEDULER CALLS.</strong> It supersedes
+     * {@link #abandonExpiredSessions}, which returns a count and publishes nothing — and
+     * a count cannot be published from, because the event needs to say WHICH session was
+     * abandoned. The count-returning call is kept for the callers that want a number.
+     *
+     * <p><strong>THE SWEEP RUNS OUTSIDE THE TENANT SCOPE, AND THE EVENT WRITES RUN
+     * INSIDE ONE.</strong> These are two different transactions, on purpose:
+     *
+     * <ul>
+     *   <li>The sweep is a cross-tenant write, so it must run unscoped — one scope sets
+     *       one tenant, and the sweep is about every tenant.</li>
+     *   <li>The event write goes into {@code shared.outbox}, whose RLS policy demands the
+     *       tenant. So each event is written in its own session's tenant scope, on the
+     *       session pool — the same pool the session's row was written on, so the event
+     *       and the abandonment are one fact as far as the outbox is concerned.</li>
+     * </ul>
+     *
+     * <p><strong>THE ABANDONMENT AND THE EVENT ARE NOT ONE TRANSACTION, AND THAT IS A
+     * DELIBERATE LIMITATION.</strong> The sweep commits before any event is written, so a
+     * crash between the two leaves an abandoned session with no event. The alternative —
+     * one transaction spanning both — is not available: the sweep is cross-tenant and the
+     * event write is tenant-scoped, and a transaction can hold only one
+     * {@code app.client_id}.
+     *
+     * <p>The consequence is bounded and acceptable: the event is a RECORD that a session
+     * was abandoned, and the authoritative record of that is the session's own status.
+     * The audit trail would miss the event in a crash; it would never misreport one.
+     *
+     * <p><strong>A FAILED EVENT WRITE MUST NOT STOP THE SWEEP.</strong> A session that
+     * was abandoned stays abandoned; the event is a record of it, and losing a record is
+     * bad but not losing the state. So a failure on one session's event is logged and the
+     * sweep continues with the next one.
+     *
+     * @param now   the moment the sweep is taken at
+     * @param limit how many sessions one pass abandons
+     * @return how many sessions were abandoned
+     */
+    public int abandonExpiredSessionsAndPublish(Instant now, int limit) {
+        List<SessionTerminalRepository.AbandonedSession> abandoned =
+                repository.abandonExpiredSessionsWithIds(now, limit);
+
+        if (abandoned.isEmpty()) {
+            return 0;
+        }
+
+        log.info("Abandonment sweep marked {} expired session(s) ABANDONED.",
+                abandoned.size());
+
+        for (SessionTerminalRepository.AbandonedSession session : abandoned) {
+            publishAbandoned(session, now);
+        }
+
+        return abandoned.size();
+    }
+
+    /**
+     * Publishes one session's abandonment.
+     *
+     * <p><strong>IT IS WRITTEN INSIDE THE SESSION'S OWN TENANT SCOPE, ON THE SESSION
+     * POOL.</strong> The outbox's own RLS policy demands the tenant, so an unscoped write
+     * would be refused — and the session's tenant is the one the event belongs to.
+     *
+     * <p><strong>A MISSING WRITER IS NOT AN ERROR, AND A FAILED WRITE IS NOT FATAL.</strong>
+     * The session is already ABANDONED; the event is a record of that, and the record
+     * must not be able to undo the state or stop the sweep.
+     *
+     * @param session the abandoned session
+     * @param now     when it was abandoned
+     */
+    private void publishAbandoned(SessionTerminalRepository.AbandonedSession session,
+            Instant now) {
+
+        if (outboxWriter == null || sessionScope == null) {
+            return;
+        }
+
+        try {
+            sessionScope.inScope(session.clientId(), () -> {
+                UUID eventId = com.ekyc.api.session.SessionOutboxWriter.eventIdFor(
+                        session.sessionId(),
+                        com.ekyc.api.session.SessionOutboxWriter.EVENT_SESSION_ABANDONED,
+                        null);
+
+                UUID correlationId =
+                        com.ekyc.api.session.SessionOutboxWriter.correlationIdFor(
+                                com.ekyc.api.common.CorrelationIdHolder.get(), eventId);
+
+                outboxWriter.write(
+                        eventId,
+                        session.sessionId(),
+                        com.ekyc.api.session.SessionOutboxWriter.TOPIC_SESSION_ABANDONED,
+                        outboxWriter.envelope(
+                                eventId,
+                                com.ekyc.api.session.SessionOutboxWriter
+                                        .EVENT_SESSION_ABANDONED,
+                                now,
+                                session.clientId(),
+                                correlationId,
+                                null,
+                                com.ekyc.api.session.SessionOutboxWriter.payload(
+                                        session.sessionId(),
+                                        session.customerReference())),
+                        correlationId,
+                        session.clientId());
+
+                return null;
+            });
+        } catch (RuntimeException exception) {
+            // ONE SESSION'S EVENT FAILED. THE SWEEP CONTINUES.
+            //
+            // The session is already ABANDONED — the sweep committed before this loop
+            // started. A failed event write loses a record; it must not undo the state
+            // and it must not stop the remaining sessions from being published.
+            log.warn("The session.abandoned event for session {} could not be written. The "
+                    + "session is abandoned; only the event was lost.",
+                    session.sessionId(), exception);
+        }
     }
 }

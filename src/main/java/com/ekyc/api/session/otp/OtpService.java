@@ -5,6 +5,7 @@ import com.ekyc.api.session.SessionExceptions;
 import com.ekyc.api.session.SessionTenantScope;
 import com.ekyc.api.session.step.SessionStepRepository;
 import com.ekyc.api.session.step.StepOutcomeParser;
+import com.ekyc.api.session.step.StepStatus;
 import com.ekyc.contracts.domain.ReasonCode;
 import com.ekyc.contracts.domain.StepType;
 import java.time.Duration;
@@ -133,6 +134,42 @@ public class OtpService {
 
     private final SessionStepRepository stepRepository;
 
+    /**
+     * The session's events, written to the outbox.
+     *
+     * <p><strong>THE OTP STEP COMPLETES A STEP, SO IT PUBLISHES A STEP EVENT.</strong>
+     * The OTP steps are completed by THIS module rather than by the generic step
+     * endpoint, because proving ownership of a contact is a two-request conversation
+     * (send, then verify) rather than one submission. So the OTP path never goes
+     * through {@code StepEngine} — and if the event were written there, an OTP step
+     * would never produce one.
+     *
+     * <p>That is not hypothetical: it was MEASURED. A journey that verified its phone
+     * number and then passed {@code ID_VERIFICATION} produced a {@code session.created}
+     * and no step event at all, so the bank was told the journey had started and never
+     * heard that it had advanced.
+     *
+     * <p>Optional, and a missing one is not an error — the customer's verification is
+     * still taken. The step's completion is the platform's fact; the event is the
+     * bank's copy of it.
+     */
+    private final com.ekyc.api.session.SessionOutboxWriter outboxWriter;
+
+    /**
+     * Creates an OTP service that does not publish events.
+     *
+     * <p><strong>THIS CONSTRUCTOR IS FOR TESTS ONLY, AND IT IS NOT THE ONE SPRING
+     * USES.</strong> There is no {@code @Autowired} annotation on it, and there IS one on
+     * the eight-argument constructor below — so Spring can only pick that one.
+     *
+     * <p>That asymmetry is deliberate, and it is the same asymmetry {@code StepEngine}
+     * got wrong: when the annotated constructor was the one WITHOUT the writer, the
+     * writer was silently null in production and every step event was lost. The rule
+     * here is that the writer goes on the constructor Spring can pick, and the
+     * convenience constructor for tests is the one WITHOUT the annotation.
+     *
+     * @param stepRepository the step rows
+     */
     public OtpService(
             OtpRepository repository,
             OtpSender sender,
@@ -141,6 +178,28 @@ public class OtpService {
             FieldEncryptionService encryption,
             SessionTenantScope tenantScope,
             SessionStepRepository stepRepository) {
+        this(repository, sender, codeGenerator, properties, encryption, tenantScope,
+                stepRepository, null);
+    }
+
+    /**
+     * Creates an OTP service that publishes the session's events.
+     *
+     * <p>This is the constructor Spring uses — the only one it can satisfy, because the
+     * annotation is on it.
+     *
+     * @param outboxWriter the outbox writer
+     */
+    @org.springframework.beans.factory.annotation.Autowired
+    public OtpService(
+            OtpRepository repository,
+            OtpSender sender,
+            OtpCodeGenerator codeGenerator,
+            OtpProperties properties,
+            FieldEncryptionService encryption,
+            SessionTenantScope tenantScope,
+            SessionStepRepository stepRepository,
+            com.ekyc.api.session.SessionOutboxWriter outboxWriter) {
         this.repository = repository;
         this.sender = sender;
         this.codeGenerator = codeGenerator;
@@ -148,6 +207,7 @@ public class OtpService {
         this.encryption = encryption;
         this.tenantScope = tenantScope;
         this.stepRepository = stepRepository;
+        this.outboxWriter = outboxWriter;
     }
 
     /**
@@ -522,14 +582,95 @@ public class OtpService {
         //
         // The completion is inside the scope and inside the transaction, so the step's
         // status and its result row are written together or not at all.
-        stepRepository.completeExternalVerification(clientId, sessionId,
-                stepTypeOf(channel),
+        StepType completedStep = stepTypeOf(channel);
+
+        Optional<Integer> completedAttempts = stepRepository.completeExternalVerification(
+                clientId, sessionId,
+                completedStep,
                 resultJsonFor(channel, binding.get().masked(), binding.get().hash()),
                 StepOutcomeParser.PLATFORM_PROVIDER,
                 StepOutcomeParser.PLATFORM_MODEL_VERSION, now);
 
+        // THE STEP'S COMPLETION IS AN EVENT, AND IT IS WRITTEN HERE.
+        //
+        // It cannot be written by `StepEngine`, because this module completes the OTP
+        // steps itself — the step engine never sees them. A journey that verified its
+        // phone number and passed ID_VERIFICATION produced a `session.created` and no
+        // step event at all.
+        //
+        // The event is written ONLY when the completion actually happened — the
+        // repository returns empty when the step was already passed, disabled, or not
+        // part of this session, and in that case nothing completed and nothing is
+        // published. A replay must not produce a second event.
+        //
+        // Inside the scope, on the session pool, so it commits with the step's own
+        // status — the step and the bank's copy of it are one fact.
+        if (completedAttempts.isPresent()) {
+            writeStepCompleted(clientId, sessionId, completedStep,
+                    completedAttempts.get(), now);
+        }
+
         return new Verification(
                 new OtpVerified(channel, binding.get().masked(), binding.get().hash()), null);
+    }
+
+    /**
+     * Writes the OTP step's completion to the outbox.
+     *
+     * <p><strong>IT IS CALLED FROM INSIDE THE VERIFICATION'S SCOPE, AND IT OPENS NONE OF
+     * ITS OWN.</strong> The event must commit with the step completion that caused it.
+     *
+     * <p><strong>THE EVENT ID IS DERIVED FROM THE SESSION, THE EVENT TYPE AND THE STEP,
+     * SO A REPLAY CANNOT PRODUCE A SECOND EVENT.</strong> The repository already refuses
+     * to complete an already-passed step, so this is belt and braces — but the id is
+     * derived rather than minted, so even a path that reached this twice would collide
+     * on the outbox's {@code (event_id, topic)} uniqueness and be rejected.
+     *
+     * <p><strong>A MISSING WRITER IS NOT AN ERROR.</strong> When there is no writer the
+     * event is simply not published; the customer's verification is still taken.
+     *
+     * @param clientId the tenant
+     * @param sessionId the session
+     * @param stepType the step the OTP completed
+     * @param attempts how many attempts it took
+     * @param now      when it completed
+     */
+    private void writeStepCompleted(UUID clientId,
+            UUID sessionId,
+            StepType stepType,
+            int attempts,
+            Instant now) {
+
+        if (outboxWriter == null) {
+            return;
+        }
+
+        UUID eventId = com.ekyc.api.session.SessionOutboxWriter.eventIdFor(sessionId,
+                com.ekyc.api.session.SessionOutboxWriter.EVENT_SESSION_STEP_COMPLETED,
+                stepType.name());
+
+        UUID correlationId = com.ekyc.api.session.SessionOutboxWriter.correlationIdFor(
+                com.ekyc.api.common.CorrelationIdHolder.get(), eventId);
+
+        outboxWriter.write(
+                eventId,
+                sessionId,
+                com.ekyc.api.session.SessionOutboxWriter.TOPIC_SESSION_STEP_COMPLETED,
+                outboxWriter.envelope(
+                        eventId,
+                        com.ekyc.api.session.SessionOutboxWriter.EVENT_SESSION_STEP_COMPLETED,
+                        now,
+                        clientId,
+                        correlationId,
+                        null,
+                        com.ekyc.api.session.SessionOutboxWriter.stepPayload(
+                                sessionId,
+                                stepType.name(),
+                                StepStatus.SUCCESS.name(),
+                                attempts,
+                                null)),
+                correlationId,
+                clientId);
     }
 
     /**

@@ -60,13 +60,20 @@ public class SessionAbandonmentSweep {
     }
 
     /**
-     * Sweeps the expired sessions into ABANDONED.
+     * Sweeps the expired sessions into ABANDONED, and publishes the events.
+     *
+     * <p><strong>THE PASS CALLS THE PUBLISHING VARIANT, NOT THE COUNTING ONE.</strong> A
+     * count cannot be published from — the event has to say WHICH session was abandoned —
+     * so the sweep calls
+     * {@link SessionTerminalStatusService#abandonExpiredSessionsAndPublish}, which
+     * returns the sessions it abandoned and writes an event for each. The count-only
+     * method is kept for the callers that want a number.
      *
      * <p><strong>THE FIRST PASS WAITS FOR THE MIGRATIONS (D148).</strong> The sweep
-     * calls {@code session.abandon_expired_sessions}, and that function is created by
-     * migration V20 — which runs in an {@code ApplicationRunner}, <em>after</em> the
-     * context refresh that activates this scheduled task. So the first pass used to fire
-     * before the function existed:
+     * calls {@code session.abandon_expired_sessions_with_ids}, and that function is
+     * created by migration V21 — which runs in an {@code ApplicationRunner}, <em>after</em>
+     * the context refresh that activates this scheduled task. So the first pass used to
+     * fire before the function existed:
      *
      * <pre>
      *   14:16:47.232  Tomcat started
@@ -87,7 +94,7 @@ public class SessionAbandonmentSweep {
         schemaReadyGate.awaitSchemaReady(SCHEMA_READY_TIMEOUT);
 
         try {
-            terminalStatusService.abandonExpiredSessions(Instant.now(),
+            terminalStatusService.abandonExpiredSessionsAndPublish(Instant.now(),
                     SessionTerminalStatusService.SWEEP_LIMIT);
         } catch (RuntimeException e) {
             // The scheduler CANCELS a repeating task whose method throws, and then

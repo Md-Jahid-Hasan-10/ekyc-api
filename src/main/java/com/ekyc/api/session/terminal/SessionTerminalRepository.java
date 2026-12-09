@@ -111,6 +111,54 @@ public class SessionTerminalRepository {
             SELECT session.abandon_expired_sessions(?::timestamptz, ?::integer)
             """;
 
+    /**
+     * The sweep that reports WHICH sessions it abandoned.
+     *
+     * <p><strong>THIS IS A SECOND FUNCTION, NOT A WIDERED ONE.</strong> The count-returning
+     * function above is still the right function for a caller that wants a number, and the
+     * caller that wants the ids — the one that publishes the {@code session.abandoned}
+     * events — needs a different thing entirely. See
+     * {@code session/V21__widen_abandonment_sweep_for_events.sql}.
+     *
+     * <p><strong>THE SAME CAST IS REQUIRED, AND FOR THE SAME REASON (D148).</strong> A
+     * {@link java.sql.Timestamp} is typed by Postgres as {@code timestamp} — without the
+     * time zone — so without the explicit cast the call does not resolve:
+     *
+     * <pre>
+     *   ERROR: function session.abandon_expired_sessions_with_ids(unknown, integer) does not exist
+     * </pre>
+     *
+     * <p><strong>THE CALL IS IN THE {@code FROM} FORM, AND IT MUST STAY THERE.</strong>
+     * {@code SELECT func(...) } and {@code SELECT * FROM func(...) } return the SAME
+     * rows — but they are not the same to a JDBC driver. Measured against
+     * PostgreSQL 16 and driver 42.7:
+     *
+     * <pre>
+     *   SELECT s.f(1)            -&gt;  one column, labelled "f"
+     *   SELECT * FROM s.f(1)     -&gt;  three columns, labelled "out_a", "out_b", "out_c"
+     * </pre>
+     *
+     * <p>The select-list form collapses the function's record into a single column named
+     * after the FUNCTION, and the {@code RETURNS TABLE} output names are lost. So the
+     * select-list form would need the row mapper to read a column called
+     * {@code abandon_expired_sessions_with_ids} that holds three values — which is not
+     * something JDBC can express.
+     *
+     * <p>The {@code FROM} form is also the only one that is correct when the function
+     * returns ZERO rows: the select-list form still reports the single collapsed column,
+     * so the mapper's column names are wrong on every call, and the failure only shows
+     * when a row actually comes back.
+     *
+     * <p><strong>THE RESULT COLUMNS ARE READ UNDER THEIR {@code out_} NAMES.</strong> The
+     * function's {@code RETURNS TABLE} declares output PARAMETERS, and they are prefixed
+     * with {@code out_} so that no column of {@code session.kyc_sessions} can collide with
+     * one — an ambiguous column reference is a runtime error in PL/pgSQL, and the migration
+     * that creates the function cannot detect it. See the migration's own comment.
+     */
+    private static final String ABANDON_EXPIRED_WITH_IDS_SQL = """
+            SELECT * FROM session.abandon_expired_sessions_with_ids(?::timestamptz, ?::integer)
+            """;
+
     private final JdbcTemplate sessionJdbcTemplate;
 
     public SessionTerminalRepository(@Qualifier("sessionJdbcTemplate") JdbcTemplate sessionJdbcTemplate) {
@@ -176,6 +224,43 @@ public class SessionTerminalRepository {
         Long abandoned = sessionJdbcTemplate.queryForObject(ABANDON_EXPIRED_SQL,
                 Long.class, Timestamp.from(now), limit);
         return abandoned == null ? 0 : abandoned.intValue();
+    }
+
+    /**
+     * Sweeps the expired sessions into ABANDONED, and reports WHICH ones.
+     *
+     * <p><strong>THIS RUNS OUTSIDE THE TENANT SCOPE, AND IT MUST NOT RUN INSIDE
+     * ONE.</strong> The scope sets one tenant for the transaction, and the sweep is
+     * about every tenant. See {@link #abandonExpiredSessions} for the full argument.
+     *
+     * <p><strong>THE RETURNED ROWS ARE EXACTLY THE SESSIONS THIS CALL ABANDONED.</strong>
+     * They come from the UPDATE's own RETURNING clause, so a session another instance
+     * swept a moment earlier is not among them — that instance's UPDATE matched zero
+     * rows for it, because the status guard had already moved it. So two concurrent
+     * sweeps produce DISJOINT result sets, and each publishes events for exactly the
+     * sessions it abandoned.
+     *
+     * @param now   the moment the sweep is taken at
+     * @param limit how many sessions one pass abandons
+     * @return the sessions this call abandoned
+     */
+    public List<AbandonedSession> abandonExpiredSessionsWithIds(Instant now, int limit) {
+        return sessionJdbcTemplate.query(ABANDON_EXPIRED_WITH_IDS_SQL,
+                (resultSet, rowNumber) -> new AbandonedSession(
+                        resultSet.getObject("out_session_id", UUID.class),
+                        resultSet.getObject("out_client_id", UUID.class),
+                        resultSet.getString("out_customer_reference")),
+                Timestamp.from(now), limit);
+    }
+
+    /**
+     * A session the sweep abandoned.
+     *
+     * @param sessionId         the session
+     * @param clientId          the tenant it belongs to
+     * @param customerReference the bank's identifier for the customer
+     */
+    public record AbandonedSession(UUID sessionId, UUID clientId, String customerReference) {
     }
 
     /**
