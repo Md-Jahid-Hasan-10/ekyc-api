@@ -46,8 +46,15 @@ import org.springframework.web.bind.annotation.RestControllerAdvice;
  * ({@code ErrorMappingIT}) — a unit test of the handler methods could not have caught it,
  * because it proves the handler BUILDS a response and proves nothing about whether the
  * handler is ever REACHED.
+ * <p><strong>IT COVERS BOTH RECORD CONTROLLERS.</strong> The {@code assignableTypes} list
+ * names the bank route AND the staff route, because both raise this module's refusals and
+ * both must answer with the same codes. A staff route that fell through to the global
+ * catch-all would answer a designed refusal with {@code 500 internal.error} — telling the
+ * reviewer the platform had an internal fault when the truth was that the record does not
+ * exist.
  */
-@RestControllerAdvice(assignableTypes = RecordController.class)
+@RestControllerAdvice(assignableTypes = {RecordController.class,
+        ReviewRecordController.class})
 @Order(Ordered.HIGHEST_PRECEDENCE + 100)
 public class RecordExceptionHandler {
 
