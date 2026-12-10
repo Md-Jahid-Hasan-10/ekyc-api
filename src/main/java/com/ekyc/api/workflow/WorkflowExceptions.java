@@ -113,6 +113,69 @@ public final class WorkflowExceptions {
     }
 
     /**
+     * The reviewer may not act in the queue the case is in.
+     *
+     * <p><strong>THIS IS A DIFFERENT REFUSAL FROM THE FOUR-EYES ONE, AND IT SAYS SO.</strong>
+     * The four-eyes rule says "you have already had a hand in this case". This one says
+     * "this is not your queue" — the reviewer has touched nothing, they simply hold the
+     * wrong staff role for the queue the case is sitting in. A reviewer who confuses the
+     * two would conclude the platform thinks they acted on the case, which is a different
+     * accusation and a different remedy.
+     *
+     * <p><strong>WHY THE QUEUE IS A SEPARATION OF DUTIES AND NOT A CONVENIENCE.</strong>
+     * {@code MAKER_CHECKER_BANK} is a two-pair-of-eyes model: the maker is the first pair
+     * and the checker is the second. If the checker could take the maker's approval, then
+     * the case would reach the checker queue having had NO maker's eyes on it at all — the
+     * checker would be doing the maker's work and then the checker's work, and the
+     * four-eyes rule (which counts ACTS, and sees two of them) would be satisfied while the
+     * control it exists to implement was not. The four-eyes rule asks "are these two
+     * different people?"; it cannot ask "did each of them do their own job?", because it
+     * counts rows and the row records the QUEUE. So the queue has to be bound to the
+     * reviewer's role BEFORE the row is written, or the trail records a maker's approval
+     * that no maker ever gave.
+     *
+     * <p><strong>THE DETAILS NAME BOTH SIDES, BECAUSE THE REVIEWER NEEDS BOTH.</strong> The
+     * reviewer needs to know which queue the case is in (so they know which queue to work)
+     * and which queue their own role covers (so they know why they were refused). The
+     * message names the queue the case is in; the details carry the role the reviewer
+     * would need.
+     */
+    public static class WrongQueue extends WorkflowException {
+
+        private static final long serialVersionUID = 1L;
+
+        public static final String MESSAGE =
+                "This case is in the wrong queue for your role.";
+
+        private final String requiredRole;
+
+        private final String actualQueue;
+
+        /**
+         * @param requiredRole the staff role the queue demands — {@code MAKER} or
+         *                     {@code CHECKER}
+         * @param actualQueue  the queue the case is in — {@code PENDING_MAKER} or
+         *                     {@code PENDING_CHECKER}
+         */
+        public WrongQueue(String requiredRole, String actualQueue) {
+            super(MESSAGE + " The case is in the " + actualQueue
+                    + " queue, which is worked by a " + requiredRole + ".");
+            this.requiredRole = requiredRole;
+            this.actualQueue = actualQueue;
+        }
+
+        /** The staff role the case's queue demands. */
+        public String requiredRole() {
+            return requiredRole;
+        }
+
+        /** The queue the case is actually in. */
+        public String actualQueue() {
+            return actualQueue;
+        }
+    }
+
+    /**
      * The case is locked by another reviewer.
      *
      * <p><strong>THE LOCK IS AN EXPIRY, NOT A BAN.</strong> The message says the case is

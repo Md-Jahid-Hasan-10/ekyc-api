@@ -111,7 +111,7 @@ public class ReviewService {
             UUID applicationId,
             UUID reviewerId,
             ReviewRequest request) {
-        return review(clientId, applicationId, reviewerId, request, null);
+        return review(clientId, applicationId, reviewerId, request, null, null);
     }
 
     /**
@@ -145,6 +145,34 @@ public class ReviewService {
             UUID reviewerId,
             ReviewRequest request,
             Integer expectedVersion) {
+        return review(clientId, applicationId, reviewerId, request, expectedVersion, null);
+    }
+
+    /**
+     * Records a reviewer's action on a case, against the version of the case the reviewer
+     * was looking at, for a reviewer whose staff roles are known.
+     *
+     * <p><strong>THE ROLES ARE WHAT LET THE SERVICE ASK THE QUEUE QUESTION.</strong> The
+     * queue comes from the case; the authority to work that queue comes from the
+     * reviewer's own stored roles. A caller that has established them passes them here,
+     * and the service refuses an act in a queue the reviewer may not work.
+     *
+     * @param clientId        the tenant
+     * @param applicationId   the case
+     * @param reviewerId      the reviewer
+     * @param request         what they did
+     * @param expectedVersion the version of the case the reviewer was looking at, or null
+     *                        if the caller has not read the case
+     * @param staffRoles      the reviewer's stored STAFF roles, or null when the caller has
+     *                        not established them — and then the queue is NOT checked
+     * @return the outcome — the recorded review, or the refusal
+     */
+    public ReviewOutcome review(UUID clientId,
+            UUID applicationId,
+            UUID reviewerId,
+            ReviewRequest request,
+            Integer expectedVersion,
+            List<String> staffRoles) {
 
         if (clientId == null) {
             throw new IllegalArgumentException("clientId must not be null");
@@ -161,7 +189,7 @@ public class ReviewService {
 
         // THE SCOPE DECIDES AND COMMITS; THE REFUSAL IS RAISED AFTERWARDS.
         ReviewOutcome outcome = tenantScope.inScope(clientId, () -> decide(
-                clientId, applicationId, reviewerId, request, expectedVersion));
+                clientId, applicationId, reviewerId, request, expectedVersion, staffRoles));
 
         if (outcome.refusal().isPresent()) {
             throw outcome.refusal().get();
@@ -184,13 +212,16 @@ public class ReviewService {
      * @param request         what they did
      * @param expectedVersion the version of the case the caller was looking at, or null
      *                        if the caller has not read the case
+     * @param staffRoles      the reviewer's stored STAFF roles, or null when the caller has
+     *                        not established them
      * @return the outcome
      */
     private ReviewOutcome decide(UUID clientId,
             UUID applicationId,
             UUID reviewerId,
             ReviewRequest request,
-            Integer expectedVersion) {
+            Integer expectedVersion,
+            List<String> staffRoles) {
 
         KycApplication application = repository.findApplication(applicationId)
                 .orElseThrow(WorkflowExceptions.CaseNotFound::new);
@@ -233,6 +264,48 @@ public class ReviewService {
                 return new ReviewOutcome(Optional.empty(),
                         Optional.of(new WorkflowExceptions.FourEyesViolation()));
             }
+        }
+
+        // ------------------------------------------------------------------
+        // THE WRONG-QUEUE CHECK, AND IT COMES AFTER THE FOUR-EYES CHECK.
+        //
+        // The queue comes from the CASE, but the authority to work that queue comes from
+        // the reviewer's OWN staff role. Without this binding the two are separate
+        // questions: the case says which queue it is in, and the transition table asks
+        // what MAY happen in that queue — but nothing ever asked whether THIS reviewer
+        // may work it.
+        //
+        // So a CHECKER could take the MAKER's approval. The review row records the
+        // QUEUE, so the trail would say "MAKER APPROVED" while no maker had done it —
+        // and the four-eyes rule counts ACTS, so it would see two of them and be
+        // satisfied. The four-eyes rule cannot catch this: it is not able to tell that
+        // the second pair of eyes was the first pair of eyes doing both jobs.
+        //
+        // AND IT COMES AFTER THE FOUR-EYES CHECK, BECAUSE THE MORE SPECIFIC ACCUSATION
+        // WINS. A reviewer who already acted on this case AND is now in the wrong queue
+        // has broken BOTH rules, and the four-eyes rule is the more serious one: it says
+        // this person is trying to be the second pair of eyes on a case they already had
+        // a hand in. That is the accusation the client is told, and
+        // `review.four_eyes_violation` is a published cross-repo contract. If the
+        // wrong-queue check came first, this reviewer would be told they are in the
+        // wrong queue — which is true, and would hide the fact that they had already
+        // acted.
+        //
+        // AND THE ADMINS MAY WORK EITHER QUEUE, DELIBERATELY. The transition table gives
+        // TENANT_ADMIN and PLATFORM_ADMIN the union of the maker's and the checker's
+        // rows, because a tenant admin may act on behalf of a deactivated reviewer
+        // (PRD §9.2 rule 9's admin carve-out, scenario #20). So an admin is not refused
+        // here — the four-eyes rule still decides whether the case has the two distinct
+        // PEOPLE it needs, and that rule is unchanged by this check.
+        if (staffRoles != null && !mayWorkQueue(staffRoles, request.role())) {
+            // THE QUEUE IS NAMED BY ITS STATUS, NOT BY THE ROLE. The reviewer needs to
+            // know which queue the case is in — PENDING_MAKER — and which role works it —
+            // MAKER — and the two are different vocabularies. Naming both by the role
+            // would make the details say the same thing twice.
+            return new ReviewOutcome(Optional.empty(),
+                    Optional.of(new WorkflowExceptions.WrongQueue(
+                            staffRoleName(request.role()),
+                            application.status().value())));
         }
 
         Instant now = Instant.now();
@@ -403,6 +476,46 @@ public class ReviewService {
      */
     private DecisionStateMachine.Role staffRole(KycApplication.ReviewerRole role) {
         return DecisionStateMachine.staffRole(role);
+    }
+
+    /**
+     * Whether a reviewer holding these staff roles may work a queue.
+     *
+     * <p><strong>THE QUEUE NAMES THE ROLE, AND THE ROLE LIST ANSWERS THE QUESTION.</strong>
+     * A case in the maker queue is worked by a MAKER and a case in the checker queue by a
+     * CHECKER, so the queue decides which role is needed — and the reviewer's own stored
+     * roles say whether they hold it.
+     *
+     * <p><strong>AND THE ADMINS MAY WORK EITHER QUEUE.</strong> A tenant admin may act on
+     * a case on behalf of a deactivated reviewer, so an admin's list is the union of the
+     * two queues — the same carve-out the transition table makes. The four-eyes rule
+     * still decides whether the case has the two distinct PEOPLE it needs.
+     *
+     * @param staffRoles the reviewer's stored staff roles
+     * @param queue      the queue the case is in
+     * @return whether the reviewer may work it
+     */
+    private boolean mayWorkQueue(List<String> staffRoles,
+            KycApplication.ReviewerRole queue) {
+
+        boolean mayActInEitherQueue = staffRoles.contains("TENANT_ADMIN")
+                || staffRoles.contains("PLATFORM_ADMIN");
+
+        if (mayActInEitherQueue) {
+            return true;
+        }
+
+        return staffRoles.contains(staffRoleName(queue));
+    }
+
+    /**
+     * The name of the staff role that works a queue.
+     *
+     * @param queue the queue
+     * @return the staff role's name
+     */
+    private String staffRoleName(KycApplication.ReviewerRole queue) {
+        return staffRole(queue).name();
     }
 
     /**

@@ -78,6 +78,18 @@ public class ReviewExceptionHandler {
     public static final String FORBIDDEN_ROLE_CODE = "review.forbidden_role";
 
     /**
+     * The code for a reviewer acting in a queue their role does not cover.
+     *
+     * <p><strong>IT IS NOT THE FOUR-EYES CODE, AND THE DIFFERENCE IS THE POINT.</strong> The
+     * four-eyes code says "you already acted on this case" — an accusation about what the
+     * reviewer DID. This one says "this is not your queue" — a statement about where the
+     * case is and what the reviewer's role is. A reviewer who was refused for working the
+     * wrong queue has touched nothing, and a client that rendered the four-eyes message
+     * would tell them they had already decided a case they never opened.
+     */
+    public static final String WRONG_QUEUE_CODE = "review.wrong_queue";
+
+    /**
      * The case does not exist, or is not this tenant's.
      *
      * <p><strong>THE TWO ARE ONE ANSWER, AND THAT IS THE POINT.</strong> A caller that
@@ -113,6 +125,33 @@ public class ReviewExceptionHandler {
 
         return error(HttpStatus.UNPROCESSABLE_ENTITY, ILLEGAL_TRANSITION_CODE,
                 exception.getMessage(), Map.of("fromStatus", exception.fromStatus()));
+    }
+
+    /**
+     * The reviewer may not work the queue the case is in.
+     *
+     * <p><strong>A 422, AND THE DETAILS CARRY BOTH SIDES.</strong> The reviewer needs to
+     * know which queue the case is in and which role that queue needs, so the details
+     * carry the required role and the actual queue rather than the refusal being a bare
+     * "no". The client can then say "this case is waiting for a checker" instead of
+     * "something went wrong".
+     *
+     * <p><strong>IT IS NOT THE FOUR-EYES REFUSAL, AND IT MUST NOT BE MAPPED TO IT.</strong>
+     * See {@link #WRONG_QUEUE_CODE}.
+     */
+    @ExceptionHandler(WorkflowExceptions.WrongQueue.class)
+    public ResponseEntity<ApiResponse<Void>> handleWrongQueue(
+            WorkflowExceptions.WrongQueue exception, HttpServletRequest request) {
+
+        log.info("Wrong queue on {} {}: {}", request.getMethod(),
+                request.getRequestURI(), exception.getMessage());
+
+        Map<String, Object> details = new LinkedHashMap<>();
+        details.put("requiredRole", exception.requiredRole());
+        details.put("actualQueue", exception.actualQueue());
+
+        return error(HttpStatus.UNPROCESSABLE_ENTITY, WRONG_QUEUE_CODE, exception.getMessage(),
+                details);
     }
 
     /**

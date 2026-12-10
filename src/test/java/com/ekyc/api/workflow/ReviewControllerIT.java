@@ -236,6 +236,11 @@ class ReviewControllerIT {
             // THE CHECKER — the second pair of eyes.
             insertUser(connection, TENANT, "checker@bank.test", "CHECKER", false);
 
+            // A SECOND CHECKER — the checker's colleague. The four-eyes rule is about
+            // PEOPLE, so the control case needs a DIFFERENT person holding the SAME
+            // checker role, and it is that person.
+            insertUser(connection, TENANT, "checker2@bank.test", "CHECKER", false);
+
             // A TENANT ADMIN — holds no maker or checker role, but the transition table
             // lets an admin act in either queue.
             insertUser(connection, TENANT, "admin@bank.test", "TENANT_ADMIN", false);
@@ -453,6 +458,21 @@ class ReviewControllerIT {
         return error == null ? null : error.get("code").asText();
     }
 
+    /**
+     * A field of the error's details.
+     *
+     * @param response the response
+     * @param field    the field
+     * @return the value, or null
+     */
+    private String errorDetailOf(ResponseEntity<String> response, String field)
+            throws Exception {
+        JsonNode error = json.readTree(response.getBody()).get("error");
+        JsonNode details = error == null ? null : error.get("details");
+        JsonNode value = details == null ? null : details.get(field);
+        return value == null || value.isNull() ? null : value.asText();
+    }
+
     private String decisionBody(String action, String reasonCode, Integer expectedVersion) {
         String version = expectedVersion == null ? "null" : expectedVersion.toString();
         return """
@@ -650,20 +670,28 @@ class ReviewControllerIT {
                 .getStatusCode())
                 .isEqualTo(HttpStatus.OK);
 
-        // A DIFFERENT person — who happens to hold the SAME MAKER role — checks it.
+        // A DIFFERENT person — who holds the SAME CHECKER role — checks it.
         ResponseEntity<String> response = post(
                 "/dashboard/v1/reviews/" + applicationId + "/decision",
-                decisionBody("APPROVE", null, null), tokenFor(TENANT, "maker2@bank.test"));
+                decisionBody("APPROVE", null, null), tokenFor(TENANT, "checker2@bank.test"));
 
         // THIS IS THE CONTROL CASE, AND IT IS WHY T4 MEANS SOMETHING (D140).
         //
         // T4 proves the four-eyes rule refuses the SAME person. Without this test, T4
         // could pass for the wrong reason — for example if the route refused every second
-        // act, or refused every act by a MAKER-holding user. This test is the shape in
+        // act, or refused every act by a CHECKER-holding user. This test is the shape in
         // which only the four-eyes mechanism can produce the outcome: a legal act, by a
         // different person, in the same role.
         //
-        // The break to run: refuse any reviewer holding only MAKER when the case is in
+        // AND IT USES A SECOND CHECKER RATHER THAN A SECOND MAKER, BECAUSE A MAKER MAY NO
+        // LONGER ACT IN THE CHECKER QUEUE AT ALL — see T5b. A second MAKER would be
+        // refused by the WRONG-QUEUE rule, so this test would be measuring that rule
+        // instead of the four-eyes rule, and it would pass or fail for the wrong reason.
+        // The four-eyes rule is about PEOPLE, so the control must vary the PERSON and
+        // hold the ROLE, the queue and the action fixed — and the only role that may
+        // work the checker queue is CHECKER.
+        //
+        // The break to run: refuse any reviewer holding only CHECKER when the case is in
         // PENDING_CHECKER. THIS test must go RED while T4 stays GREEN. If both go red,
         // the tests cannot tell the two mechanisms apart.
         assertThat(response.getStatusCode())
@@ -675,8 +703,135 @@ class ReviewControllerIT {
         assertThat(reviewRoles(applicationId))
                 .as("the two rows record the QUEUE each person acted in, not the staff role "
                         + "they hold — the first acted in the maker queue and the second in "
-                        + "the checker queue, even though both hold MAKER")
+                        + "the checker queue")
                 .containsExactly("MAKER", "CHECKER");
+    }
+
+    // -------------------------------------------------------------------------
+    //  T5b — THE WRONG QUEUE
+    //
+    //  The maker works the maker queue and the checker works the checker queue. They
+    //  are two different JOBS, and a reviewer's own staff role says which job they
+    //  hold. Before the fix, nothing connected the two: the queue came from the case
+    //  and the reviewer's role was never consulted, so a checker could take the
+    //  maker's approval — and the review row would say "MAKER" because the row
+    //  records the QUEUE, so the trail would read as though a maker had done it.
+    // -------------------------------------------------------------------------
+
+    @Test
+    @DisplayName("a CHECKER may not act on a case in the MAKER queue")
+    void aCheckerCannotActInTheMakerQueue() throws Exception {
+        UUID applicationId = caseInMakerQueue(TENANT);
+
+        // THE CHECKER tries to take the maker's approval.
+        ResponseEntity<String> response = post(
+                "/dashboard/v1/reviews/" + applicationId + "/decision",
+                decisionBody("APPROVE", null, null), tokenFor(TENANT, "checker@bank.test"));
+
+        assertThat(response.getStatusCode()).isEqualTo(HttpStatus.UNPROCESSABLE_ENTITY);
+
+        assertThat(errorCodeOf(response))
+                .as("the code is PUBLISHED BY THE CLIENT — ekyc-web's reviewApi.ts and its "
+                        + "test name it, so it is a cross-repo contract")
+                .isEqualTo("review.wrong_queue");
+
+        // AND THE DETAILS NAME BOTH SIDES, IN THE TWO VOCABULARIES.
+        //
+        // The reviewer needs to know which queue the case is in — PENDING_MAKER, the
+        // STATUS — and which role works that queue — MAKER, the ROLE. Naming both by
+        // the role would make the details say the same thing twice.
+        assertThat(errorDetailOf(response, "actualQueue"))
+                .as("the queue the case is in, named by its status")
+                .isEqualTo("PENDING_MAKER");
+        assertThat(errorDetailOf(response, "requiredRole"))
+                .as("the role that works that queue")
+                .isEqualTo("MAKER");
+
+        assertThat(reviewRoles(applicationId))
+                .as("the refused act must leave NO review row — a refusal that wrote a "
+                        + "review would be a trail that says the reviewer acted")
+                .isEmpty();
+
+        assertThat(verdictCount(applicationId))
+                .as("the refused act must write no verdict")
+                .isZero();
+    }
+
+    @Test
+    @DisplayName("a MAKER may not act on a case in the CHECKER queue")
+    void aMakerCannotActInTheCheckerQueue() throws Exception {
+        UUID applicationId = caseInCheckerQueue(TENANT);
+
+        // THE MAKER tries to take the checker's approval.
+        ResponseEntity<String> response = post(
+                "/dashboard/v1/reviews/" + applicationId + "/decision",
+                decisionBody("APPROVE", null, null), tokenFor(TENANT, "maker2@bank.test"));
+
+        assertThat(response.getStatusCode()).isEqualTo(HttpStatus.UNPROCESSABLE_ENTITY);
+
+        assertThat(errorCodeOf(response))
+                .as("the code is PUBLISHED BY THE CLIENT — ekyc-web's reviewApi.ts and its "
+                        + "test name it, so it is a cross-repo contract")
+                .isEqualTo("review.wrong_queue");
+
+        assertThat(reviewRoles(applicationId))
+                .as("the refused act must leave NO review row")
+                .containsExactly("MAKER");
+    }
+
+    @Test
+    @DisplayName("a TENANT ADMIN may act in EITHER queue — the carve-out is deliberate")
+    void aTenantAdminMayActInEitherQueue() throws Exception {
+        UUID inMakerQueue = caseInMakerQueue(TENANT);
+
+        ResponseEntity<String> inMaker = post(
+                "/dashboard/v1/reviews/" + inMakerQueue + "/decision",
+                decisionBody("APPROVE", null, null), tokenFor(TENANT, "admin@bank.test"));
+
+        assertThat(inMaker.getStatusCode())
+                .as("an admin may act on behalf of a deactivated reviewer (PRD §9.2 rule 9), "
+                        + "so the admin works the maker queue too. The body was: %s",
+                        inMaker.getBody())
+                .isEqualTo(HttpStatus.OK);
+
+        UUID inCheckerQueue = caseInCheckerQueue(TENANT);
+
+        ResponseEntity<String> inChecker = post(
+                "/dashboard/v1/reviews/" + inCheckerQueue + "/decision",
+                decisionBody("APPROVE", null, null), tokenFor(TENANT, "admin@bank.test"));
+
+        assertThat(inChecker.getStatusCode())
+                .as("and the admin works the checker queue. The body was: %s",
+                        inChecker.getBody())
+                .isEqualTo(HttpStatus.OK);
+    }
+
+    @Test
+    @DisplayName("the FOUR-EYES refusal wins over the wrong-queue refusal")
+    void theFourEyesRefusalWinsOverTheWrongQueueRefusal() throws Exception {
+        UUID applicationId = caseInMakerQueue(TENANT);
+        String token = tokenFor(TENANT, "maker@bank.test");
+
+        // The maker approves.
+        assertThat(post("/dashboard/v1/reviews/" + applicationId + "/decision",
+                decisionBody("APPROVE", null, null), token).getStatusCode())
+                .isEqualTo(HttpStatus.OK);
+
+        // THE SAME PERSON tries again, in the checker queue.
+        ResponseEntity<String> response = post(
+                "/dashboard/v1/reviews/" + applicationId + "/decision",
+                decisionBody("APPROVE", null, null), token);
+
+        // BOTH RULES ARE BROKEN, AND THE MORE SPECIFIC ACCUSATION IS TOLD.
+        //
+        // The maker is in the wrong queue AND has already acted. The four-eyes refusal
+        // is the more serious of the two, because it says this person is trying to be
+        // the second pair of eyes on a case they already had a hand in. The
+        // wrong-queue refusal is also true, but it would hide that.
+        assertThat(errorCodeOf(response))
+                .as("the four-eyes code is the one the client is told, and it is a "
+                        + "published cross-repo contract")
+                .isEqualTo("review.four_eyes_violation");
     }
 
     // -------------------------------------------------------------------------

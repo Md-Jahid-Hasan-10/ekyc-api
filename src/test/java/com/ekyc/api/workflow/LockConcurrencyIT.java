@@ -534,7 +534,7 @@ class LockConcurrencyIT {
                 reviewService.review(tenant, application.application().id(), reviewer,
                         new ReviewService.ReviewRequest(KycApplication.ReviewerRole.MAKER,
                                 KycApplication.ReviewAction.APPROVE, null, "stale"),
-                        read.version())))
+                        read.version(), List.of("MAKER"))))
                 .as("a review written against a case that moved underneath the reviewer "
                         + "must be REFUSED — and refused as a conflict, because the action "
                         + "was legal from the state the reviewer read")

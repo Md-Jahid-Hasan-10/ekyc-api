@@ -781,7 +781,7 @@ class WorkflowModuleIT {
                 application.application().id(), reviewer,
                 new ReviewService.ReviewRequest(KycApplication.ReviewerRole.MAKER,
                         KycApplication.ReviewAction.APPROVE, null, null),
-                read.version()))
+                read.version(), List.of("MAKER")))
                 .as("a review written against a case that moved underneath the reviewer must "
                         + "be REFUSED as a conflict — a 422 would say the action was illegal, "
                         + "and it was not")
@@ -845,7 +845,7 @@ class WorkflowModuleIT {
                 application.application().id(), reviewer,
                 new ReviewService.ReviewRequest(KycApplication.ReviewerRole.MAKER,
                         KycApplication.ReviewAction.APPROVE, null, null),
-                read.version()))
+                read.version(), List.of("MAKER")))
                 .as("the reviewer's copy is stale, even though the status it names is "
                         + "unchanged. The status predicate alone would have let this through")
                 .isInstanceOf(WorkflowExceptions.StaleWrite.class);

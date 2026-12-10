@@ -165,11 +165,33 @@ public class ReviewController {
         UUID reviewerId = currentReviewerId();
 
         // THE REVIEWER MUST BE A REVIEWER.
-        requireReviewerStanding(clientId, reviewerId);
+        List<String> staffRoles = requireReviewerStanding(clientId, reviewerId);
 
         // THE CASE, AND THE QUEUE IT IS IN.
         KycApplication application = workflowService.require(clientId, applicationId);
         KycApplication.ReviewerRole queueRole = queueRoleFor(application.status());
+
+        // THE REVIEWER MUST BE ABLE TO WORK THE QUEUE THE CASE IS IN.
+        //
+        // The queue comes from the CASE, but the reviewer's authority to work that queue
+        // comes from the reviewer's OWN staff role. Binding the two is what makes the
+        // maker and the checker two different JOBS rather than two different moments.
+        //
+        // WITHOUT THIS, A CHECKER COULD TAKE THE MAKER'S APPROVAL — and the case would
+        // reach the checker queue having had no maker's eyes on it at all, because the
+        // review row records the QUEUE and the trail would say "MAKER APPROVED" while no
+        // maker had done it. The four-eyes rule counts ACTS and would see two of them and
+        // be satisfied, so it cannot catch this: it is not able to tell that the second
+        // pair of eyes was the first pair of eyes doing both jobs.
+        //
+        // And the reverse — a MAKER taking the checker's approval — is worse still: the
+        // maker approves, the maker checks, and the case is ACCEPTED with a verdict that
+        // was written by the same person on both sides.
+        //
+        // THE CHECK ITSELF LIVES IN THE SERVICE, and it is passed the roles rather than
+        // making the check here. The service is where the four-eyes rule lives, and the
+        // two rules answer different questions about the same act — so they are applied
+        // together, in one place, in a defined order. See ReviewService.decide.
 
         // THE REASON CODE, IF THERE IS ONE.
         ReasonCode reasonCode = resolveReasonCode(request.reasonCode());
@@ -194,7 +216,8 @@ public class ReviewController {
                 reviewerId,
                 new ReviewService.ReviewRequest(queueRole, request.action(), reasonCode,
                         request.comment()),
-                request.expectedVersion());
+                request.expectedVersion(),
+                staffRoles);
 
         CaseReview review = outcome.review().orElseThrow();
 
@@ -327,17 +350,22 @@ public class ReviewController {
     }
 
     /**
-     * Refuses a user who holds no reviewer role.
+     * Refuses a user who holds no reviewer role, and returns the roles they do hold.
      *
      * <p><strong>THE ROLES ARE READ FROM THE DATABASE, NOT FROM THE TOKEN.</strong> The
      * token carries the roles the user held when it was issued; a role granted or revoked
      * since then lives only in the table. A permission check that read the token would
      * honour a revoked role until the token expired.
      *
+     * <p><strong>AND THE ROLES ARE RETURNED, NOT JUST CHECKED.</strong> The same list
+     * answers the queue question — which queue this reviewer may work — and reading it
+     * once means the two answers cannot come from two different reads of the database.
+     *
      * @param clientId   the tenant
      * @param reviewerId the user
+     * @return the reviewer's stored staff roles
      */
-    private void requireReviewerStanding(UUID clientId, UUID reviewerId) {
+    private List<String> requireReviewerStanding(UUID clientId, UUID reviewerId) {
         List<String> roles = authService.rolesOf(clientId, reviewerId);
 
         boolean isReviewer = roles.stream().anyMatch(REVIEWER_ROLES::contains);
@@ -348,6 +376,8 @@ public class ReviewController {
             throw new AccessDeniedException(
                     "This user holds no role that may act on a case.");
         }
+
+        return roles;
     }
 
     /**
