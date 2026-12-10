@@ -191,16 +191,40 @@ public class AuthController {
     /**
      * Accepts an invitation and sets the invitee's first password.
      *
+     * <p><strong>THE RESPONSE IS A SESSION, NOT AN ACKNOWLEDGEMENT.</strong> This endpoint
+     * used to return an empty body, which left the invitee holding an account and no way
+     * into it: the only thing they could do was go and type their email and the password
+     * they had just chosen into the login form — and the response could not say who they
+     * were, so the client could not route them either. A bank administrator who had just
+     * accepted their own invitation would arrive at the sign-in page with no idea which of
+     * the three consoles to ask for.
+     *
+     * <p>So the acceptance returns the same token pair a login returns, and the invitee
+     * lands in the console their role opens.
+     *
+     * <p><strong>THE INVITATION TOKEN IS THE CREDENTIAL HERE, AND IT IS SINGLE-USE.</strong>
+     * The invitation is consumed in the same statement that creates the user, so a token
+     * that has been accepted cannot be accepted again — and the response does not say
+     * whether a token was valid, unknown, used or expired, so it is not an oracle.
+     *
      * @param request the acceptance
-     * @return an empty success
+     * @return the token pair
      */
     @PostMapping("/api/v1/auth/accept-invite")
-    public ResponseEntity<ApiResponse<Map<String, Object>>> acceptInvite(
+    public ResponseEntity<ApiResponse<LoginResponse>> acceptInvite(
             @Valid @RequestBody AuthRequests.AcceptInvite request) {
 
-        invitationService.acceptInvitation(request);
+        InvitationService.AcceptedInvitation accepted =
+                invitationService.acceptInvitation(request);
 
-        return ResponseEntity.ok(ApiResponse.empty(CorrelationIdHolder.getOrCreate()));
+        // THE ROLE COMES FROM THE INVITATION, NOT FROM THE REQUEST. A caller cannot
+        // name their own role here: the invitation was written by an administrator at
+        // the bank, and that is the only thing that decides what the invitee becomes.
+        List<String> roles = List.of(accepted.role());
+
+        LoginResponse response = authService.issueSession(
+                accepted.clientId(), accepted.userId(), accepted.email(), roles);
+        return ResponseEntity.ok(ApiResponse.success(response, CorrelationIdHolder.getOrCreate()));
     }
 
     // -------------------------------------------------------------------------

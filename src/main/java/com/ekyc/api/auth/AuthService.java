@@ -258,7 +258,7 @@ public class AuthService {
             recordSuccessfulLogin(user.id(), now);
 
             return new LoginResponse(accessToken, refreshToken, user.mustChangePassword(),
-                    jwtService.accessTokenTtlSeconds(), roles);
+                    jwtService.accessTokenTtlSeconds(), roles, user.email());
         });
     }
 
@@ -759,6 +759,58 @@ public class AuthService {
                 clientId, userId);
 
         return roles.isEmpty() ? List.of() : roles;
+    }
+
+    // -------------------------------------------------------------------------
+    //  Issuing a session for a user who already exists
+    // -------------------------------------------------------------------------
+
+    /**
+     * Issues the token pair for a user who has just been created, or whose password has just
+     * been set.
+     *
+     * <p><strong>WHY THIS EXISTS, AND WHY IT IS NOT A SECOND LOGIN.</strong> The invitation
+     * flow creates a user and, before this method existed, returned nothing — so the person
+     * who had just accepted their invitation was left with an account and no way into it.
+     * They had to go and type their email and the password they had just chosen into the
+     * login form. That works, and it is a needless extra step, but the real problem is that
+     * it is a step where the flow can BREAK: the accept-invite response cannot say who the
+     * new user is, so the client cannot route them, and the user has to know which of the
+     * three consoles to ask for.
+     *
+     * <p>So the acceptance returns the session directly, and the invitee lands in the console
+     * their role opens — the same map the login page uses.
+     *
+     * <p><strong>THE TENANT SCOPE IS ESTABLISHED HERE, NOT INHERITED.</strong> The refresh
+     * token's INSERT is to a tenant-scoped table with a WITH CHECK clause, so it fails
+     * without the tenant — and the caller of this method has not opened a scope, because the
+     * acceptance's own transaction has already committed by the time the session is issued.
+     * This method opens its own.
+     *
+     * <p><strong>THE PASSWORD IS NOT RE-VERIFIED HERE.</strong> The caller has already
+     * verified it — either the invitee chose it moments ago, or they are already signed in
+     * and changing it. Re-verifying would mean a second Argon2id hash of a password the
+     * server has just hashed, for no gain.
+     *
+     * @param clientId the tenant
+     * @param userId   the user
+     * @param email    the address, which the token carries as its subject
+     * @param roles    the roles to put on the token
+     * @return the token pair
+     */
+    @Transactional
+    public LoginResponse issueSession(UUID clientId, UUID userId, String email,
+            List<String> roles) {
+        Instant now = Instant.now();
+
+        return tenantScope.inScope(clientId, () -> {
+            String accessToken = jwtService.issueAccessToken(userId, email, roles,
+                    clientId, 0, false, now);
+            String refreshToken = issueRefreshToken(clientId, userId, now);
+
+            return new LoginResponse(accessToken, refreshToken, false,
+                    jwtService.accessTokenTtlSeconds(), roles, email);
+        });
     }
 
     /**

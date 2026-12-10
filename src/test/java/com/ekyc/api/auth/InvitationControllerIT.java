@@ -10,6 +10,7 @@ import java.sql.DriverManager;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.util.List;
 import java.util.UUID;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
@@ -157,6 +158,22 @@ class InvitationControllerIT {
             // reason: the row it found is not the one it is talking about.
             clearInvitations(connection);
 
+            // THE USERS THE ACCEPTANCE CREATES MUST NOT LEAK EITHER — AND THIS ONE BIT.
+            //
+            // The acceptance CREATES a user. `auth.users` has UNIQUE (client_id, email),
+            // so the second test to accept an invitation for the same address found the
+            // row the first test had created, and the INSERT failed with a duplicate key
+            // — a 500, on a path that works perfectly well.
+            //
+            // And it failed for the WRONG REASON, which is the worse half. The test was
+            // not testing a duplicate; it was testing the acceptance, and the duplicate
+            // arrived by the back door. A test that only passes when it runs first is a
+            // test that measures the test order.
+            //
+            // So the created users are deleted here, by the ADDRESS the tests invite,
+            // rather than by a pattern that would also delete the seeded ones.
+            clearAcceptedUsers(connection);
+
             // THE TENANT ADMIN — the only role that may invite.
             insertUser(connection, TENANT, "admin@bank.test", "TENANT_ADMIN");
 
@@ -171,10 +188,52 @@ class InvitationControllerIT {
         }
     }
 
+    /**
+     * The addresses the tests ACCEPT an invitation for.
+     *
+     * <p>They are named here so the cleanup and the tests cannot disagree about which
+     * addresses are the test's own.
+     */
+    private static final List<String> INVITED_ADDRESSES = List.of(
+            "new.reviewer@bank.test",
+            "new.checker@bank.test",
+            "new.admin@bank.test",
+            "someone.else@bank.test");
+
     private void clearInvitations(Connection connection) throws SQLException {
         try (PreparedStatement statement = connection.prepareStatement(
                 "DELETE FROM auth.user_invitations")) {
             statement.executeUpdate();
+        }
+    }
+
+    /**
+     * Deletes the users a previous test's acceptance created.
+     *
+     * <p><strong>THE ROLES GO FIRST, BECAUSE THE CONSTRAINT IS ON THE USER.</strong> The
+     * role rows reference the user, so they have to go before the user does — otherwise
+     * the delete fails on the foreign key and the user survives, which is the failure this
+     * cleanup exists to prevent.
+     */
+    private void clearAcceptedUsers(Connection connection) throws SQLException {
+        for (String email : INVITED_ADDRESSES) {
+            try (PreparedStatement statement = connection.prepareStatement(
+                    "DELETE FROM auth.user_roles WHERE user_id IN "
+                            + "(SELECT id FROM auth.users WHERE email = ?)")) {
+                statement.setString(1, email);
+                statement.executeUpdate();
+            }
+            try (PreparedStatement statement = connection.prepareStatement(
+                    "DELETE FROM auth.refresh_tokens WHERE user_id IN "
+                            + "(SELECT id FROM auth.users WHERE email = ?)")) {
+                statement.setString(1, email);
+                statement.executeUpdate();
+            }
+            try (PreparedStatement statement = connection.prepareStatement(
+                    "DELETE FROM auth.users WHERE email = ?")) {
+                statement.setString(1, email);
+                statement.executeUpdate();
+            }
         }
     }
 
@@ -514,8 +573,191 @@ class InvitationControllerIT {
     }
 
     // -------------------------------------------------------------------------
+    //  The acceptance returns a session
+    // -------------------------------------------------------------------------
+
+    @Test
+    @DisplayName("the acceptance returns a SESSION, so the invitee lands in their console")
+    void theAcceptanceReturnsASession() throws Exception {
+        String token = tokenFor(TENANT, "admin@bank.test");
+
+        ResponseEntity<String> invited = post("/dashboard/v1/auth/invitations",
+                "{\"email\":\"new.admin@bank.test\",\"role\":\"TENANT_ADMIN\"}", token);
+
+        assertThat(invited.getStatusCode()).isEqualTo(HttpStatus.OK);
+
+        String invitationToken = dataOf(invited).get("token").asText();
+
+        ResponseEntity<String> accepted = post("/api/v1/auth/accept-invite",
+                "{\"invitationToken\":\"" + invitationToken + "\","
+                        + "\"password\":\"" + PASSWORD + "\"}", null);
+
+        assertThat(accepted.getStatusCode()).isEqualTo(HttpStatus.OK);
+
+        JsonNode data = dataOf(accepted);
+
+        assertThat(data.get("accessToken").asText())
+                .as("the invitee must not have to sign in a second time — they have just "
+                        + "chosen a password, and making them type it again into the login "
+                        + "form is a step where the flow can break")
+                .isNotBlank();
+
+        assertThat(data.get("refreshToken").asText())
+                .as("the refresh token is the only credential the server can revoke, so an "
+                        + "invitee without one could never sign out")
+                .isNotBlank();
+
+        assertThat(data.get("email").asText())
+                .as("the client needs to know who the session belongs to")
+                .isEqualTo("new.admin@bank.test");
+
+        assertThat(data.get("mustChangePassword").asBoolean())
+                .as("the invitee CHOSE this password, so the forced-change flow is not "
+                        + "needed — the flag is false from the start")
+                .isFalse();
+
+        // AND THE ROLE IS THE ONE THE INVITATION NAMED — the caller cannot choose it.
+        assertThat(data.get("roles")).hasSize(1);
+        assertThat(data.get("roles").get(0).asText())
+                .as("the token carries the role the INVITATION named, not one the "
+                        + "invitee asked for")
+                .isEqualTo("TENANT_ADMIN");
+
+        assertThat(rolesOf(TENANT, "new.admin@bank.test"))
+                .containsExactly("TENANT_ADMIN");
+    }
+
+    @Test
+    @DisplayName("the token the acceptance returns actually WORKS on the staff routes")
+    void theSessionTheAcceptanceReturnsWorks() throws Exception {
+        String token = tokenFor(TENANT, "admin@bank.test");
+
+        ResponseEntity<String> invited = post("/dashboard/v1/auth/invitations",
+                "{\"email\":\"new.reviewer@bank.test\",\"role\":\"MAKER\"}", token);
+
+        String invitationToken = dataOf(invited).get("token").asText();
+
+        ResponseEntity<String> accepted = post("/api/v1/auth/accept-invite",
+                "{\"invitationToken\":\"" + invitationToken + "\","
+                        + "\"password\":\"" + PASSWORD + "\"}", null);
+
+        assertThat(accepted.getStatusCode()).isEqualTo(HttpStatus.OK);
+
+        String accessToken = dataOf(accepted).get("accessToken").asText();
+
+        // THE NEW USER USES IT ON A STAFF ROUTE. This is the point of the whole change:
+        // the invited person is signed in, not merely created.
+        //
+        // The route is one a MAKER may open. The invitation route would NOT do — a MAKER
+        // is refused it, and that refusal is the four-eyes rule working, not a defect.
+        // So the assertion is about the TOKEN, and it is asserted on a route the invited
+        // person's role actually opens.
+        ResponseEntity<String> records = get("/dashboard/v1/reviews/records", accessToken);
+
+        assertThat(records.getStatusCode())
+                .as("the token the acceptance returned must carry the TENANT the invitation "
+                        + "named, or every staff-scoped read would be scoped to nothing")
+                .isEqualTo(HttpStatus.OK);
+    }
+
+    @Test
+    @DisplayName("the acceptance issues a session at the INVITED tenant, not another one")
+    void theAcceptanceIssuesASessionAtTheInvitedTenant() throws Exception {
+        // AN ADMINISTRATOR AT ANOTHER TENANT INVITES. The invitation names THEIR tenant.
+        String token = tokenFor(OTHER_TENANT, "admin@bank.test");
+
+        ResponseEntity<String> invited = post("/dashboard/v1/auth/invitations",
+                "{\"email\":\"new.admin@bank.test\",\"role\":\"TENANT_ADMIN\"}", token);
+
+        assertThat(invited.getStatusCode()).isEqualTo(HttpStatus.OK);
+
+        String invitationToken = dataOf(invited).get("token").asText();
+
+        ResponseEntity<String> accepted = post("/api/v1/auth/accept-invite",
+                "{\"invitationToken\":\"" + invitationToken + "\","
+                        + "\"password\":\"" + PASSWORD + "\"}", null);
+
+        assertThat(accepted.getStatusCode()).isEqualTo(HttpStatus.OK);
+
+        // THE USER IS AT THE INVITING TENANT — and nowhere else.
+        assertThat(rolesOf(OTHER_TENANT, "new.admin@bank.test"))
+                .containsExactly("TENANT_ADMIN");
+        assertThat(rolesOf(TENANT, "new.admin@bank.test"))
+                .as("the user must not exist at the other tenant")
+                .isEmpty();
+    }
+
+    @Test
+    @DisplayName("a REFUSED acceptance returns no session at all")
+    void aRefusedAcceptanceReturnsNoSession() throws Exception {
+        // AN UNKNOWN TOKEN. The response must not carry a token pair.
+        ResponseEntity<String> accepted = post("/api/v1/auth/accept-invite",
+                "{\"invitationToken\":\"not-a-real-token\","
+                        + "\"password\":\"" + PASSWORD + "\"}", null);
+
+        assertThat(accepted.getStatusCode()).isEqualTo(HttpStatus.UNAUTHORIZED);
+
+        JsonNode data = dataOf(accepted);
+
+        assertThat(data.isNull())
+                .as("a refused acceptance must not hand out a session")
+                .isTrue();
+    }
+
+    @Test
+    @DisplayName("a SPENT invitation returns no session — the token is single-use")
+    void aSpentInvitationReturnsNoSession() throws Exception {
+        String token = tokenFor(TENANT, "admin@bank.test");
+
+        ResponseEntity<String> invited = post("/dashboard/v1/auth/invitations",
+                "{\"email\":\"new.reviewer@bank.test\",\"role\":\"MAKER\"}", token);
+
+        String invitationToken = dataOf(invited).get("token").asText();
+
+        // THE FIRST ACCEPTANCE WORKS.
+        ResponseEntity<String> first = post("/api/v1/auth/accept-invite",
+                "{\"invitationToken\":\"" + invitationToken + "\","
+                        + "\"password\":\"" + PASSWORD + "\"}", null);
+
+        assertThat(first.getStatusCode()).isEqualTo(HttpStatus.OK);
+
+        // THE SECOND DOES NOT, AND HANDS OUT NOTHING.
+        ResponseEntity<String> second = post("/api/v1/auth/accept-invite",
+                "{\"invitationToken\":\"" + invitationToken + "\","
+                        + "\"password\":\"" + PASSWORD + "\"}", null);
+
+        assertThat(second.getStatusCode()).isEqualTo(HttpStatus.UNAUTHORIZED);
+        assertThat(dataOf(second).isNull()).isTrue();
+    }
+
+    // -------------------------------------------------------------------------
     //  Helpers
     // -------------------------------------------------------------------------
+
+    /**
+     * The roles a user holds at a tenant, as the OWNER — so the test is not testing the
+     * scope.
+     */
+    private java.util.List<String> rolesOf(UUID clientId, String email) {
+        java.util.List<String> roles = new java.util.ArrayList<>();
+        try (Connection connection = ownerConnection();
+                PreparedStatement statement = connection.prepareStatement(
+                        "SELECT role FROM auth.user_roles WHERE client_id = ? AND user_id = "
+                                + "(SELECT id FROM auth.users WHERE client_id = ? AND email = ?) "
+                                + "ORDER BY role")) {
+            statement.setObject(1, clientId);
+            statement.setObject(2, clientId);
+            statement.setString(3, email);
+            try (ResultSet results = statement.executeQuery()) {
+                while (results.next()) {
+                    roles.add(results.getString("role"));
+                }
+            }
+        } catch (SQLException exception) {
+            throw new IllegalStateException("could not read the roles", exception);
+        }
+        return roles;
+    }
 
     /**
      * The role the invitation at a tenant names, or null when there is none.
@@ -555,30 +797,6 @@ class InvitationControllerIT {
     }
 
     /**
-     * The roles a user holds, read as the OWNER so the test is not testing the scope.
-     */
-    private java.util.List<String> rolesOf(UUID clientId, String email) {
-        java.util.List<String> roles = new java.util.ArrayList<>();
-        try (Connection connection = ownerConnection();
-                PreparedStatement statement = connection.prepareStatement(
-                        "SELECT role FROM auth.user_roles WHERE client_id = ? AND user_id = "
-                                + "(SELECT id FROM auth.users WHERE client_id = ? AND email = ?) "
-                                + "ORDER BY role")) {
-            statement.setObject(1, clientId);
-            statement.setObject(2, clientId);
-            statement.setString(3, email);
-            try (ResultSet results = statement.executeQuery()) {
-                while (results.next()) {
-                    roles.add(results.getString("role"));
-                }
-            }
-        } catch (SQLException exception) {
-            throw new IllegalStateException("could not read the roles", exception);
-        }
-        return roles;
-    }
-
-    /**
      * A real access token, from a real login.
      */
     private String tokenFor(UUID clientId, String email) {
@@ -607,6 +825,17 @@ class InvitationControllerIT {
         }
         return rest.exchange(path, HttpMethod.POST, new HttpEntity<>(body, headers),
                 String.class);
+    }
+
+    /**
+     * A GET on a staff route, with the staff token.
+     */
+    private ResponseEntity<String> get(String path, String bearerToken) {
+        HttpHeaders headers = new HttpHeaders();
+        if (bearerToken != null) {
+            headers.set("Authorization", "Bearer " + bearerToken);
+        }
+        return rest.exchange(path, HttpMethod.GET, new HttpEntity<>(headers), String.class);
     }
 
     private JsonNode dataOf(ResponseEntity<String> response) throws Exception {

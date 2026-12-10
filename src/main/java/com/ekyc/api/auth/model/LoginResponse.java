@@ -28,6 +28,7 @@ import java.util.List;
  * @param expiresInSeconds   the access token's lifetime, so the client knows when to refresh
  * @param roles              the roles the user holds — for the dashboard's own use, not for
  *                            authorisation
+ * @param email              the address the session belongs to
  */
 @JsonInclude(JsonInclude.Include.ALWAYS)
 public record LoginResponse(
@@ -35,5 +36,6 @@ public record LoginResponse(
         String refreshToken,
         boolean mustChangePassword,
         long expiresInSeconds,
-        List<String> roles) {
+        List<String> roles,
+        String email) {
 }

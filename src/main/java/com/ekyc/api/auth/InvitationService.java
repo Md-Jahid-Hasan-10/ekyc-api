@@ -343,11 +343,18 @@ public class InvitationService {
      * simultaneous acceptances cannot both create a user — the second matches no rows and
      * the transaction rolls back.
      *
+     * <p><strong>THE RESULT CARRIES ENOUGH FOR THE CALLER TO ISSUE A SESSION.</strong> The
+     * caller needs the tenant, the address and the role to mint the token pair — and the
+     * role in particular, because the role is what decides which console the invitee lands
+     * in. Returning only the user's identifier would force the caller to read all three
+     * back out of the database, on a path where the transaction is already open and the
+     * tenant scope already established.
+     *
      * @param request the acceptance
-     * @return the new user's identifier
+     * @return what the caller needs to issue the session
      */
     @Transactional
-    public UUID acceptInvitation(AuthRequests.AcceptInvite request) {
+    public AcceptedInvitation acceptInvitation(AuthRequests.AcceptInvite request) {
         Instant now = Instant.now();
 
         String hash = AuthService.hashToken(request.invitationToken());
@@ -423,10 +430,41 @@ public class InvitationService {
 
         log.info("Invitation accepted; a user was created with role {}", invitation.role());
 
-        return userId;
+        return new AcceptedInvitation(
+                userId,
+                invitation.clientId(),
+                invitation.email(),
+                invitation.role());
     }
 
     private static java.time.Instant toInstant(Timestamp timestamp) {
         return timestamp == null ? null : timestamp.toInstant();
+    }
+
+    /**
+     * What an accepted invitation produced.
+     *
+     * <p><strong>THE ROLE IS HERE BECAUSE IT DECIDES WHERE THE INVITEE LANDS.</strong> The
+     * client routes on the role: a platform admin opens the tenant directory, a tenant admin
+     * opens their own bank's console, and a maker or checker opens the reviewer queue. The
+     * server is the only party that knows which role the invitation named, so the server is
+     * the only party that can say.
+     *
+     * <p><strong>THE TENANT IS HERE SO THE TOKEN CARRIES THE RIGHT ONE.</strong> The access
+     * token's {@code clientId} claim IS the tenant boundary — every tenant-scoped read and
+     * write on the server is filtered by it. A token issued without it would be a token that
+     * could read nothing, and a token issued with the wrong one would be a cross-tenant
+     * credential.
+     *
+     * @param userId   the new user's identifier
+     * @param clientId the tenant they joined
+     * @param email    the address they joined with
+     * @param role     the role the invitation named
+     */
+    public record AcceptedInvitation(
+            UUID userId,
+            UUID clientId,
+            String email,
+            String role) {
     }
 }
