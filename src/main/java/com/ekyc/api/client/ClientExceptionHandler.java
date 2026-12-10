@@ -72,7 +72,7 @@ import org.springframework.web.bind.annotation.RestControllerAdvice;
  * because it proves the handler BUILDS a response and proves nothing about whether the
  * handler is ever REACHED.
  */
-@RestControllerAdvice(assignableTypes = ClientController.class)
+@RestControllerAdvice(assignableTypes = {ClientController.class, PlatformClientController.class})
 @Order(Ordered.HIGHEST_PRECEDENCE + 100)
 public class ClientExceptionHandler {
 

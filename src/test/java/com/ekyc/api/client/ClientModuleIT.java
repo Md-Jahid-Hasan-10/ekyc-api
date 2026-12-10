@@ -654,6 +654,67 @@ class ClientModuleIT {
                         .contains("permission denied"));
     }
 
+    @Test
+    @DisplayName("a payload with a FAILURE POLICY publishes — the policy is TRANSLATED")
+    void aPayloadWithAFailurePolicyPublishes() throws SQLException {
+        UUID tenant = seedTenant();
+
+        // THE PAYLOAD CARRIES THE CONTRACT'S VOCABULARY: RETRY, ABANDON, SKIP.
+        List<ModuleConfig> modules = new ArrayList<>();
+        modules.add(new ModuleConfig(StepType.PHONE_OTP, true, true, 0, List.of(), "RETRY"));
+        modules.add(new ModuleConfig(StepType.BRANCH_DETAILS, true, true, 1, List.of(), "SKIP"));
+
+        ConfigVersion draft = configVersionService.createDraft(tenant,
+                new ClientRequests.CreateConfigVersion(
+                        new ConfigVersionPayload(1, modules, null, null)),
+                actorId());
+        configVersionService.publish(tenant,
+                new ClientRequests.PublishConfigVersion(draft.id()), actorId());
+
+        // THE COLUMN CARRIES THE PLATFORM'S VOCABULARY, AND THE CONSTRAINT ACCEPTS IT.
+        //
+        // This is the assertion that has teeth. The column's check constraint admits only
+        // HALT, CONTINUE and MANUAL_REVIEW, and the contract's enum says RETRY, ABANDON
+        // and SKIP. A publish that copied the enum's name straight into the column would
+        // fail the constraint — and it failed here, in the seeder, before it was fixed.
+        // So the test asserts the VALUE, not merely that the publish did not throw.
+        assertThat(queryString(
+                "SELECT failure_policy FROM client.module_config "
+                        + "WHERE config_version_id = '" + draft.id() + "' "
+                        + "AND step_type = 'PHONE_OTP'"))
+                .isEqualTo("HALT");
+
+        assertThat(queryString(
+                "SELECT failure_policy FROM client.module_config "
+                        + "WHERE config_version_id = '" + draft.id() + "' "
+                        + "AND step_type = 'BRANCH_DETAILS'"))
+                .isEqualTo("CONTINUE");
+    }
+
+    @Test
+    @DisplayName("a payload with NO failure policy writes NULL — the platform default")
+    void aPayloadWithNoFailurePolicyWritesNull() throws SQLException {
+        UUID tenant = seedTenant();
+
+        ConfigVersion draft = configVersionService.createDraft(tenant,
+                new ClientRequests.CreateConfigVersion(soundPayload(1)), actorId());
+        configVersionService.publish(tenant,
+                new ClientRequests.PublishConfigVersion(draft.id()), actorId());
+
+        // THE NULL STAYS NULL.
+        //
+        // The column's default is DERIVED from `required` — HALT for a required step,
+        // CONTINUE for an optional one. Storing the derived value instead would let the
+        // column and the flag disagree: a row saying required=true and
+        // failure_policy='CONTINUE' would be a customer whose identity check could be
+        // skipped by a failing step, and nothing in the schema would object.
+        assertThat(queryString(
+                "SELECT coalesce(failure_policy, '<NULL>') FROM client.module_config "
+                        + "WHERE config_version_id = '" + draft.id() + "' "
+                        + "AND step_type = 'PHONE_OTP'"))
+                .isEqualTo("<NULL>");
+    }
+
     // -------------------------------------------------------------------------
     //  Helpers
     // -------------------------------------------------------------------------

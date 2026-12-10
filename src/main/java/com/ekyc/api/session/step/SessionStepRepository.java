@@ -62,6 +62,26 @@ public class SessionStepRepository {
             """;
 
     /**
+     * The session's own facts — the reference the bank knows the customer by, and the
+     * status the customer's journey is in.
+     *
+     * <p><strong>WHY THE PROGRESS NEEDS THESE, AND NOT ONLY THE STEPS.</strong> The step
+     * list alone cannot tell the client whether the journey is finished or failed, and
+     * the client needs both: a finished journey has no next step, and a failed one has to
+     * say WHICH step failed. The session row is where both facts live.
+     *
+     * <p><strong>WHY THE REFERENCE IS THE CUSTOMER'S AND NOT THE BANK'S INTERNAL ID.</strong>
+     * The customer reads their own reference back to confirm they are on the right
+     * journey — it is the identifier the bank will quote to them. The session's UUID is
+     * the platform's identifier and means nothing to either party.
+     */
+    private static final String SELECT_SESSION_FACTS_SQL = """
+            SELECT customer_reference, status, failed_at_step, expires_at, config_version_id
+            FROM session.kyc_sessions
+            WHERE id = ?
+            """;
+
+    /**
      * The insert of a pinned step.
      */
     private static final String INSERT_STEP_SQL = """
@@ -210,6 +230,58 @@ public class SessionStepRepository {
         RowMapper<StepType> mapper =
                 (resultSet, rowNum) -> StepType.valueOf(resultSet.getString("step_type"));
         return sessionJdbcTemplate.query(SELECT_PASSED_SQL, mapper, sessionId);
+    }
+
+    /**
+     * The session's own facts — the customer's reference, the journey's status, the step
+     * it failed on, when it expires, and which configuration version it pinned.
+     *
+     * <p>MUST run inside the tenant scope.
+     *
+     * <p><strong>WHY THE CLIENT NEEDS ALL OF THESE.</strong> The customer reads their
+     * reference back to confirm they are on the right journey. The status is what
+     * separates "finished every step" from "already submitted" — the client renders a
+     * review screen for the first and a confirmation for the second, and it cannot tell
+     * them apart from the step list alone. The failed step is what the failure screen
+     * names. The expiry is what the client uses to tell the customer to resume.
+     *
+     * <p><strong>WHY THE PINNED CONFIG VERSION COMES FROM HERE.</strong> The per-step
+     * configuration — the branch list, the questionnaire — is part of the config version
+     * the session pinned, so the session row is what says WHICH version to read. The
+     * session is the only thing that carries that fact, and it carries it because the
+     * snapshot has to be the one the customer started under.
+     *
+     * @param sessionId the session
+     * @return the facts, or empty if the session is not in this tenant
+     */
+    public Optional<SessionFacts> sessionFacts(UUID sessionId) {
+        return sessionJdbcTemplate.query(SELECT_SESSION_FACTS_SQL,
+                (resultSet, rowNum) -> new SessionFacts(
+                        resultSet.getString("customer_reference"),
+                        resultSet.getString("status"),
+                        resultSet.getString("failed_at_step"),
+                        resultSet.getTimestamp("expires_at") == null
+                                ? null : resultSet.getTimestamp("expires_at").toInstant(),
+                        resultSet.getObject("config_version_id", UUID.class)),
+                sessionId)
+                .stream().findFirst();
+    }
+
+    /**
+     * The session's own facts.
+     *
+     * @param customerReference the bank's identifier for the customer
+     * @param status           the journey's status
+     * @param failedAtStep     the step the journey failed on, or null
+     * @param expiresAt        when the session expires
+     * @param configVersionId  the configuration version the session pinned, or null
+     */
+    public record SessionFacts(
+            String customerReference,
+            String status,
+            String failedAtStep,
+            Instant expiresAt,
+            UUID configVersionId) {
     }
 
     /**

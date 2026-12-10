@@ -91,6 +91,18 @@ public class StepEngine {
      */
     public static final String STEP_NOT_IN_SESSION = "session.step_not_in_session";
 
+    /**
+     * The key in a step result payload that carries the fields the OCR read.
+     *
+     * <p><strong>WHY THE PAYLOAD HAS A FIXED KEY.</strong> The engine stores the attempt's
+     * payload verbatim, without interpreting it — that is the step handler's job. But the
+     * customer has to be shown the fields that were read, so the response reads them back
+     * out of the payload under this key. It is a fixed key because the platform decides
+     * which fields the customer reviews; the provider's own field names are not the
+     * customer's vocabulary.
+     */
+    private static final String OCR_FIELDS_KEY = "ocrFields";
+
     private final StepRegistry registry;
 
     private final SessionStepRepository repository;
@@ -134,9 +146,37 @@ public class StepEngine {
      */
     private final com.ekyc.api.session.SessionOutboxWriter outboxWriter;
 
+    /**
+     * The scope for the CLIENT tables.
+     *
+     * <p><strong>WHY THE STEP ENGINE NEEDS A SECOND SCOPE.</strong> The session's steps
+     * live in the {@code session} schema and are read through {@link SessionTenantScope},
+     * whose transaction is bound to the session pool. The session's per-step
+     * configuration lives in {@code client.config_versions}, which carries FORCE ROW
+     * LEVEL SECURITY and is granted to {@code ekyc_client_app} — a DIFFERENT role from the
+     * session pool's. So the configuration is read through {@link ClientTenantScope},
+     * whose transaction is bound to the client pool.
+     *
+     * <p>The two scopes nest, and they are separate transactions on separate
+     * connections. That is not an accident of the wiring — it is what makes both reads
+     * tenant-correct.
+     */
+    private final com.ekyc.api.client.ClientTenantScope clientTenantScope;
+
+    /**
+     * The per-step configuration of a pinned config version.
+     *
+     * <p><strong>OPTIONAL, BECAUSE A STEP WITHOUT CONFIGURATION IS STILL A STEP.</strong>
+     * A journey whose config version carries no per-step configuration — or whose config
+     * version cannot be read — still has steps, and the customer can still take them. The
+     * steps render without their configuration, and the bank finds out from the server's
+     * log rather than from a customer who gave up.
+     */
+    private final StepConfigRepository stepConfigRepository;
+
     public StepEngine(StepRegistry registry, SessionStepRepository repository,
             SessionTenantScope tenantScope) {
-        this(registry, repository, tenantScope, null, null, null);
+        this(registry, repository, tenantScope, null, null, null, null, null);
     }
 
     /**
@@ -153,7 +193,7 @@ public class StepEngine {
      */
     public StepEngine(StepRegistry registry, SessionStepRepository repository,
             SessionTenantScope tenantScope, ApiMetrics metrics) {
-        this(registry, repository, tenantScope, metrics, null, null);
+        this(registry, repository, tenantScope, metrics, null, null, null, null);
     }
 
     /**
@@ -172,7 +212,7 @@ public class StepEngine {
     public StepEngine(StepRegistry registry, SessionStepRepository repository,
             SessionTenantScope tenantScope, ApiMetrics metrics,
             SessionTerminalStatusService terminalStatusService) {
-        this(registry, repository, tenantScope, metrics, terminalStatusService, null);
+        this(registry, repository, tenantScope, metrics, terminalStatusService, null, null, null);
     }
 
     /**
@@ -197,18 +237,24 @@ public class StepEngine {
      * constructor for Spring to pick by mistake.
      *
      * @param outboxWriter the outbox writer
+     * @param clientTenantScope the scope for the CLIENT tables
+     * @param stepConfigRepository the per-step configuration of a pinned config version
      */
     @org.springframework.beans.factory.annotation.Autowired
     public StepEngine(StepRegistry registry, SessionStepRepository repository,
             SessionTenantScope tenantScope, ApiMetrics metrics,
             SessionTerminalStatusService terminalStatusService,
-            com.ekyc.api.session.SessionOutboxWriter outboxWriter) {
+            com.ekyc.api.session.SessionOutboxWriter outboxWriter,
+            com.ekyc.api.client.ClientTenantScope clientTenantScope,
+            StepConfigRepository stepConfigRepository) {
         this.registry = registry;
         this.repository = repository;
         this.tenantScope = tenantScope;
         this.metrics = metrics;
         this.terminalStatusService = terminalStatusService;
         this.outboxWriter = outboxWriter;
+        this.clientTenantScope = clientTenantScope;
+        this.stepConfigRepository = stepConfigRepository;
     }
 
     /**
@@ -474,7 +520,9 @@ public class StepEngine {
 
             return AttemptDecision.attempted(new StepAttempt(stepType, outcome.status(),
                     recorded.get().attempts(), definition.maxAttempts(), outcome.reasonCode(),
-                    outcome.providerName(), outcome.modelVersion()));
+                    outcome.providerName(), outcome.modelVersion(),
+                    outcome.status().isPassed(), null, List.of(), List.of(), ""),
+                    outcome.resultJson());
         });
 
         // THE REFUSAL IS RAISED OUTSIDE THE SCOPE — AFTER THE COMMIT.
@@ -488,7 +536,101 @@ public class StepEngine {
             throw decision.refusal();
         }
 
-        return decision.attempt();
+        // THE RESPONSE IS COMPLETED AFTER THE COMMIT, BECAUSE THE NEXT STEP AND THE
+        // COMPLETED STEPS ARE FACTS ABOUT THE STATE THE ATTEMPT JUST CHANGED.
+        //
+        // Computing them inside the scope would mean reading the steps before the
+        // attempt's own write had landed — and the client would be told the step it just
+        // passed is still pending. So the attempt is enriched here, after the transaction
+        // has committed, and the enrichment reads the committed state.
+        return enrich(clientId, sessionId, decision.attempt());
+    }
+
+    /**
+     * Completes an attempt's response with what the customer needs next.
+     *
+     * <p><strong>WHY THE ENRICHMENT HAPPENS AFTER THE COMMIT.</strong> The next step and
+     * the completed steps are derived from the session's step rows. The attempt's own
+     * write — the status update — is in the same transaction. So reading them inside the
+     * scope would read the step rows as they were BEFORE the attempt, and the client
+     * would be told that the step it had just passed was still pending. The client
+     * would then show the step again, and the customer's next submission would be
+     * refused by the replay guard.
+     *
+     * <p><strong>WHY THE OCR FIELDS COME FROM THE RESULT PAYLOAD.</strong> The engine
+     * stores the attempt's payload verbatim, without interpreting it — that is the
+     * engine's job, and the step handlers' job is to interpret it. But the customer's
+     * review screen needs the fields the OCR read, so the fields are read back out of
+     * the payload that was just stored. A payload that carries no fields yields an empty
+     * list, and a step that is not a document step yields an empty list.
+     *
+     * @param clientId the tenant
+     * @param sessionId the session
+     * @param attempt  the recorded attempt
+     * @return the attempt, with the next step, the completed steps and the OCR fields
+     */
+    private StepAttempt enrich(UUID clientId, UUID sessionId, StepAttempt attempt) {
+        SessionProgress progress = progress(clientId, sessionId);
+
+        return new StepAttempt(
+                attempt.stepType(),
+                attempt.status(),
+                attempt.attempts(),
+                attempt.maxAttempts(),
+                attempt.reasonCode(),
+                attempt.providerName(),
+                attempt.modelVersion(),
+                attempt.status().isPassed(),
+                progress.nextStep(),
+                progress.completedSteps(),
+                ocrFields(attempt.resultJson()),
+                attempt.resultJson());
+    }
+
+    /**
+     * The OCR fields in a result payload.
+     *
+     * <p><strong>THE PAYLOAD IS THE PLATFORM'S OWN SHAPE, NOT THE PROVIDER'S.</strong> The
+     * document step's provider is asked to read a fixed set of fields, so the payload
+     * carries them under {@code ocrFields}. A payload with a different shape carries no
+     * fields the customer can be shown, and the review screen falls back to the raw
+     * capture — which is exactly what happens when the provider reads nothing.
+     *
+     * <p><strong>A MALFORMED PAYLOAD IS AN EMPTY LIST, NOT AN ERROR.</strong> The payload
+     * came from the customer, and a customer who sent nonsense should not be given a 500
+     * after their document was accepted. The attempt is recorded either way.
+     *
+     * @param resultJson the stored result payload, or null
+     * @return the fields, or an empty list
+     */
+    private List<OcrField> ocrFields(String resultJson) {
+        if (resultJson == null || resultJson.isBlank()) {
+            return List.of();
+        }
+        try {
+            com.fasterxml.jackson.databind.JsonNode root =
+                    new com.fasterxml.jackson.databind.ObjectMapper().readTree(resultJson);
+            com.fasterxml.jackson.databind.JsonNode fields = root.get(OCR_FIELDS_KEY);
+            if (fields == null || !fields.isArray()) {
+                return List.of();
+            }
+            List<OcrField> read = new ArrayList<>();
+            for (com.fasterxml.jackson.databind.JsonNode field : fields) {
+                if (!field.isObject()) {
+                    continue;
+                }
+                read.add(new OcrField(
+                        field.path("field").asText(null),
+                        field.path("value").asText(null),
+                        field.path("confidence").asDouble(0.0),
+                        field.path("critical").asBoolean(false)));
+            }
+            return read;
+        } catch (com.fasterxml.jackson.core.JsonProcessingException malformed) {
+            log.warn("A step result payload could not be read as JSON, so the customer is "
+                    + "shown no OCR fields for this attempt", malformed);
+            return List.of();
+        }
     }
 
     /**
@@ -586,6 +728,25 @@ public class StepEngine {
             List<SessionStep> steps = repository.steps(sessionId);
             Set<StepType> passed = Set.copyOf(repository.passedSteps(sessionId));
 
+            SessionStepRepository.SessionFacts facts = repository.sessionFacts(sessionId)
+                    .orElse(null);
+
+            // THE PER-STEP CONFIGURATION COMES FROM THE PINNED CONFIG VERSION, AND IT IS
+            // READ ON THE CLIENT POOL — A DIFFERENT POOL FROM THIS SCOPE.
+            //
+            // `client.config_versions` carries FORCE ROW LEVEL SECURITY, and the session
+            // pool's role (`ekyc_session_app`) has NO grant on the `client` schema at all.
+            // So the read cannot happen on this connection, and it must happen on one where
+            // the tenant is set — the client pool, inside the client scope.
+            //
+            // The two scopes nest deliberately. The session scope reads the session and
+            // its steps; the client scope reads the config version the session pinned.
+            // They are different pools, so they are different transactions, and neither
+            // one's setting reaches the other's connection. That is why this is TWO
+            // scopes and not one.
+            Map<StepType, Map<String, Object>> stepConfig = readStepConfig(
+                    clientId, facts == null ? null : facts.configVersionId());
+
             List<StepView> enabled = new ArrayList<>();
             List<StepView> completed = new ArrayList<>();
             StepView next = null;
@@ -594,7 +755,7 @@ public class StepEngine {
                 if (!step.enabled()) {
                     continue;
                 }
-                StepView view = toView(step);
+                StepView view = toView(step, stepConfig);
                 enabled.add(view);
                 if (step.status().isComplete()) {
                     completed.add(view);
@@ -606,8 +767,61 @@ public class StepEngine {
                 }
             }
 
-            return new SessionProgress(sessionId, enabled, completed, next);
+            return new SessionProgress(
+                    sessionId,
+                    facts == null ? null : facts.customerReference(),
+                    facts == null ? null : facts.status(),
+                    enabled,
+                    completed,
+                    next,
+                    new Progress(completed.size(), enabled.size()),
+                    facts == null ? null : facts.expiresAt(),
+                    facts == null ? null : facts.failedAtStep());
         });
+    }
+
+    /**
+     * The per-step configuration of the session's pinned config version.
+     *
+     * <p><strong>WHY THIS IS READ ON THE CLIENT POOL AND NOT THE SESSION POOL.</strong>
+     * {@code client.config_versions} carries FORCE ROW LEVEL SECURITY, and
+     * {@code ekyc_session_app} — the session pool's role — has no grant on the
+     * {@code client} schema. A read on the session pool's connection would fail with a
+     * permission error, and if it had been granted it would have failed SILENTLY
+     * instead: with no tenant set, the policy's
+     * {@code current_setting('app.client_id', true)} is NULL, the comparison is false for
+     * every row, and the SELECT returns zero rows. A journey whose branch list is
+     * missing because of a pool mismatch is a customer who cannot choose a branch.
+     *
+     * <p>So the read goes through {@link ClientTenantScope}, whose transaction is bound
+     * to the client pool BY CONSTRUCTION — the setting and the query share one
+     * connection, and the tenant is the one the caller asked for.
+     *
+     * <p><strong>WHY A MISSING CONFIG VERSION IS NOT AN ERROR.</strong> A session pinned
+     * before the configuration existed, or a session whose config version was archived
+     * and deleted, still has a journey. The steps render without their configuration,
+     * the bank sees the problem in the server's log, and the customer is not given a
+     * 500 that ends their journey.
+     *
+     * @param clientId        the tenant
+     * @param configVersionId the pinned config version, or null
+     * @return each step type's configuration, keyed by step type
+     */
+    private Map<StepType, Map<String, Object>> readStepConfig(UUID clientId,
+            UUID configVersionId) {
+        if (configVersionId == null || stepConfigRepository == null
+                || clientTenantScope == null) {
+            return Map.of();
+        }
+        try {
+            return clientTenantScope.inScope(clientId,
+                    () -> stepConfigRepository.stepConfig(clientId, configVersionId));
+        } catch (RuntimeException exception) {
+            log.warn("The pinned config version {} could not be read for tenant {}, so the "
+                    + "steps will render without their configuration",
+                    configVersionId, clientId, exception);
+            return Map.of();
+        }
     }
 
     /**
@@ -677,10 +891,16 @@ public class StepEngine {
 
     /**
      * The view of a step.
+     *
+     * @param step       the step
+     * @param stepConfig the per-step configuration, keyed by step type
+     * @return the view
      */
-    private StepView toView(SessionStep step) {
+    private StepView toView(SessionStep step,
+            Map<StepType, Map<String, Object>> stepConfig) {
         return new StepView(step.stepType(), step.position(), step.required(),
-                step.status(), step.attempts(), step.dependsOn());
+                step.status().isComplete(), step.attempts(), step.dependsOn(),
+                stepConfig.getOrDefault(step.stepType(), Map.of()));
     }
 
     /**
@@ -721,10 +941,15 @@ public class StepEngine {
     public record AttemptDecision(StepAttempt attempt, SessionExceptions.Unprocessable refusal) {
 
         /**
-         * A decision that records an attempt.
+         * A decision that records an attempt, and carries the payload it stored.
+         *
+         * <p><strong>WHY THE PAYLOAD TRAVELS WITH THE DECISION.</strong> The response's
+         * OCR fields are read out of the stored payload, and the payload is written
+         * INSIDE the scope. So the scope must hand it back out — the response is
+         * completed after the commit, and by then the scope's transaction is closed.
          */
-        public static AttemptDecision attempted(StepAttempt attempt) {
-            return new AttemptDecision(attempt, null);
+        public static AttemptDecision attempted(StepAttempt attempt, String resultJson) {
+            return new AttemptDecision(attempt.withResultJson(resultJson), null);
         }
 
         /**
@@ -745,6 +970,10 @@ public class StepEngine {
      * @param reasonCode    the reason code, or null on success
      * @param providerName  which provider produced it
      * @param modelVersion  which model version of that provider
+     * @param passed        whether the step passed
+     * @param nextStep      the next step the customer can attempt, or null
+     * @param completedSteps the steps the customer has completed
+     * @param ocrFields     the fields the OCR read, when the step was a document step
      */
     public record StepAttempt(
             StepType stepType,
@@ -753,40 +982,143 @@ public class StepEngine {
             int maxAttempts,
             String reasonCode,
             String providerName,
-            String modelVersion) {
+            String modelVersion,
+            boolean passed,
+            StepView nextStep,
+            List<StepView> completedSteps,
+            List<OcrField> ocrFields,
+            @com.fasterxml.jackson.annotation.JsonIgnore String resultJson) {
+
+        public StepAttempt {
+            completedSteps = completedSteps == null ? List.of() : List.copyOf(completedSteps);
+            ocrFields = ocrFields == null ? List.of() : List.copyOf(ocrFields);
+            resultJson = resultJson == null ? "" : resultJson;
+        }
+
+        /**
+         * The attempt, with the payload it stored.
+         *
+         * @param resultJson the stored result payload
+         * @return a copy carrying the payload
+         */
+        public StepAttempt withResultJson(String resultJson) {
+            return new StepAttempt(stepType, status, attempts, maxAttempts, reasonCode,
+                    providerName, modelVersion, passed, nextStep, completedSteps, ocrFields,
+                    resultJson);
+        }
     }
 
     /**
-     * The session's progress.
+     * One field the OCR read.
      *
-     * @param sessionId the session
-     * @param enabled   the enabled steps, in their pinned order
-     * @param completed the completed steps
-     * @param next      the next step the customer can attempt, or null
+     * <p><strong>THE FIELD IS THE PLATFORM'S, NOT THE PROVIDER'S.</strong> The provider
+     * reads a document and produces whatever shape its own model produces; the customer's
+     * review screen shows a fixed list of fields the bank cares about. So the field names
+     * are the platform's, and a provider that reads a field the platform does not know
+     * about is carried in the result payload without being shown to the customer.
+     *
+     * @param field      the field's name
+     * @param value      what the OCR read
+     * @param confidence the OCR's confidence, 0 to 1
+     * @param critical   whether the field is critical — a correction to it raises the risk
+     */
+    public record OcrField(
+            String field,
+            String value,
+            double confidence,
+            boolean critical) {
+    }
+
+    /**
+     * The session's progress, as the customer sees it.
+     *
+     * <p><strong>THE FIELD NAMES ARE THE CLIENT'S, AND THAT IS THE POINT.</strong> This
+     * record is the wire contract for {@code GET /verify/v1/session}. The client reads
+     * {@code enabledSteps}, {@code completedSteps}, {@code nextStep}, {@code status} and
+     * {@code progress} — so those are the names here. A server that calls a field
+     * {@code enabled} when the client calls it {@code enabledSteps} does not "work
+     * differently", it produces a client that renders an empty journey: every field is
+     * {@code undefined}, and the customer sees a blank screen with no error anywhere.
+     *
+     * <p><strong>WHY THE SESSION'S OWN FACTS ARE IN HERE AND NOT IN A SEPARATE CALL.</strong>
+     * The customer's reference, the journey's status and the expiry are facts the client
+     * needs ONCE, to render the shell around the journey. A second endpoint would mean the
+     * client makes two requests and renders the screen only when both land — and the two
+     * could disagree, because the journey might have advanced between them.
+     *
+     * @param sessionId         the session
+     * @param customerReference the bank's identifier for the customer
+     * @param status            the journey's status
+     * @param enabledSteps      the enabled steps, in their pinned order
+     * @param completedSteps    the steps the customer has completed
+     * @param nextStep          the next step the customer can attempt, or null
+     * @param progress          how far through the journey the customer is
+     * @param expiresAt         when the session expires
+     * @param failedAtStep      the step the journey failed on, or null
      */
     public record SessionProgress(
             UUID sessionId,
-            List<StepView> enabled,
-            List<StepView> completed,
-            StepView next) {
+            String customerReference,
+            String status,
+            List<StepView> enabledSteps,
+            List<StepView> completedSteps,
+            StepView nextStep,
+            Progress progress,
+            Instant expiresAt,
+            String failedAtStep) {
+    }
+
+    /**
+     * How far through the journey the customer is.
+     *
+     * <p><strong>THE TOTAL IS THE ENABLED COUNT, NOT THE COMPLETED COUNT.</strong> The
+     * client draws a step tracker, and a tracker needs both ends: how many are done and
+     * how many there are. Sending the completed count alone would make a tracker that
+     * always reads "1 of 1" the moment a customer finishes the first step.
+     *
+     * @param completed how many steps are done
+     * @param total     how many steps are in the journey
+     */
+    public record Progress(int completed, int total) {
     }
 
     /**
      * One step, as the customer sees it.
      *
-     * @param stepType  which step
-     * @param position  its position in the pinned order
-     * @param required  whether the journey cannot complete without it
-     * @param status    its status
-     * @param attempts  how many times it has been attempted
-     * @param dependsOn the steps that must pass first
+     * <p><strong>THE FIELD NAMES ARE THE CLIENT'S, FOR THE SAME REASON AS ABOVE.</strong>
+     * The client reads {@code type}, {@code index}, {@code completed} and
+     * {@code prerequisites}; it does not read {@code stepType}, {@code position},
+     * {@code status} or {@code dependsOn}. The wire names are the client's, and the
+     * engine's own vocabulary stays inside the engine.
+     *
+     * <p><strong>WHY THE STATUS BECOMES A BOOLEAN.</strong> The client asks one question
+     * about a step in the step list: "is this done?". The five statuses answer it with
+     * three different ways of saying yes ({@code SUCCESS}, {@code SKIPPED},
+     * {@code NOT_APPLICABLE}) and two ways of saying no. The client does not need the
+     * distinction — a skipped step is done, and the customer must not be asked to do it
+     * again — so the wire carries the derived boolean and the full status stays on the
+     * server, where the review record needs it.
+     *
+     * @param type          which step
+     * @param index         its position in the pinned order
+     * @param required      whether the journey cannot complete without it
+     * @param completed     whether the customer has finished it
+     * @param attempts      how many times it has been attempted
+     * @param prerequisites the steps that must pass first
+     * @param config        the step's configuration — what the UI needs to render it
      */
     public record StepView(
-            StepType stepType,
-            int position,
+            StepType type,
+            int index,
             boolean required,
-            StepStatus status,
+            boolean completed,
             int attempts,
-            List<StepType> dependsOn) {
+            List<StepType> prerequisites,
+            Map<String, Object> config) {
+
+        public StepView {
+            prerequisites = prerequisites == null ? List.of() : List.copyOf(prerequisites);
+            config = config == null ? Map.of() : Map.copyOf(config);
+        }
     }
 }

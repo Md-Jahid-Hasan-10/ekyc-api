@@ -74,6 +74,47 @@ public class AuthService {
             """;
 
     /**
+     * The login lookup, by email alone — the tenant is RESOLVED, not supplied.
+     *
+     * <p>A call to the SECURITY DEFINER function. The function returns at most TWO rows: one
+     * means the email resolved to exactly one live tenant's user, two means the email is
+     * AMBIGUOUS and the login must be refused.
+     *
+     * <p>See {@code auth/V9__resolve_login_by_email.sql} for why this is safe and why the
+     * refusal carries the generic error.
+     *
+     * <p><strong>WHY THE ARGUMENT IS CAST TO {@code citext} HERE AND NOT LEFT TO THE
+     * DRIVER.</strong> The function's parameter is {@code citext}, because a {@code text}
+     * parameter would make the comparison case-SENSITIVE (Postgres's {@code citext}
+     * operator only folds case when both sides are {@code citext}). The JDBC driver sends a
+     * {@code String} as {@code varchar}, and an unqualified {@code ?} in a function call
+     * leaves Postgres to infer the parameter's type — an inference that depends on the
+     * function's signature and on whether the driver sent the value as an untyped literal.
+     * Making the cast explicit removes the inference entirely: the value is a
+     * {@code citext} at the call boundary, so the comparison folds case on both sides.
+     *
+     * <p>This is not cosmetic. Without the cast, a user who typed
+     * {@code Alice@Example.com} against a row stored as {@code alice@example.com} would be
+     * refused a login they had every right to, and the symptom would look exactly like a
+     * wrong password.
+     */
+    private static final String LOGIN_LOOKUP_BY_EMAIL_SQL = """
+            SELECT id, client_id, email, password_hash, must_change_password,
+                   status, failed_login_count, locked_until, token_version
+            FROM auth.resolve_login_by_email(?::public.citext)
+            """;
+
+    /**
+     * The platform-admin discovery lookup.
+     *
+     * <p>A call to the SECURITY DEFINER function. It returns IDS, never rows — the same
+     * discipline the worker's discovery functions use. The caller tests membership.
+     */
+    private static final String PLATFORM_ADMIN_IDS_SQL = """
+            SELECT user_id FROM auth.resolve_platform_admin_ids()
+            """;
+
+    /**
      * The refresh-token lookup, by the token's hash.
      *
      * <p>A call to the SECURITY DEFINER function. See the class javadoc for why this
@@ -142,7 +183,7 @@ public class AuthService {
     public LoginResponse login(LoginRequest request) {
         Instant now = Instant.now();
 
-        Optional<User> found = readUserForLogin(request.clientId(), request.email());
+        Optional<User> found = resolveUserForLogin(request);
 
         if (found.isEmpty()) {
             // The password service verifies against a DUMMY hash when the stored hash is
@@ -219,6 +260,47 @@ public class AuthService {
             return new LoginResponse(accessToken, refreshToken, user.mustChangePassword(),
                     jwtService.accessTokenTtlSeconds(), roles);
         });
+    }
+
+    /**
+     * Resolves the user a login request is for.
+     *
+     * <p><strong>TWO PATHS, ONE OUTCOME.</strong> When the request names a tenant, the
+     * exact-tenant lookup runs — the path V7 built. When it does not, the email is resolved
+     * against the live tenants.
+     *
+     * <p><strong>THE AMBIGUOUS CASE IS REFUSED, NOT RESOLVED.</strong> The email lookup
+     * returns at most two rows. Two rows means the address exists at more than one live
+     * tenant, and the platform does not know which one the caller meant. Picking one would
+     * be a cross-tenant authentication bug: alice at bank A would authenticate as alice at
+     * bank B, and the session would carry the wrong tenant.
+     *
+     * <p>So the login fails — with the SAME generic error as an unknown address and a
+     * wrong password. The distinction is in the log, never in the response: a message
+     * saying "this email exists at several banks" would tell an attacker that the address
+     * is real, which the generic error does not.
+     *
+     * @param request the login request
+     * @return the user, or empty when the address is unknown or ambiguous
+     */
+    private Optional<User> resolveUserForLogin(LoginRequest request) {
+        if (request.clientId() != null) {
+            return readUserForLogin(request.clientId(), request.email());
+        }
+
+        List<User> rows = readUsersForLoginByEmail(request.email());
+
+        if (rows.isEmpty()) {
+            return Optional.empty();
+        }
+
+        if (rows.size() > 1) {
+            // The log says WHICH check failed. The caller does not.
+            log.warn("Login refused: the address exists at more than one live tenant");
+            return Optional.empty();
+        }
+
+        return Optional.of(rows.get(0));
     }
 
     // -------------------------------------------------------------------------
@@ -522,6 +604,66 @@ public class AuthService {
                 clientId, email);
 
         return rows.isEmpty() ? Optional.empty() : Optional.of(rows.get(0));
+    }
+
+    /**
+     * Reads the users an email address resolves to, across the live tenants.
+     *
+     * <p><strong>ZERO, ONE, OR TWO ROWS — NEVER MORE.</strong> The function limits itself to
+     * two, because two is enough to detect the ambiguous case and anything more would be
+     * a wider blast radius than the check needs. The caller treats a second row as "the
+     * email is ambiguous" and refuses the login.
+     *
+     * <p>The rows this returns are already filtered to {@code status = 'ACTIVE'} and to
+     * tenants that still exist, by the function itself.
+     *
+     * @param email the address
+     * @return the users the address resolves to — empty, one, or two
+     */
+    private List<User> readUsersForLoginByEmail(String email) {
+        return authJdbcTemplate.query(LOGIN_LOOKUP_BY_EMAIL_SQL,
+                (resultSet, rowNum) -> new User(
+                        resultSet.getObject("id", UUID.class),
+                        resultSet.getObject("client_id", UUID.class),
+                        resultSet.getString("email"),
+                        resultSet.getString("password_hash"),
+                        resultSet.getBoolean("must_change_password"),
+                        resultSet.getString("status"),
+                        resultSet.getInt("failed_login_count"),
+                        toInstant(resultSet.getTimestamp("locked_until")),
+                        resultSet.getInt("token_version"),
+                        null),
+                email);
+    }
+
+    /**
+     * Whether a user holds the PLATFORM_ADMIN role.
+     *
+     * <p><strong>THE CHECK IS CROSS-TENANT, AND THE READ IS A DISCOVERY FUNCTION.</strong> A
+     * platform admin manages every tenant, so the check cannot be tenant-scoped — and
+     * {@code auth.user_roles} carries FORCE ROW LEVEL SECURITY, so a cross-tenant read
+     * returns nothing, silently.
+     *
+     * <p>So the read goes through {@code auth.resolve_platform_admin_ids()}, which returns
+     * IDS and never rows — the same discipline the worker's discovery functions use. The
+     * question is binary: is the caller's id in that set?
+     *
+     * <p><strong>WHY THIS IS NOT THE TOKEN'S ROLES.</strong> The access token carries the
+     * user's roles, but a token's roles are a snapshot from the moment it was issued, and a
+     * role can be revoked after that. This check reads the STORED rows.
+     *
+     * @param userId the user
+     * @return true if the user is an active platform admin
+     */
+    public boolean isPlatformAdmin(UUID userId) {
+        if (userId == null) {
+            return false;
+        }
+
+        List<UUID> ids = authJdbcTemplate.query(PLATFORM_ADMIN_IDS_SQL,
+                (resultSet, rowNum) -> resultSet.getObject("user_id", UUID.class));
+
+        return ids.contains(userId);
     }
 
     /**

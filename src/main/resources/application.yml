@@ -519,7 +519,11 @@ ekyc:
     # The prod profile uses a BARE `${EKYC_WEB_BASE_URL}` with no default, so a
     # production deploy that forgot to set it fails the startup validator rather than
     # sending real customers to localhost.
-    web-base-url: ${EKYC_WEB_BASE_URL:http://localhost:3000}
+    #
+    # THE DEFAULT IS 5173 — THE WEB APP'S PORT. It was 3000, which is GRAFANA's port
+    # in this stack, so the handoff URL the bank received pointed at a Grafana
+    # dashboard instead of the customer journey.
+    web-base-url: ${EKYC_WEB_BASE_URL:http://localhost:5173}
 
   # ---------------------------------------------------------------------------
   # The OTP step — task 8.3.

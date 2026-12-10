@@ -53,8 +53,15 @@ public class SessionProperties {
      * <p>In the {@code prod} profile this is a bare {@code ${EKYC_WEB_BASE_URL}} with no
      * default, so a production deploy that forgot to set it fails the startup validator
      * rather than sending real customers to localhost.
+     *
+     * <p><strong>THE DEFAULT IS THE WEB APP'S PORT, AND IT WAS NOT ALWAYS.</strong> The
+     * default was {@code http://localhost:3000}, which is GRAFANA's port in this stack —
+     * the web app is on 5173. So a deploy that relied on the default handed the bank a
+     * handoff URL pointing at a Grafana dashboard, and the customer clicked it and landed
+     * somewhere that had nothing to do with eKYC. Nothing noticed, because the journey
+     * scripts read the handoff CODE out of the response and never opened the URL.
      */
-    private String webBaseUrl = "http://localhost:3000";
+    private String webBaseUrl = "http://localhost:5173";
 
     public Duration getSessionTtl() {
         return sessionTtl;

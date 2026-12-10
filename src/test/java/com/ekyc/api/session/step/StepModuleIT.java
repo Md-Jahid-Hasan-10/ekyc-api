@@ -465,7 +465,7 @@ class StepModuleIT {
         // would have said LIVENESS is next — and then the attempt at LIVENESS would have
         // been refused, because the gate uses the registry. The platform would have told
         // the customer to do something and then refused to let them do it.
-        assertThat(progress.next().stepType()).isEqualTo(StepType.LIVENESS);
+        assertThat(progress.nextStep().type()).isEqualTo(StepType.LIVENESS);
 
         // And the gate agrees: LIVENESS passes the registry's rule (it needs PHONE_OTP,
         // which has passed).
@@ -544,7 +544,7 @@ class StepModuleIT {
 
         // The DISABLED step is not in the enabled list. A customer must never be told to
         // do a step the bank switched off.
-        assertThat(progress.enabled()).extracting(StepEngine.StepView::stepType)
+        assertThat(progress.enabledSteps()).extracting(StepEngine.StepView::type)
                 .containsExactly(StepType.PHONE_OTP, StepType.ID_VERIFICATION);
     }
 
@@ -560,8 +560,8 @@ class StepModuleIT {
 
         StepEngine.SessionProgress progress = stepEngine.progress(tenant, sessionId);
 
-        assertThat(progress.next()).isNotNull();
-        assertThat(progress.next().stepType()).isEqualTo(StepType.PHONE_OTP);
+        assertThat(progress.nextStep()).isNotNull();
+        assertThat(progress.nextStep().type()).isEqualTo(StepType.PHONE_OTP);
     }
 
     @Test
@@ -580,8 +580,8 @@ class StepModuleIT {
         // LIVENESS is at position 2 and ID_VERIFICATION at position 1, and BOTH are now
         // available. The next step is the first one in the PINNED ORDER that the customer
         // can actually do — which is ID_VERIFICATION, not LIVENESS.
-        assertThat(progress.next().stepType()).isEqualTo(StepType.ID_VERIFICATION);
-        assertThat(progress.completed()).extracting(StepEngine.StepView::stepType)
+        assertThat(progress.nextStep().type()).isEqualTo(StepType.ID_VERIFICATION);
+        assertThat(progress.completedSteps()).extracting(StepEngine.StepView::type)
                 .containsExactly(StepType.PHONE_OTP);
     }
 
@@ -600,7 +600,7 @@ class StepModuleIT {
 
         // FACE_MATCH is the only other step, and it is blocked. There is no next step —
         // and "none" is an answer, not a defect.
-        assertThat(progress.next()).isNull();
+        assertThat(progress.nextStep()).isNull();
     }
 
     @Test
@@ -615,9 +615,9 @@ class StepModuleIT {
         // than an error, which is the fail-closed shape.
         StepEngine.SessionProgress progress = stepEngine.progress(tenantB, sessionA);
 
-        assertThat(progress.enabled()).isEmpty();
-        assertThat(progress.completed()).isEmpty();
-        assertThat(progress.next()).isNull();
+        assertThat(progress.enabledSteps()).isEmpty();
+        assertThat(progress.completedSteps()).isEmpty();
+        assertThat(progress.nextStep()).isNull();
     }
 
     // -------------------------------------------------------------------------

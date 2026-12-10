@@ -2,38 +2,49 @@ package com.ekyc.api.auth.model;
 
 import jakarta.validation.constraints.Email;
 import jakarta.validation.constraints.NotBlank;
-import jakarta.validation.constraints.NotNull;
 import java.util.UUID;
 
 /**
  * The login request.
  *
- * <p><strong>WHY THE TENANT IS IN THE REQUEST AND NOT DERIVED FROM THE EMAIL.</strong>
+ * <p><strong>THE TENANT IS RESOLVED FROM THE EMAIL, NOT SUPPLIED — BUT IT MAY STILL BE
+ * SUPPLIED.</strong>
  *
- * <p>{@code auth.users} is {@code UNIQUE (client_id, email)} — NOT {@code UNIQUE (email)}. The
- * same address may exist at two different tenants, and both users are real. So "log in as
- * alice@example.com" is not a complete request.
+ * <p>{@code clientId} is optional. When it is present the request takes the exact-tenant
+ * path ({@code auth.resolve_login_user(clientId, email)}), which is what V7 built and what
+ * the platform's own integration tests use. When it is absent the tenant is resolved from
+ * the email address by {@code auth.resolve_login_by_email}.
  *
- * <p>The two ways to fill the gap are both wrong:
+ * <p><strong>WHY THE EMAIL-ONLY PATH IS SAFE.</strong> {@code auth.users} is {@code UNIQUE
+ * (client_id, email)} — NOT {@code UNIQUE (email)} — so in principle the same address may
+ * exist at two tenants. The operational rule is that one email belongs to one bank: a
+ * branch transfer is handled by that bank's admin (a branch is not a tenant, so the staff
+ * row's {@code client_id} does not change), and a leaver is removed from the staff list by
+ * the admin, which sets {@code status = 'DEACTIVATED'}.
+ *
+ * <p>So the uniqueness of an email across tenants is an operational invariant the platform
+ * ENFORCES rather than an accident. The resolution honours it in three ways:
  *
  * <ul>
- *   <li><strong>Search every tenant for the email.</strong> That is a cross-tenant
- *       authentication bug: alice at bank A authenticates as alice at bank B, and the
- *       session carries the wrong tenant. The RLS boundary is not a filter on the login
- *       path — the login path is what ESTABLISHES the tenant.</li>
- *   <li><strong>Take the first match.</strong> The same bug, non-deterministically.</li>
+ *   <li>the lookup joins {@code client.clients}, so a user whose tenant no longer exists is
+ *       not resolvable at all;</li>
+ *   <li>the lookup filters {@code status = 'ACTIVE'}, so a deactivated user is not
+ *       resolvable;</li>
+ *   <li>the lookup returns at most TWO rows, and two rows means the email is ambiguous —
+ *       in which case the login is REFUSED with the same generic invalid-credentials error
+ *       as an unknown address, because a message saying "this email exists at several
+ *       banks" would be an enumeration oracle.</li>
  * </ul>
  *
- * <p>So the tenant is a <strong>credential input</strong>: the caller states which tenant it
- * is signing in to, and the platform finds that user at that tenant and nowhere else. The
- * lookup function takes both arguments for exactly this reason.
+ * <p>The refusal is the safety net that turns a violated operational rule into a failed
+ * login rather than a wrong-tenant login.
  *
- * @param clientId the tenant being signed in to
+ * @param clientId the tenant being signed in to, or null to resolve it from the email
  * @param email    the login address
  * @param password the password as presented
  */
 public record LoginRequest(
-        @NotNull UUID clientId,
+        UUID clientId,
         @NotBlank @Email String email,
         @NotBlank String password) {
 }

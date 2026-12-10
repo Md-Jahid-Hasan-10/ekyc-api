@@ -677,8 +677,67 @@ public class ConfigVersionService {
                     module.required(),
                     module.position() == null ? 0 : module.position(),
                     toJson(module.dependsOn().stream().map(Enum::name).toList()),
-                    module.failurePolicy());
+                    platformFailurePolicy(module));
         }
+    }
+
+    /**
+     * The failure policy, in the PLATFORM's vocabulary.
+     *
+     * <p><strong>WHY THIS TRANSLATION EXISTS.</strong> There are two vocabularies for the
+     * same decision, and they do not share a single name. The contract's
+     * {@code FailurePolicy} says what the CUSTOMER may do — {@code RETRY}, {@code ABANDON},
+     * {@code SKIP}. The column's check constraint says what the PLATFORM does with the step —
+     * {@code HALT}, {@code CONTINUE}, {@code MANUAL_REVIEW}. A column that "decides nothing
+     * while looking like a decision" is what the constraint is there to prevent, so the two
+     * must be translated rather than copied.
+     *
+     * <p><strong>THE MAPPING IS NOT A SYNONYM LIST — IT IS A LOSSY ONE, AND THAT IS
+     * DELIBERATE.</strong> The three contract policies map onto three platform outcomes:
+     *
+     * <ul>
+     *   <li>{@code RETRY} → {@code HALT}. The customer tries again; until they succeed or
+     *       exhaust their attempts, the flow stops here.</li>
+     *   <li>{@code ABANDON} → {@code HALT}. The journey cannot continue on this path — the
+     *       session ends rather than skipping forward.</li>
+     *   <li>{@code SKIP} → {@code CONTINUE}. The step does not block the flow; it is treated
+     *       as not completed.</li>
+     * </ul>
+     *
+     * <p>{@code MANUAL_REVIEW} has NO contract counterpart, because it is a platform
+     * decision — a step whose failure goes to a maker rather than stopping the customer.
+     * It cannot be produced by this translation; it is set by the platform's own tooling.
+     *
+     * <p><strong>WHY AN UNRECOGNISED POLICY BECOMES NULL AND NOT AN ERROR.</strong> The
+     * policy on the wire is a free-form string, so a configuration from a later release can
+     * carry a policy this version has never heard of. The contract's own lookup returns
+     * null for such a policy rather than throwing, because a lookup that threw would turn
+     * "a policy I do not recognise" into a crash in the middle of publishing. And null in
+     * the column means "use the platform default", which is a safe reading: the platform
+     * decides what an unknown policy means, and the default is the conservative one.
+     *
+     * <p><strong>WHY A NULL STAYS NULL.</strong> A null policy means "use the platform
+     * default", which the column's own comment explains is DERIVED from {@code required}:
+     * {@code HALT} for a required step and {@code CONTINUE} for an optional one. Storing
+     * the derived value instead would let the column and the flag disagree — a row saying
+     * {@code required=true} and {@code failure_policy='CONTINUE'} would be a customer whose
+     * identity check could be skipped by a failing step, and nothing in the schema would
+     * object. So the null is written as a null.
+     *
+     * @param module the module
+     * @return the platform's vocabulary, or null for the platform default
+     */
+    private static String platformFailurePolicy(ModuleConfig module) {
+        com.ekyc.contracts.config.ModuleConfig.FailurePolicy policy =
+                module.failurePolicyOrNull();
+        if (policy == null) {
+            return null;
+        }
+        return switch (policy) {
+            case RETRY -> "HALT";
+            case ABANDON -> "HALT";
+            case SKIP -> "CONTINUE";
+        };
     }
 
     /**

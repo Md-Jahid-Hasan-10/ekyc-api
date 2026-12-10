@@ -1,0 +1,274 @@
+package com.ekyc.api.client;
+
+import com.ekyc.api.auth.model.InvitationResponse;
+import com.ekyc.api.auth.model.UserRole;
+import com.ekyc.api.client.model.Client;
+import com.ekyc.api.common.CorrelationIdHolder;
+import com.ekyc.api.common.TenantContextInterceptor.TenantIdentity;
+import com.ekyc.contracts.api.ApiResponse;
+import com.ekyc.contracts.envelope.Environment;
+import jakarta.validation.Valid;
+import jakarta.validation.constraints.Email;
+import jakarta.validation.constraints.NotBlank;
+import jakarta.validation.constraints.NotNull;
+import java.util.List;
+import java.util.UUID;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.http.ResponseEntity;
+import org.springframework.security.core.Authentication;
+import org.springframework.security.core.context.SecurityContextHolder;
+import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.web.bind.annotation.PathVariable;
+import org.springframework.web.bind.annotation.PostMapping;
+import org.springframework.web.bind.annotation.RequestBody;
+import org.springframework.web.bind.annotation.RequestMapping;
+import org.springframework.web.bind.annotation.RestController;
+
+/**
+ * The PLATFORM ADMIN's endpoints — the tenants, and their staff.
+ *
+ * <p><strong>THE ROUTE IS THE DASHBOARD ROUTE, SO NO SECURITY CONFIGURATION CHANGES.</strong>
+ * {@code JwtAuthenticationFilter} protects every path under {@code /dashboard/v1/} with the
+ * staff JWT, and the filter checks that prefix itself — so a new controller under it is
+ * protected by being there, with no list to update and no way for the new path to be
+ * forgotten.
+ *
+ * <p><strong>AND THE ROLE CHECK IS IN THE CONTROLLER, NOT IN THE FILTER.</strong> The filter
+ * answers "is this a signed-in staff user". The tier is a second question — "is this user a
+ * PLATFORM_ADMIN" — and the answer is a cross-tenant read of the stored role rows, which
+ * the filter has no business doing. See {@link PlatformClientService#requirePlatformAdmin}.
+ *
+ * <p><strong>THE ACTOR IS READ FROM THE AUTHENTICATION, NEVER FROM THE REQUEST BODY.</strong>
+ * The same rule as the client module: a caller that could name its own actor could
+ * attribute a change to somebody else, and the trail would be worth nothing.
+ */
+@RestController
+@RequestMapping
+public class PlatformClientController {
+
+    private static final Logger log = LoggerFactory.getLogger(PlatformClientController.class);
+
+    private final PlatformClientService platformClientService;
+
+    public PlatformClientController(PlatformClientService platformClientService) {
+        this.platformClientService = platformClientService;
+    }
+
+    // -------------------------------------------------------------------------
+    //  The platform tier — /dashboard/v1/platform/**
+    // -------------------------------------------------------------------------
+
+    /**
+     * Lists every tenant.
+     *
+     * @return the tenants
+     */
+    @GetMapping("/dashboard/v1/platform/tenants")
+    public ResponseEntity<ApiResponse<List<Client>>> listTenants() {
+        platformClientService.requirePlatformAdmin(currentUserId());
+
+        return ResponseEntity.ok(
+                ApiResponse.success(platformClientService.listTenants(),
+                        CorrelationIdHolder.getOrCreate()));
+    }
+
+    /**
+     * Creates a tenant and invites its first administrator.
+     *
+     * <p><strong>THE INVITATION TOKEN IS IN THE RESPONSE, ONCE.</strong> There is no mail
+     * provider yet, so the platform admin hands it over personally. Only its hash is
+     * stored, so it cannot be shown again.
+     *
+     * @param request the tenant to create
+     * @return the new tenant and the invitation token
+     */
+    @PostMapping("/dashboard/v1/platform/tenants")
+    public ResponseEntity<ApiResponse<PlatformClientService.CreatedTenant>> createTenant(
+            @Valid @RequestBody CreateTenantRequest request) {
+
+        UUID userId = currentUserId();
+        platformClientService.requirePlatformAdmin(userId);
+
+        PlatformClientService.CreatedTenant created = platformClientService.createTenant(
+                request.name(),
+                request.environment(),
+                request.contactEmail(),
+                request.adminEmail(),
+                userId);
+
+        return ResponseEntity.ok(
+                ApiResponse.success(created, CorrelationIdHolder.getOrCreate()));
+    }
+
+    /**
+     * Lists a tenant's staff.
+     *
+     * @param clientId the tenant
+     * @return the tenant's staff
+     */
+    @GetMapping("/dashboard/v1/platform/tenants/{clientId}/staff")
+    public ResponseEntity<ApiResponse<List<PlatformClientService.StaffMember>>> listTenantStaff(
+            @PathVariable UUID clientId) {
+
+        platformClientService.requirePlatformAdmin(currentUserId());
+
+        return ResponseEntity.ok(
+                ApiResponse.success(platformClientService.listStaff(clientId),
+                        CorrelationIdHolder.getOrCreate()));
+    }
+
+    // -------------------------------------------------------------------------
+    //  The tenant tier — /dashboard/v1/client/staff
+    //
+    //  A TENANT ADMIN manages their OWN bank's staff. The tenant comes from the JWT's
+    //  claim, never from the request — so a tenant admin cannot address another tenant's
+    //  staff by naming it in the path.
+    // -------------------------------------------------------------------------
+
+    /**
+     * Lists the calling tenant's staff.
+     *
+     * @return the staff
+     */
+    @GetMapping("/dashboard/v1/client/staff")
+    public ResponseEntity<ApiResponse<List<PlatformClientService.StaffMember>>> listStaff() {
+        return ResponseEntity.ok(
+                ApiResponse.success(platformClientService.listStaff(currentClientId()),
+                        CorrelationIdHolder.getOrCreate()));
+    }
+
+    /**
+     * Removes a leaver from the calling tenant's staff list.
+     *
+     * <p><strong>THE TOKEN VERSION IS BUMPED, SO THE LEAVE IS EFFECTIVE IMMEDIATELY.</strong>
+     * Without the bump, the leaver's outstanding access token would keep working until it
+     * expired. See {@link PlatformClientService#deactivateStaff}.
+     *
+     * @param userId the user being deactivated
+     * @return an empty success
+     */
+    @PostMapping("/dashboard/v1/client/staff/{userId}/deactivate")
+    public ResponseEntity<ApiResponse<java.util.Map<String, Object>>> deactivateStaff(
+            @PathVariable UUID userId) {
+
+        platformClientService.deactivateStaff(currentClientId(), userId);
+
+        return ResponseEntity.ok(ApiResponse.empty(CorrelationIdHolder.getOrCreate()));
+    }
+
+    /**
+     * Invites a staff member to the calling tenant.
+     *
+     * <p><strong>THIS IS THE TENANT-SCOPED TWIN OF THE PLATFORM ADMIN'S FIRST-ADMIN
+     * INVITE.</strong> It exists here because the operational model is that a bank's own
+     * admin hires and fires its own staff: the platform admin onboards a bank, and the
+     * bank's admin runs it.
+     *
+     * <p><strong>ONLY AN ADMINISTRATIVE ROLE MAY INVITE.</strong> An invitation creates
+     * somebody who will be able to review cases, so the people who may issue one are the
+     * people who administer the tenant — not the people who work in it. A MAKER who could
+     * invite could create the second pair of eyes on a case and defeat the four-eyes rule
+     * by themselves.
+     *
+     * @param request the invitation
+     * @return the invitation, with its token
+     */
+    @PostMapping("/dashboard/v1/client/staff/invitations")
+    public ResponseEntity<ApiResponse<InvitationResponse>> inviteStaff(
+            @Valid @RequestBody InviteStaffRequest request) {
+
+        UUID userId = currentUserId();
+        UUID clientId = currentClientId();
+
+        platformClientService.requireTenantAdministrator(clientId, userId);
+
+        UserRole role = platformClientService.resolveRole(request.role());
+
+        String token = platformClientService.invite(clientId, request.email(), role, userId);
+
+        return ResponseEntity.ok(ApiResponse.success(
+                new InvitationResponse(request.email(), role.code(), token,
+                        java.time.Instant.now().plus(platformClientService.invitationTtl())),
+                CorrelationIdHolder.getOrCreate()));
+    }
+
+    // -------------------------------------------------------------------------
+    //  Helpers
+    // -------------------------------------------------------------------------
+
+    /**
+     * The signed-in user's identifier.
+     *
+     * @return the user's identifier
+     */
+    private UUID currentUserId() {
+        Authentication authentication =
+                SecurityContextHolder.getContext().getAuthentication();
+
+        if (authentication == null || !(authentication.getDetails() instanceof UUID userId)) {
+            // The JWT filter refuses a request with no valid staff token, so this can only
+            // be reached in a test that calls the controller directly. Failing loudly is
+            // right: a silent null would become a null user id in a SQL parameter.
+            throw new ClientExceptions.Unprocessable(
+                    "auth.invalid_credentials",
+                    "The credentials presented are not valid.",
+                    java.util.Map.of());
+        }
+
+        return userId;
+    }
+
+    /**
+     * The signed-in user's tenant.
+     *
+     * @return the tenant's identifier
+     */
+    private UUID currentClientId() {
+        Authentication authentication =
+                SecurityContextHolder.getContext().getAuthentication();
+
+        if (authentication == null
+                || !(authentication.getPrincipal() instanceof TenantIdentity identity)) {
+            throw new ClientExceptions.Unprocessable(
+                    "auth.invalid_credentials",
+                    "The credentials presented are not valid.",
+                    java.util.Map.of());
+        }
+
+        return identity.clientId();
+    }
+
+    // -------------------------------------------------------------------------
+    //  Requests
+    // -------------------------------------------------------------------------
+
+    /**
+     * The tenant-creation request.
+     *
+     * @param name         the bank's name
+     * @param environment  the environment the tenant lives in
+     * @param contactEmail the bank's contact address, or null
+     * @param adminEmail   the first TENANT_ADMIN's address
+     */
+    public record CreateTenantRequest(
+            @NotBlank String name,
+            @NotNull Environment environment,
+            @Email String contactEmail,
+            @NotBlank @Email String adminEmail) {
+    }
+
+    /**
+     * The staff-invitation request.
+     *
+     * <p><strong>THERE IS NO PASSWORD FIELD, AND THAT IS THE POINT.</strong> The invitation
+     * carries a token, and the invitee sets their own password when they accept it.
+     *
+     * @param email the address to invite
+     * @param role  the role the invitee will hold — MAKER or CHECKER
+     */
+    public record InviteStaffRequest(
+            @NotBlank @Email String email,
+            @NotBlank String role) {
+    }
+}

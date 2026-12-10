@@ -254,16 +254,16 @@ class StepScenariosIT {
 
         StepEngine.SessionProgress progress = stepEngine.progress(tenant, sessionId);
 
-        assertThat(progress.completed())
+        assertThat(progress.completedSteps())
                 .as("both attempted steps must be recorded as completed")
-                .extracting(StepEngine.StepView::stepType)
+                .extracting(StepEngine.StepView::type)
                 .containsExactly(StepType.PHONE_OTP, StepType.ID_VERIFICATION);
 
-        assertThat(progress.next())
+        assertThat(progress.nextStep())
                 .as("the next step must be LIVENESS — the one whose prerequisite has passed")
                 .isNotNull();
-        assertThat(progress.next().stepType()).isEqualTo(StepType.LIVENESS);
-        assertThat(progress.next().attempts())
+        assertThat(progress.nextStep().type()).isEqualTo(StepType.LIVENESS);
+        assertThat(progress.nextStep().attempts())
                 .as("the next step must not have been attempted — the refused FACE_MATCH "
                         + "attempt must not have counted against it")
                 .isZero();
@@ -317,8 +317,8 @@ class StepScenariosIT {
         //
         // PHONE_OTP has no prerequisites, and the engine's progress shows it PASSED — so
         // the prerequisite gate has nothing to object to. What refuses is the replay guard.
-        assertThat(stepEngine.progress(tenant, sessionId).completed())
-                .extracting(StepEngine.StepView::stepType)
+        assertThat(stepEngine.progress(tenant, sessionId).completedSteps())
+                .extracting(StepEngine.StepView::type)
                 .containsExactly(StepType.PHONE_OTP);
 
         assertThatThrownBy(() -> stepEngine.attempt(tenant, sessionId,
