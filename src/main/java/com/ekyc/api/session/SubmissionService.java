@@ -10,6 +10,7 @@ import com.ekyc.api.session.step.StepStatus;
 import com.ekyc.api.workflow.WorkflowService;
 import com.ekyc.contracts.domain.ReviewModel;
 import com.ekyc.contracts.domain.StepType;
+import com.fasterxml.jackson.databind.JsonNode;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
@@ -196,8 +197,7 @@ public class SubmissionService {
             if (!incomplete.isEmpty()) {
                 throw new SessionExceptions.Unprocessable(
                         SUBMISSION_INCOMPLETE,
-                        "This journey is not finished yet, so it cannot be submitted. "
-                                + "Complete the remaining step(s) first.",
+                        describeIncomplete(incomplete),
                         java.util.Map.of(
                                 "sessionId", sessionId.toString(),
                                 "incompleteSteps", incomplete));
@@ -210,10 +210,49 @@ public class SubmissionService {
                 }
             }
 
+            // THE BRANCH, THE ANSWERS AND THE NID RESULT ARE READ FROM THE STEP
+            // RESULTS, AND COPIED ONTO THE CASE.
+            //
+            // **WHY THEY ARE READ HERE AND NOT LATER.** The case is the BANK's record,
+            // and the reviewer who decides it reads the case. The facts live in
+            // `session.step_results.result`, and the record role holds NO privilege on
+            // that table — so a case that did not carry them would show a reviewer a
+            // list of step NAMES and nothing else, and the customer's answers — the
+            // whole point of the questionnaire — would never reach the person who has
+            // to act on them.
+            //
+            // **WHY THE BRANCH IS READ FROM THE STEP AND NOT STORED SEPARATELY.** The
+            // customer PICKED a branch; the step result is where that choice is. A
+            // separate `branch_code` on the session would be a second copy of a fact
+            // that already has one home, and two copies of a fact are two facts.
+            String branchCode = branchCodeFrom(sessionId);
+            String questionnaireAnswers = stepResultJson(sessionId, StepType.QUESTIONNAIRE);
+            String nidResult = stepResultJson(sessionId, StepType.NID_VERIFICATION);
+
+            // THE FIVE ACCOUNT-OPENING STEPS' ANSWERS, COPIED THE SAME WAY.
+            //
+            // Each is its own fact, read from its own step's result, and copied onto its
+            // own column on the case. A step the tenant disabled produced no result, so
+            // its column is NULL — which is honest: the bank did not ask, and did not
+            // receive, that answer.
+            String customerInformation = stepResultJson(sessionId, StepType.CUSTOMER_INFORMATION);
+            String accountType = stepResultJson(sessionId, StepType.ACCOUNT_TYPE);
+            String accountInformation = stepResultJson(sessionId, StepType.ACCOUNT_INFORMATION);
+            String nomineeInformation = stepResultJson(sessionId, StepType.NOMINEE_INFORMATION);
+            String serviceEnrollment = stepResultJson(sessionId, StepType.SERVICE_ENROLLMENT);
+
             return new SessionFacts(
                     state.get().status(),
                     state.get().customerReference(),
-                    List.copyOf(completedSteps));
+                    List.copyOf(completedSteps),
+                    branchCode,
+                    questionnaireAnswers,
+                    nidResult,
+                    customerInformation,
+                    accountType,
+                    accountInformation,
+                    nomineeInformation,
+                    serviceEnrollment);
         });
 
         // THE CASE IS CREATED, AND THE REVIEW MODEL IS COPIED ONTO IT.
@@ -231,7 +270,14 @@ public class SubmissionService {
                 reviewModel,
                 null,
                 null,
-                null);
+                facts.branchCode(),
+                facts.questionnaireAnswers(),
+                facts.nidResult(),
+                facts.customerInformation(),
+                facts.accountType(),
+                facts.accountInformation(),
+                facts.nomineeInformation(),
+                facts.serviceEnrollment());
 
         WorkflowService.SubmissionResult result = workflowService.submit(clientId, sessionId,
                 submission);
@@ -295,6 +341,118 @@ public class SubmissionService {
                 sessionId,
                 result.application().id(),
                 result.application().status().value());
+    }
+
+    /**
+     * The branch the customer chose, read from the BRANCH_DETAILS step's result.
+     *
+     * <p><strong>THE STEP RESULT IS THE ONE HOME OF THE FACT.</strong> The customer
+     * picked a branch; the step's result payload holds what they picked. The payload's
+     * shape is the platform's own — the branch under {@code branchId}, or under
+     * {@code branchCode}, or under {@code branch} — and all three are read, because
+     * which one a payload uses is a property of the tenant's client and not of the
+     * platform.
+     *
+     * <p><strong>A STEP THAT DID NOT COMPLETE, OR A PAYLOAD THAT CARRIES NO BRANCH,
+     * YIELDS NULL.</strong> A case with no branch is a case the reviewer sees with no
+     * branch, which is honest; a case with an INVENTED branch is not.
+     *
+     * @param sessionId the session
+     * @return the branch code, or null
+     */
+    private String branchCodeFrom(UUID sessionId) {
+        Optional<SessionStepRepository.SavedResult> saved =
+                stepRepository.latestSuccessfulResult(sessionId, StepType.BRANCH_DETAILS);
+        if (saved.isEmpty()) {
+            return null;
+        }
+        return branchFromPayload(saved.get().result());
+    }
+
+    /**
+     * The branch named by a step result payload, or null.
+     *
+     * @param resultJson the payload, as JSON
+     * @return the branch code, or null
+     */
+    private String branchFromPayload(String resultJson) {
+        if (resultJson == null || resultJson.isBlank()) {
+            return null;
+        }
+        try {
+            com.fasterxml.jackson.databind.JsonNode node =
+                    new com.fasterxml.jackson.databind.ObjectMapper().readTree(resultJson);
+            if (node.isMissingNode() || node.isNull() || !node.isObject()) {
+                return null;
+            }
+            for (String key : new String[] {"branchId", "branchCode", "branch"}) {
+                JsonNode value = node.get(key);
+                if (value != null && value.isTextual() && !value.asText().isBlank()) {
+                    return value.asText();
+                }
+            }
+            return null;
+        } catch (com.fasterxml.jackson.core.JsonProcessingException malformed) {
+            log.warn("The BRANCH_DETAILS step's saved result could not be read, so the case "
+                    + "carries no branch.");
+            return null;
+        }
+    }
+
+    /**
+     * A step's latest successful result payload, as JSON, or null.
+     *
+     * <p><strong>A MALFORMED PAYLOAD IS NO PAYLOAD, NOT AN ERROR.</strong> The payload was
+     * written by this platform, but a row that cannot be read must not take a customer's
+     * submission down — the customer would lose their journey because a reviewer would
+     * not see their answers.
+     *
+     * @param sessionId the session
+     * @param stepType  which step
+     * @return the payload, as JSON, or null
+     */
+    private String stepResultJson(UUID sessionId, StepType stepType) {
+        Optional<SessionStepRepository.SavedResult> saved =
+                stepRepository.latestSuccessfulResult(sessionId, stepType);
+        if (saved.isEmpty() || saved.get().result() == null
+                || saved.get().result().isBlank()) {
+            return null;
+        }
+        return saved.get().result();
+    }
+
+    /**
+     * The message a customer is shown when the journey is not finished.
+     *
+     * <p><strong>THE MESSAGE NAMES THE STEPS, AND NOT JUST THE COUNT.</strong> A
+     * customer who has finished three of four steps and is told "this journey is not
+     * finished yet" has to guess which step is left. A customer told "the QUESTIONNAIRE
+     * step is still to be completed" knows exactly what to do next, and the client can
+     * also use the code's parameters to send the customer straight to it.
+     *
+     * <p><strong>THE ORDER IS THE JOURNEY'S ORDER.</strong> The list is built by walking
+     * the session's steps in position order, so the step named first is the first one
+     * the customer should go back to — not an arbitrary one.
+     *
+     * @param incomplete the step types that are not complete, in journey order
+     * @return the message
+     */
+    private String describeIncomplete(List<String> incomplete) {
+        if (incomplete.size() == 1) {
+            return "This journey is not finished yet, so it cannot be submitted. "
+                    + "The " + incomplete.get(0) + " step is still to be completed.";
+        }
+
+        StringBuilder rendered = new StringBuilder(
+                "This journey is not finished yet, so it cannot be submitted. "
+                        + "These steps are still to be completed: ");
+        for (int i = 0; i < incomplete.size(); i++) {
+            if (i > 0) {
+                rendered.append(", ");
+            }
+            rendered.append(incomplete.get(i));
+        }
+        return rendered.append('.').toString();
     }
 
     /**
@@ -382,10 +540,26 @@ public class SubmissionService {
      * @param status            the session's status
      * @param customerReference the bank's identifier for the customer
      * @param completedSteps    the steps that passed
+     * @param branchCode        the branch the customer chose, or null
+     * @param questionnaireAnswers the customer's answers, as JSON, or null
+     * @param nidResult            the NID verification's result, as JSON, or null
+     * @param customerInformation the customer's particulars, as JSON, or null
+     * @param accountType         the account type, as JSON, or null
+     * @param accountInformation  the account's money side, as JSON, or null
+     * @param nomineeInformation  the nominations, as JSON, or null
+     * @param serviceEnrollment   the service choices, as JSON, or null
      */
     private record SessionFacts(
             String status,
             String customerReference,
-            List<String> completedSteps) {
+            List<String> completedSteps,
+            String branchCode,
+            String questionnaireAnswers,
+            String nidResult,
+            String customerInformation,
+            String accountType,
+            String accountInformation,
+            String nomineeInformation,
+            String serviceEnrollment) {
     }
 }

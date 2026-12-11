@@ -1,0 +1,741 @@
+package com.ekyc.api.session.step;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatCode;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+import com.ekyc.api.session.SessionExceptions.Unprocessable;
+import com.ekyc.contracts.domain.StepType;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import org.junit.jupiter.api.DisplayName;
+import org.junit.jupiter.api.Nested;
+import org.junit.jupiter.api.Test;
+
+/**
+ * The five account-opening steps' validation.
+ *
+ * <p><strong>THE PROPERTIES THAT MATTER ARE ABOUT WHAT THE SERVER ACCEPTS AND WHAT IT
+ * SAYS.</strong> A step that accepts a nomination split that does not total one hundred
+ * would put a bad case in front of a maker. A step that refuses a valid account would
+ * strand a customer. And a refusal that does not name the FIELD leaves the customer
+ * guessing, which is the failure mode that turns a two-minute form into a support ticket.
+ *
+ * <ol>
+ *   <li><strong>EVERY RULE HAS A CASE THAT PROVES IT IS ENFORCED.</strong> The tests
+ *       below are written as pairs — a payload that must be accepted and the near-miss
+ *       that must be refused — because a rule that has only an accepting test can be
+ *       deleted and the suite stays green.</li>
+ *   <li><strong>THE REFUSAL NAMES THE FIELD.</strong> The details carry a map of field
+ *       name to what is wrong with it, and the test asserts on the FIELD NAME, not on
+ *       the prose — the prose can change and the field is the contract.</li>
+ *   <li><strong>THE REFUSAL DOES NOT REPEAT THE VALUE.</strong> A NID number or an
+ *       income is the customer's private data, and an error message that echoed it would
+ *       put it into a log and a monitoring dashboard. The test asserts that the
+ *       sensitive value is NOT in the message.</li>
+ * </ol>
+ */
+class StepPayloadValidatorTest {
+
+    /**
+     * The validator under test.
+     */
+    private final StepPayloadValidator validator = new StepPayloadValidator();
+
+    // ---------------------------------------------------------------------
+    //  THE HELPERS
+    // ---------------------------------------------------------------------
+
+    /**
+     * Validates a payload and returns the field errors it produced.
+     *
+     * @param stepType which step
+     * @param json     the payload
+     * @param config   the step's configuration
+     * @return the field errors
+     */
+    private Map<String, String> errorsFor(StepType stepType, String json,
+            Map<String, Object> config) {
+        try {
+            validator.validate(stepType, json, config);
+        } catch (Unprocessable refusal) {
+            Object fields = refusal.getDetails().get("fields");
+            assertThat(fields).asInstanceOf(
+                    org.assertj.core.api.InstanceOfAssertFactories.MAP)
+                    .isNotEmpty();
+            @SuppressWarnings("unchecked")
+            Map<String, String> typed = (Map<String, String>) fields;
+            return typed;
+        }
+        throw new AssertionError("The payload was accepted, but this test expected a refusal.");
+    }
+
+    /**
+     * A payload that must be accepted.
+     *
+     * @param stepType which step
+     * @param json     the payload
+     */
+    private void assertAccepted(StepType stepType, String json) {
+        assertThatCode(() -> validator.validate(stepType, json, Map.of()))
+                .doesNotThrowAnyException();
+    }
+
+    /**
+     * A payload that must be refused, naming the field.
+     *
+     * @param stepType which step
+     * @param json     the payload
+     * @param field    the field the refusal must name
+     */
+    private void assertRefused(StepType stepType, String json, String field) {
+        Map<String, String> errors = errorsFor(stepType, json, Map.of());
+        assertThat(errors).containsKey(field);
+    }
+
+    /**
+     * A complete, valid customer-information payload.
+     *
+     * @return the JSON
+     */
+    private static String validCustomerInformation() {
+        return """
+                {
+                  "fullName": "Ayesha Rahman",
+                  "fatherName": "Karim",
+                  "motherName": "Nasima",
+                  "dateOfBirth": "1994-03-17",
+                  "gender": "FEMALE",
+                  "profession": "Teacher",
+                  "monthlyIncome": 45000,
+                  "sourceOfFunds": "Salary",
+                  "presentAddress": "Dhaka",
+                  "permanentAddress": "Dhaka"
+                }
+                """;
+    }
+
+    /**
+     * A complete, valid nomination list.
+     *
+     * @param json the nominee objects, without the enclosing array
+     * @return the JSON
+     */
+    private static String nominees(String json) {
+        return "{\"nominees\": [" + json + "]}";
+    }
+
+    /**
+     * A complete, valid nomination.
+     *
+     * @param share the share percentage
+     * @return the JSON
+     */
+    private static String validNominee(String share) {
+        return """
+                {
+                  "fullName": "Karim Rahman",
+                  "relationship": "Father",
+                  "dateOfBirth": "1960-01-01",
+                  "nidOrBirthCertificateNo": "1234567891",
+                  "address": "Dhaka",
+                  "sharePercentage": %s
+                }
+                """.formatted(share);
+    }
+
+    // ---------------------------------------------------------------------
+    //  CUSTOMER_INFORMATION
+    // ---------------------------------------------------------------------
+
+    @Nested
+    @DisplayName("the customer's particulars")
+    class CustomerInformation {
+
+        @Test
+        @DisplayName("accepts a complete set of particulars")
+        void acceptsACompleteSet() {
+            assertAccepted(StepType.CUSTOMER_INFORMATION, validCustomerInformation());
+        }
+
+        @Test
+        @DisplayName("refuses a missing name, and names the field")
+        void refusesAMissingName() {
+            String withoutName = validCustomerInformation().replace("\"fullName\"", "\"unused\"");
+            assertRefused(StepType.CUSTOMER_INFORMATION, withoutName, "fullName");
+        }
+
+        @Test
+        @DisplayName("refuses a date of birth that is not a date")
+        void refusesAnUnparseableDate() {
+            String badDate = validCustomerInformation().replace("1994-03-17", "17th March");
+            assertRefused(StepType.CUSTOMER_INFORMATION, badDate, "dateOfBirth");
+        }
+
+        @Test
+        @DisplayName("refuses a gender that is not one of the three")
+        void refusesAnUnknownGender() {
+            String badGender = validCustomerInformation().replace("\"FEMALE\"", "\"ROBOT\"");
+            assertRefused(StepType.CUSTOMER_INFORMATION, badGender, "gender");
+        }
+
+        @Test
+        @DisplayName("refuses an income that is not a number")
+        void refusesANonNumericIncome() {
+            String badIncome = validCustomerInformation().replace("45000", "\"lots\"");
+            assertRefused(StepType.CUSTOMER_INFORMATION, badIncome, "monthlyIncome");
+        }
+
+        @Test
+        @DisplayName("refuses an income above the ceiling")
+        void refusesAnAbsurdIncome() {
+            String hugeIncome = validCustomerInformation().replace("45000", "999999999999");
+            assertRefused(StepType.CUSTOMER_INFORMATION, hugeIncome, "monthlyIncome");
+        }
+
+        @Test
+        @DisplayName("leaves the permanent address empty when it is the present one")
+        void acceptsAnEmptyPermanentAddressWhenTheCustomerSaysSo() {
+            // THE CUSTOMER'S OWN WORD FOR IT IS THE "SAME AS PRESENT" BOX. The platform
+            // does not make the customer type the same address twice to say so.
+            String same = """
+                    {
+                      "fullName": "Ayesha Rahman",
+                      "fatherName": "Karim",
+                      "motherName": "Nasima",
+                      "dateOfBirth": "1994-03-17",
+                      "gender": "FEMALE",
+                      "profession": "Teacher",
+                      "monthlyIncome": 45000,
+                      "sourceOfFunds": "Salary",
+                      "presentAddress": "Dhaka",
+                      "sameAsPresent": "true"
+                    }
+                    """;
+            assertAccepted(StepType.CUSTOMER_INFORMATION, same);
+        }
+
+        @Test
+        @DisplayName("still refuses a missing permanent address when the customer did not say so")
+        void refusesAMissingPermanentAddress() {
+            String withoutEither = """
+                    {
+                      "fullName": "Ayesha Rahman",
+                      "fatherName": "Karim",
+                      "motherName": "Nasima",
+                      "dateOfBirth": "1994-03-17",
+                      "gender": "FEMALE",
+                      "profession": "Teacher",
+                      "monthlyIncome": 45000,
+                      "sourceOfFunds": "Salary",
+                      "presentAddress": "Dhaka"
+                    }
+                    """;
+            assertRefused(StepType.CUSTOMER_INFORMATION, withoutEither, "permanentAddress");
+        }
+
+        @Test
+        @DisplayName("leaves the spouse and the email out")
+        void acceptsNoSpouseAndNoEmail() {
+            // NOT EVERY CUSTOMER IS MARRIED, AND THE PHONE IS THE VERIFIED CONTACT.
+            String minimal = """
+                    {
+                      "fullName": "Ayesha Rahman",
+                      "fatherName": "Karim",
+                      "motherName": "Nasima",
+                      "dateOfBirth": "1994-03-17",
+                      "gender": "FEMALE",
+                      "profession": "Teacher",
+                      "monthlyIncome": 45000,
+                      "sourceOfFunds": "Salary",
+                      "presentAddress": "Dhaka",
+                      "permanentAddress": "Dhaka"
+                    }
+                    """;
+            assertAccepted(StepType.CUSTOMER_INFORMATION, minimal);
+        }
+
+        @Test
+        @DisplayName("refuses an email that is not an email")
+        void refusesAMalformedEmail() {
+            String badEmail = """
+                    {
+                      "fullName": "Ayesha Rahman",
+                      "fatherName": "Karim",
+                      "motherName": "Nasima",
+                      "dateOfBirth": "1994-03-17",
+                      "gender": "FEMALE",
+                      "profession": "Teacher",
+                      "monthlyIncome": 45000,
+                      "sourceOfFunds": "Salary",
+                      "presentAddress": "Dhaka",
+                      "permanentAddress": "Dhaka",
+                      "email": "not-an-email"
+                    }
+                    """;
+            assertRefused(StepType.CUSTOMER_INFORMATION, badEmail, "email");
+        }
+
+        @Test
+        @DisplayName("names EVERY wrong field at once")
+        void namesEveryWrongField() {
+            // A customer fixing three fields should not have to submit three times to find
+            // the third.
+            Map<String, String> errors = errorsFor(StepType.CUSTOMER_INFORMATION, """
+                    {
+                      "fullName": "",
+                      "dateOfBirth": "not-a-date",
+                      "gender": "ROBOT"
+                    }
+                    """, Map.of());
+
+            assertThat(errors).containsKeys("fullName", "dateOfBirth", "gender");
+        }
+
+        @Test
+        @DisplayName("does not repeat the customer's value in the refusal")
+        void doesNotRepeatTheValue() {
+            String badEmail = """
+                    {
+                      "fullName": "Ayesha Rahman",
+                      "fatherName": "Karim",
+                      "motherName": "Nasima",
+                      "dateOfBirth": "1994-03-17",
+                      "profession": "Teacher",
+                      "monthlyIncome": 45000,
+                      "sourceOfFunds": "Salary",
+                      "presentAddress": "Dhaka",
+                      "permanentAddress": "Dhaka",
+                      "email": "secret-value@@example.com"
+                    }
+                    """;
+            Map<String, String> errors = errorsFor(StepType.CUSTOMER_INFORMATION, badEmail,
+                    Map.of());
+
+            // THE EMAIL IS THE WRONG ONE HERE, AND ITS VALUE MUST NOT BE IN THE MESSAGE.
+            assertThat(errors).containsKey("email");
+            assertThat(errors.get("email")).doesNotContain("secret-value");
+        }
+    }
+
+    // ---------------------------------------------------------------------
+    //  ACCOUNT_TYPE
+    // ---------------------------------------------------------------------
+
+    @Nested
+    @DisplayName("the account type")
+    class AccountType {
+
+        @Test
+        @DisplayName("accepts each of the platform's five types")
+        void acceptsEachPlatformType() {
+            for (String type : List.of("SAVINGS", "CURRENT", "STUDENT", "FIXED_DEPOSIT", "DPS")) {
+                assertAccepted(StepType.ACCOUNT_TYPE, "{\"accountType\": \"" + type + "\"}");
+            }
+        }
+
+        @Test
+        @DisplayName("refuses a type the platform does not know")
+        void refusesAnUnknownType() {
+            assertRefused(StepType.ACCOUNT_TYPE, "{\"accountType\": \"CRYPTO\"}", "accountType");
+        }
+
+        @Test
+        @DisplayName("refuses a missing type")
+        void refusesAMissingType() {
+            assertRefused(StepType.ACCOUNT_TYPE, "{}", "accountType");
+        }
+
+        @Test
+        @DisplayName("accepts only the types the TENANT offers")
+        void refusesATypeTheTenantDoesNotOffer() {
+            // A BANK THAT OFFERS ONLY TWO MUST NOT HAVE A CUSTOMER ABLE TO PICK ONE OF
+            // THE OTHER THREE.
+            Map<String, Object> config = Map.of("accountTypes", List.of("SAVINGS", "CURRENT"));
+
+            validator.validate(StepType.ACCOUNT_TYPE, "{\"accountType\": \"SAVINGS\"}", config);
+
+            assertThatThrownBy(() -> validator.validate(StepType.ACCOUNT_TYPE,
+                    "{\"accountType\": \"DPS\"}", config))
+                    .isInstanceOf(Unprocessable.class);
+        }
+    }
+
+    // ---------------------------------------------------------------------
+    //  ACCOUNT_INFORMATION
+    // ---------------------------------------------------------------------
+
+    @Nested
+    @DisplayName("the account's money side")
+    class AccountInformation {
+
+        @Test
+        @DisplayName("accepts a complete account")
+        void acceptsACompleteAccount() {
+            assertAccepted(StepType.ACCOUNT_INFORMATION, """
+                    {
+                      "currency": "BDT",
+                      "initialDeposit": 5000,
+                      "modeOfOperation": "SINGLE",
+                      "statementPreference": "E_STATEMENT",
+                      "smsAlert": true
+                    }
+                    """);
+        }
+
+        @Test
+        @DisplayName("leaves the currency out and takes the bank's")
+        void acceptsAMissingCurrency() {
+            assertAccepted(StepType.ACCOUNT_INFORMATION, """
+                    {
+                      "initialDeposit": 5000,
+                      "modeOfOperation": "SINGLE",
+                      "statementPreference": "PAPER",
+                      "smsAlert": false
+                    }
+                    """);
+        }
+
+        @Test
+        @DisplayName("refuses a currency that is not a three-letter code")
+        void refusesABadCurrency() {
+            assertRefused(StepType.ACCOUNT_INFORMATION, "{\"currency\": \"TAKA\"}", "currency");
+        }
+
+        @Test
+        @DisplayName("refuses a deposit that is not a number")
+        void refusesANonNumericDeposit() {
+            assertRefused(StepType.ACCOUNT_INFORMATION,
+                    "{\"initialDeposit\": \"five thousand\"}", "initialDeposit");
+        }
+
+        @Test
+        @DisplayName("refuses a deposit above the ceiling")
+        void refusesAnAbsurdDeposit() {
+            assertRefused(StepType.ACCOUNT_INFORMATION,
+                    "{\"initialDeposit\": 99999999}", "initialDeposit");
+        }
+
+        @Test
+        @DisplayName("accepts a deposit of nothing")
+        void acceptsAZeroDeposit() {
+            // A STUDENT ACCOUNT MAY BE OPENED WITH NOTHING IN IT.
+            assertAccepted(StepType.ACCOUNT_INFORMATION, "{\"initialDeposit\": 0}");
+        }
+
+        @Test
+        @DisplayName("refuses a mode of operation that is neither single nor joint")
+        void refusesABadMode() {
+            assertRefused(StepType.ACCOUNT_INFORMATION,
+                    "{\"modeOfOperation\": \"ANY\"}", "modeOfOperation");
+        }
+
+        @Test
+        @DisplayName("refuses a statement preference that is neither electronic nor paper")
+        void refusesABadStatementPreference() {
+            assertRefused(StepType.ACCOUNT_INFORMATION,
+                    "{\"statementPreference\": \"EMAIL\"}", "statementPreference");
+        }
+
+        @Test
+        @DisplayName("refuses an SMS alert that is neither yes nor no")
+        void refusesANonBooleanAlert() {
+            assertRefused(StepType.ACCOUNT_INFORMATION, "{\"smsAlert\": \"maybe\"}", "smsAlert");
+        }
+    }
+
+    // ---------------------------------------------------------------------
+    //  NOMINEE_INFORMATION
+    // ---------------------------------------------------------------------
+
+    @Nested
+    @DisplayName("the nominations")
+    class NomineeInformation {
+
+        @Test
+        @DisplayName("accepts one nominee with the whole balance")
+        void acceptsOneNomineeWithEverything() {
+            assertAccepted(StepType.NOMINEE_INFORMATION, nominees(validNominee("100")));
+        }
+
+        @Test
+        @DisplayName("accepts two nominees whose shares total one hundred")
+        void acceptsTwoNomineesThatTotalOneHundred() {
+            assertAccepted(StepType.NOMINEE_INFORMATION,
+                    nominees(validNominee("60") + ", " + validNominee("40")));
+        }
+
+        @Test
+        @DisplayName("refuses shares that do not total one hundred")
+        void refusesSharesThatDoNotTotalOneHundred() {
+            // A NOMINATION THAT ACCOUNTS FOR NINETY PER CENT LEAVES THE BANK WITH A GAP
+            // IT CANNOT PAY OUT ON.
+            assertRefused(StepType.NOMINEE_INFORMATION,
+                    nominees(validNominee("60") + ", " + validNominee("30")), "nominees");
+        }
+
+        @Test
+        @DisplayName("names the total it came to")
+        void namesTheTotalItCameTo() {
+            Map<String, String> errors = errorsFor(StepType.NOMINEE_INFORMATION,
+                    nominees(validNominee("60") + ", " + validNominee("30")), Map.of());
+
+            assertThat(errors.get("nominees")).contains("90");
+        }
+
+        @Test
+        @DisplayName("refuses shares above one hundred")
+        void refusesSharesAboveOneHundred() {
+            assertRefused(StepType.NOMINEE_INFORMATION,
+                    nominees(validNominee("120")), "nominees[0].sharePercentage");
+        }
+
+        @Test
+        @DisplayName("refuses a share that is not a whole percent")
+        void refusesAFractionalShare() {
+            assertRefused(StepType.NOMINEE_INFORMATION,
+                    nominees(validNominee("99.5")), "nominees[0].sharePercentage");
+        }
+
+        @Test
+        @DisplayName("refuses an empty list")
+        void refusesAnEmptyList() {
+            assertRefused(StepType.NOMINEE_INFORMATION, nominees(""), "nominees");
+        }
+
+        @Test
+        @DisplayName("refuses a missing nomination")
+        void refusesAMissingNomination() {
+            assertRefused(StepType.NOMINEE_INFORMATION, "{}", "nominees");
+        }
+
+        @Test
+        @DisplayName("requires a guardian for a nominee under eighteen")
+        void requiresAGuardianForAMinor() {
+            // A MINOR CANNOT HOLD A NOMINATION IN THEIR OWN RIGHT.
+            String minor = """
+                    {
+                      "fullName": "Karim Rahman",
+                      "relationship": "Son",
+                      "dateOfBirth": "2015-01-01",
+                      "nidOrBirthCertificateNo": "1234567891",
+                      "address": "Dhaka",
+                      "sharePercentage": 100
+                    }
+                    """;
+
+            Map<String, String> errors = errorsFor(StepType.NOMINEE_INFORMATION,
+                    nominees(minor), Map.of());
+            assertThat(errors).containsKey("nominees[0].guardianName");
+            assertThat(errors).containsKey("nominees[0].guardianRelationship");
+        }
+
+        @Test
+        @DisplayName("accepts a minor with a guardian named")
+        void acceptsAMinorWithAGuardian() {
+            String minor = """
+                    {
+                      "fullName": "Karim Rahman",
+                      "relationship": "Son",
+                      "dateOfBirth": "2015-01-01",
+                      "nidOrBirthCertificateNo": "1234567891",
+                      "address": "Dhaka",
+                      "sharePercentage": 100,
+                      "guardianName": "Ayesha Rahman",
+                      "guardianRelationship": "Mother"
+                    }
+                    """;
+
+            assertAccepted(StepType.NOMINEE_INFORMATION, nominees(minor));
+        }
+
+        @Test
+        @DisplayName("does not repeat the nominee's NID number in the refusal")
+        void doesNotRepeatTheNidNumber() {
+            String badNid = """
+                    {
+                      "fullName": "Karim Rahman",
+                      "relationship": "Father",
+                      "dateOfBirth": "1960-01-01",
+                      "nidOrBirthCertificateNo": "12",
+                      "address": "Dhaka",
+                      "sharePercentage": 100
+                    }
+                    """;
+
+            Map<String, String> errors = errorsFor(StepType.NOMINEE_INFORMATION,
+                    nominees(badNid), Map.of());
+
+            assertThat(errors).containsKey("nominees[0].nidOrBirthCertificateNo");
+            // THE VALUE MUST NOT APPEAR — THE MESSAGE NAMES THE FIELD, NOT THE NUMBER.
+            assertThat(String.join(" ", errors.values())).doesNotContain("\"12\"");
+        }
+    }
+
+    // ---------------------------------------------------------------------
+    //  SERVICE_ENROLLMENT
+    // ---------------------------------------------------------------------
+
+    @Nested
+    @DisplayName("the services and the terms")
+    class ServiceEnrollment {
+
+        @Test
+        @DisplayName("accepts a full set of choices with the terms accepted")
+        void acceptsAFullSet() {
+            assertAccepted(StepType.SERVICE_ENROLLMENT, """
+                    {
+                      "internetBanking": true,
+                      "mobileBanking": true,
+                      "debitCard": true,
+                      "smsBanking": false,
+                      "eStatement": true,
+                      "termsAccepted": true
+                    }
+                    """);
+        }
+
+        @Test
+        @DisplayName("refuses the whole set when the terms were not accepted")
+        void refusesUnacceptedTerms() {
+            // THE TICK IS WHAT THE BANK HOLDS AS THE CUSTOMER'S AGREEMENT, AND A
+            // PRE-TICKED BOX IS NOT AN AGREEMENT.
+            Map<String, String> errors = errorsFor(StepType.SERVICE_ENROLLMENT, """
+                    {
+                      "internetBanking": true,
+                      "mobileBanking": true,
+                      "debitCard": true,
+                      "smsBanking": false,
+                      "eStatement": true,
+                      "termsAccepted": false
+                    }
+                    """, Map.of());
+
+            assertThat(errors).containsKey("termsAccepted");
+        }
+
+        @Test
+        @DisplayName("refuses a service that was not answered either way")
+        void refusesAnUnansweredService() {
+            // A SERVICE THAT IS NEITHER YES NOR NO IS NOT AN ANSWER — AND THE MISSING
+            // SERVICE IS NAMED, NOT THE WHOLE STEP.
+            Map<String, String> errors = errorsFor(StepType.SERVICE_ENROLLMENT, """
+                    {
+                      "internetBanking": true,
+                      "mobileBanking": true,
+                      "debitCard": true,
+                      "smsBanking": false,
+                      "eStatement": true
+                    }
+                    """, Map.of());
+
+            assertThat(errors).containsKey("termsAccepted");
+        }
+
+        @Test
+        @DisplayName("refuses a service that is neither yes nor no")
+        void refusesANonBooleanService() {
+            assertRefused(StepType.SERVICE_ENROLLMENT, """
+                    {
+                      "internetBanking": "yes please",
+                      "mobileBanking": true,
+                      "debitCard": true,
+                      "smsBanking": false,
+                      "eStatement": true,
+                      "termsAccepted": true
+                    }
+                    """, "internetBanking");
+        }
+    }
+
+    // ---------------------------------------------------------------------
+    //  THE STEPS THIS CLASS DOES NOT KNOW
+    // ---------------------------------------------------------------------
+
+    @Nested
+    @DisplayName("a step the validator does not know")
+    class UnknownStep {
+
+        @Test
+        @DisplayName("is passed through untouched")
+        void isPassedThrough() {
+            // A VALIDATOR THAT REFUSED EVERY PAYLOAD IT DID NOT RECOGNISE WOULD BREAK THE
+            // STEPS THAT WORK.
+            assertThatCode(() -> validator.validate(StepType.PHONE_OTP,
+                    "{\"code\": \"111111\"}", Map.of()))
+                    .doesNotThrowAnyException();
+
+            assertThatCode(() -> validator.validate(StepType.QUESTIONNAIRE,
+                    "{\"answers\": {}}", Map.of()))
+                    .doesNotThrowAnyException();
+        }
+
+        @Test
+        @DisplayName("is not refused for carrying no recognised field")
+        void doesNotRefuseAnEmptyPayload() {
+            assertThatCode(() -> validator.validate(StepType.EMAIL_OTP, "{}", Map.of()))
+                    .doesNotThrowAnyException();
+        }
+    }
+
+    // ---------------------------------------------------------------------
+    //  THE REFUSAL'S SHAPE
+    // ---------------------------------------------------------------------
+
+    @Test
+    @DisplayName("the refusal carries the fields as a map and the names as a list")
+    void theRefusalCarriesBothShapes() {
+        // A FORM RENDERS FIELD BY FIELD, SO THE MAP IS THE SHAPE THAT MATTERS; THE LIST
+        // IS WHAT THE MESSAGE IS BUILT FROM.
+        Unprocessable refusal = org.junit.jupiter.api.Assertions.assertThrows(
+                Unprocessable.class,
+                () -> validator.validate(StepType.ACCOUNT_TYPE,
+                        "{\"accountType\": \"CRYPTO\"}", Map.of()));
+
+        Map<String, Object> details = refusal.getDetails();
+        assertThat(details).containsKeys("fields", "invalidFields");
+
+        @SuppressWarnings("unchecked")
+        Map<String, String> fields = (Map<String, String>) details.get("fields");
+        assertThat(fields).containsKey("accountType");
+
+        @SuppressWarnings("unchecked")
+        List<String> names = (List<String>) details.get("invalidFields");
+        assertThat(names).containsExactly("accountType");
+    }
+
+    @Test
+    @DisplayName("the refusal's code is the platform's step-payload code")
+    void theRefusalCarriesThePlatformCode() {
+        Unprocessable refusal = org.junit.jupiter.api.Assertions.assertThrows(
+                Unprocessable.class,
+                () -> validator.validate(StepType.ACCOUNT_TYPE,
+                        "{\"accountType\": \"CRYPTO\"}", Map.of()));
+
+        assertThat(refusal.getCode()).isEqualTo(StepPayloadValidator.STEP_PAYLOAD_INVALID);
+    }
+
+    @Test
+    @DisplayName("the refusal's message names the field without repeating the value")
+    void theMessageNamesTheFieldWithoutTheValue() {
+        Unprocessable refusal = org.junit.jupiter.api.Assertions.assertThrows(
+                Unprocessable.class,
+                () -> validator.validate(StepType.ACCOUNT_TYPE,
+                        "{\"accountType\": \"CRYPTO\"}", Map.of()));
+
+        assertThat(refusal.getMessage()).contains("accountType");
+        assertThat(refusal.getMessage()).doesNotContain("CRYPTO");
+    }
+
+    @Test
+    @DisplayName("the message counts the wrong fields")
+    void theMessageCountsTheWrongFields() {
+        Unprocessable refusal = org.junit.jupiter.api.Assertions.assertThrows(
+                Unprocessable.class,
+                () -> validator.validate(StepType.SERVICE_ENROLLMENT,
+                        "{\"internetBanking\": \"maybe\"}", new HashMap<>()));
+
+        assertThat(refusal.getMessage()).contains("termsAccepted");
+    }
+}

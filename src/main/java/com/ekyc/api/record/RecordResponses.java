@@ -41,6 +41,25 @@ import java.util.UUID;
  * here. This model does not mask anything itself — a model that masked on the way out
  * would be masking something the database already masked, and the second mask would be
  * the one that is forgotten when the first is changed.
+ *
+ * <p><strong>THE QUESTIONNAIRE ANSWERS AND THE NID RESULT ARE HERE, AND THEY ARE THE
+ * CUSTOMER'S OWN FACTS.</strong> A maker or checker cannot decide a case about the
+ * purpose of the account without seeing the answer, and cannot weigh an identity
+ * document without seeing what came back from the document step. These are not the
+ * platform's internal tuning and not a reviewer's opinion: they are what the customer
+ * supplied and what the platform observed. They are carried on the application at
+ * submission — not read live across schemas — for the same reason {@code review_model}
+ * is: the record module holds no privilege on {@code session.step_results}, and the
+ * application has to be self-contained to be reviewable at all.
+ *
+ * <p><strong>AND THE FIVE ACCOUNT-OPENING FACTS ARE HERE FOR THE SAME REASON.</strong>
+ * The customer's particulars, the account type, the account's money side, the nominations
+ * and the service choices are the customer's own answers about what they are opening.
+ * A reviewer cannot judge whether a nomination is legally sound without the nominee's
+ * particulars, and cannot judge whether the customer is eligible for a student account
+ * without the date of birth. Each is its own field, and each is nullable — a tenant that
+ * does not ask for nominations produces a record with a null nomination field, which
+ * reads as "not asked", which is true.
  */
 public final class RecordResponses {
 
@@ -65,6 +84,13 @@ public final class RecordResponses {
      * @param failedAtStep      the step the journey failed at, or null
      * @param phoneMasked       the phone, masked, or null
      * @param customerEmailMasked the email, masked, or null
+     * @param questionnaireAnswers the customer's questionnaire answers, as JSON, or null
+     * @param nidResult         the NID verification's result, as JSON, or null
+     * @param customerInformation the customer's particulars, as JSON, or null
+     * @param accountType       the account type, as JSON, or null
+     * @param accountInformation the account's money side, as JSON, or null
+     * @param nomineeInformation the nominations, as JSON, or null
+     * @param serviceEnrollment the service choices, as JSON, or null
      * @param decision          the decision, or null
      * @param trail             the decision trail
      * @param submittedAt       when the attempt was submitted, or null
@@ -85,6 +111,13 @@ public final class RecordResponses {
             String failedAtStep,
             String phoneMasked,
             String customerEmailMasked,
+            String questionnaireAnswers,
+            String nidResult,
+            String customerInformation,
+            String accountType,
+            String accountInformation,
+            String nomineeInformation,
+            String serviceEnrollment,
             Decision decision,
             List<TrailEvent> trail,
             Instant submittedAt,
@@ -228,6 +261,13 @@ public final class RecordResponses {
                 record.failedAtStep(),
                 record.phoneMasked(),
                 record.customerEmailMasked(),
+                record.questionnaireAnswers(),
+                record.nidResult(),
+                record.customerInformation(),
+                record.accountType(),
+                record.accountInformation(),
+                record.nomineeInformation(),
+                record.serviceEnrollment(),
                 decision,
                 trailEvents,
                 record.submittedAt(),

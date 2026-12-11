@@ -221,6 +221,17 @@ public class StepEngine {
      */
     private final StepConfigRepository stepConfigRepository;
 
+    /**
+     * The payload validator for the steps that have rules of their own.
+     *
+     * <p><strong>NULLABLE, AND THE NULL IS MEANINGFUL.</strong> A step engine built
+     * without a validator — which is what the short constructors in this class do, for the
+     * tests that exercise the gates alone — validates nothing. A step that has rules and
+     * no validator would accept anything, and the tests that build an engine without one
+     * are not about the account-opening steps.
+     */
+    private final StepPayloadValidator payloadValidator;
+
     public StepEngine(StepRegistry registry, SessionStepRepository repository,
             SessionTenantScope tenantScope) {
         this(registry, repository, tenantScope, null, null, null, null, null);
@@ -265,6 +276,27 @@ public class StepEngine {
     /**
      * Creates a step engine that also publishes the session's events.
      *
+     * <p><strong>AND THIS ONE, WITHOUT A VALIDATOR, IS FOR THE TESTS THAT EXERCISE THE
+     * GATES ALONE.</strong> The gates are the same either way, and a test that builds an
+     * engine without a validator is not about the account-opening steps' rules.
+     *
+     * @param outboxWriter the outbox writer
+     * @param clientTenantScope the scope for the CLIENT tables
+     * @param stepConfigRepository the per-step configuration of a pinned config version
+     */
+    public StepEngine(StepRegistry registry, SessionStepRepository repository,
+            SessionTenantScope tenantScope, ApiMetrics metrics,
+            SessionTerminalStatusService terminalStatusService,
+            com.ekyc.api.session.SessionOutboxWriter outboxWriter,
+            com.ekyc.api.client.ClientTenantScope clientTenantScope,
+            StepConfigRepository stepConfigRepository) {
+        this(registry, repository, tenantScope, metrics, terminalStatusService, outboxWriter,
+                clientTenantScope, stepConfigRepository, null);
+    }
+
+    /**
+     * Creates a step engine that also publishes the session's events.
+     *
      * <p><strong>THIS IS THE CONSTRUCTOR SPRING USES, AND IT MUST BE.</strong> The
      * {@link Autowired} annotation is on THIS one, not on a shorter overload, because
      * the writer is what makes the step-completion event exist.
@@ -293,7 +325,8 @@ public class StepEngine {
             SessionTerminalStatusService terminalStatusService,
             com.ekyc.api.session.SessionOutboxWriter outboxWriter,
             com.ekyc.api.client.ClientTenantScope clientTenantScope,
-            StepConfigRepository stepConfigRepository) {
+            StepConfigRepository stepConfigRepository,
+            StepPayloadValidator payloadValidator) {
         this.registry = registry;
         this.repository = repository;
         this.tenantScope = tenantScope;
@@ -302,6 +335,7 @@ public class StepEngine {
         this.outboxWriter = outboxWriter;
         this.clientTenantScope = clientTenantScope;
         this.stepConfigRepository = stepConfigRepository;
+        this.payloadValidator = payloadValidator;
     }
 
     /**
@@ -479,6 +513,32 @@ public class StepEngine {
                                     "maxAttempts", definition.maxAttempts(),
                                     "reasonCode", ReasonCode.STEP_RETRY_LIMIT_EXCEEDED.code())));
                 }
+            }
+
+            // GATE 5 — THE PAYLOAD'S OWN RULES.
+            //
+            // This gate is NEW, and it is LAST on purpose. The four gates above all ask
+            // whether the ATTEMPT is allowed at all — the step is enabled, its
+            // prerequisites have passed, it may be retried. This one asks whether the
+            // ANSWER is well-formed, and the order matters: a customer who attempts a
+            // step out of order is told that, and a customer whose account type is not
+            // one the bank offers is told that. Telling them the wrong one would send
+            // them to fix something that was not the problem.
+            //
+            // IT RUNS INSIDE THE SCOPE, BUT IT WRITES NOTHING. The refusal it raises is
+            // about the payload, not about the journey's state, so there is no write to
+            // preserve — and a rejected payload must NOT be recorded as an attempt. An
+            // attempt is the customer TRYING the step; a payload the platform refused was
+            // never tried, and counting it would spend the retry budget on the customer's
+            // typo.
+            //
+            // THE REFUSAL NAMES THE FIELDS, AND NOT THE VALUES. A NID number, a phone
+            // number, an income and a nominee's particulars are the customer's private
+            // data. The message names the field and what is wrong with it, and the
+            // details carry the same — never the value itself.
+            if (payloadValidator != null) {
+                Map<String, Object> stepConfig = configFor(clientId, sessionId, stepType);
+                payloadValidator.validate(stepType, outcome.resultJson(), stepConfig);
             }
 
             // THE ATTEMPT IS RECORDED AND THE BUDGET IS ENFORCED IN ONE STATEMENT.
@@ -1066,6 +1126,41 @@ public class StepEngine {
             log.warn("The pinned config version {} could not be read for tenant {}, so the "
                     + "steps will render without their configuration",
                     configVersionId, clientId, exception);
+            return Map.of();
+        }
+    }
+
+    /**
+     * One step's configuration, from the session's pinned config version.
+     *
+     * <p><strong>THE PINNED VERSION, NOT THE CURRENT ONE.</strong> The same rule the
+     * rendering path follows: a session that started under version 4 is judged under
+     * version 4. A validator that read the CURRENTLY published version would refuse a
+     * customer's account type because the bank has since narrowed the list — under a
+     * configuration the customer never agreed to.
+     *
+     * @param clientId  the tenant
+     * @param sessionId the session
+     * @param stepType  which step
+     * @return the step's configuration, or an empty map
+     */
+    private Map<String, Object> configFor(UUID clientId, UUID sessionId, StepType stepType) {
+        if (clientTenantScope == null || stepConfigRepository == null) {
+            return Map.of();
+        }
+
+        try {
+            Optional<SessionStepRepository.SessionFacts> facts =
+                    repository.sessionFacts(sessionId);
+            if (facts.isEmpty() || facts.get().configVersionId() == null) {
+                return Map.of();
+            }
+            return readStepConfig(clientId, facts.get().configVersionId())
+                    .getOrDefault(stepType, Map.of());
+        } catch (RuntimeException exception) {
+            log.warn("The pinned config version could not be read for tenant {}, so the "
+                    + "{} step is validated against the platform's defaults", clientId, stepType,
+                    exception);
             return Map.of();
         }
     }

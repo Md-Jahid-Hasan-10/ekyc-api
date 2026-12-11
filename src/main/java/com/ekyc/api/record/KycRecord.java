@@ -29,6 +29,13 @@ import java.util.UUID;
  * @param completedSteps      the steps that completed successfully
  * @param phoneMasked         the phone, masked to its last four digits, or null
  * @param customerEmailMasked the email, masked, or null
+ * @param questionnaireAnswers the customer's questionnaire answers, as JSON, or null
+ * @param nidResult            the NID verification's result, as JSON, or null
+ * @param customerInformation  the customer's particulars, as JSON, or null
+ * @param accountType          the account type, as JSON, or null
+ * @param accountInformation   the account's money side, as JSON, or null
+ * @param nomineeInformation   the nominations, as JSON, or null
+ * @param serviceEnrollment    the service choices, as JSON, or null
  * @param submittedAt         when the attempt was submitted, or null
  * @param createdAt           when the attempt began
  * @param updatedAt           when the attempt was last changed
@@ -47,6 +54,13 @@ public record KycRecord(
         List<String> completedSteps,
         String phoneMasked,
         String customerEmailMasked,
+        String questionnaireAnswers,
+        String nidResult,
+        String customerInformation,
+        String accountType,
+        String accountInformation,
+        String nomineeInformation,
+        String serviceEnrollment,
         Instant submittedAt,
         Instant createdAt,
         Instant updatedAt) {

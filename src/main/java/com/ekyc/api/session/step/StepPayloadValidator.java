@@ -1,0 +1,686 @@
+package com.ekyc.api.session.step;
+
+import com.ekyc.contracts.domain.StepType;
+import com.fasterxml.jackson.databind.JsonNode;
+import java.math.BigDecimal;
+import java.time.LocalDate;
+import java.time.format.DateTimeParseException;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import org.springframework.stereotype.Component;
+
+/**
+ * Validates the payload of the five account-opening steps.
+ *
+ * <p><strong>WHY THE VALIDATION IS HERE AND NOT IN THE FRONTEND.</strong> The frontend
+ * checks what it can — a required box, a date that will not parse — but the frontend is
+ * not the platform's boundary. A customer can call the step endpoint with anything at all,
+ * and a step that recorded an invalid nomination split, or an account with no currency, or
+ * a customer whose age was never checked, would put a bad case in front of a maker. So the
+ * rules are enforced on the server, and the server's answer names the FIELD.
+ *
+ * <p><strong>WHY THE ERRORS ARE FIELD-LEVEL AND NOT ONE GENERIC FAILURE.</strong> A
+ * customer who typed an invalid NID number and one who left the income blank are in
+ * different situations, and "the submission is invalid" tells them neither what to fix nor
+ * where. So every violation names its field, and the response carries them all at once —
+ * a customer fixing three fields should not have to submit three times to find the third.
+ *
+ * <p><strong>AND WHY THE SENSITIVE VALUES ARE NOT IN THE MESSAGE.</strong> A NID number, a
+ * phone number, an income and a nominee's particulars are the customer's private data.
+ * The message says WHICH field is wrong and what is wrong with it — "the date of birth is
+ * not a date" — and never repeats the value. A message that echoed the value would put it
+ * into an error log, a monitoring dashboard, and the bank's own error stream.
+ *
+ * <p><strong>THE FIELDS ARE THE PLATFORM'S, AND THE OPTIONS ARE THE TENANT'S.</strong>
+ * The field NAMES here are the platform's contract with the frontend and with the bank.
+ * The VALUES a customer may pick — which account types, which currencies, which statement
+ * preferences — come from the step's configuration, so a bank can offer a different set
+ * without a code change. Where the platform has an opinion that the bank cannot override
+ * (the nominee shares must total one hundred), the rule is stated here.
+ *
+ * <p><strong>AND A STEP WITH NO VALIDATION IS NOT REFUSED.</strong> The steps this class
+ * does not know — PHONE_OTP, QUESTIONNAIRE, the stubs — are passed through untouched. A
+ * validator that refused every payload it did not recognise would break the steps that
+ * work, and a validator that guessed at them would enforce rules that do not exist.
+ */
+@Component
+public class StepPayloadValidator {
+
+    /**
+     * The code for a payload that breaks a step's rules.
+     */
+    public static final String STEP_PAYLOAD_INVALID = "session.step_payload_invalid";
+
+    /**
+     * The permitted account types. A bank may offer a different set through the step's
+     * configuration; this is the platform's default and the floor.
+     */
+    private static final Set<String> DEFAULT_ACCOUNT_TYPES =
+            Set.of("SAVINGS", "CURRENT", "STUDENT", "FIXED_DEPOSIT", "DPS");
+
+    /**
+     * The permitted modes of operation.
+     */
+    private static final Set<String> MODE_OF_OPERATION = Set.of("SINGLE", "JOINT");
+
+    /**
+     * The permitted statement preferences.
+     */
+    private static final Set<String> STATEMENT_PREFERENCES = Set.of("E_STATEMENT", "PAPER");
+
+    /**
+     * The permitted genders.
+     */
+    private static final Set<String> GENDERS = Set.of("MALE", "FEMALE", "OTHER");
+
+    /**
+     * The largest opening deposit the platform accepts, in the account's currency.
+     *
+     * <p><strong>A CEILING, NOT A FLOOR.</strong> A deposit above this is refused because
+     * the platform's account-opening path cannot open it — the money has to move through a
+     * limit the bank sets. A deposit of zero is allowed: a student account may be opened
+     * with nothing in it.
+     */
+    private static final BigDecimal MAXIMUM_INITIAL_DEPOSIT = new BigDecimal("10000000");
+
+    /**
+     * The smallest opening deposit.
+     */
+    private static final BigDecimal MINIMUM_INITIAL_DEPOSIT = BigDecimal.ZERO;
+
+    /**
+     * The largest monthly income the platform accepts.
+     */
+    private static final BigDecimal MAXIMUM_MONTHLY_INCOME = new BigDecimal("100000000");
+
+    /**
+     * The age at which a nominee needs a guardian.
+     */
+    private static final int GUARDIAN_AGE = 18;
+
+    /**
+     * Validates a step's payload.
+     *
+     * @param stepType   which step
+     * @param resultJson the payload, as the client sent it
+     * @param config     the step's configuration — the tenant's own options
+     * @throws com.ekyc.api.session.SessionExceptions.Unprocessable if the payload is invalid
+     */
+    public void validate(StepType stepType, String resultJson, Map<String, Object> config) {
+
+        Map<String, String> errors = new LinkedHashMap<>();
+
+        switch (stepType) {
+            case CUSTOMER_INFORMATION -> validateCustomerInformation(resultJson, errors);
+            case ACCOUNT_TYPE -> validateAccountType(resultJson, config, errors);
+            case ACCOUNT_INFORMATION -> validateAccountInformation(resultJson, config, errors);
+            case NOMINEE_INFORMATION -> validateNominees(resultJson, errors);
+            case SERVICE_ENROLLMENT -> validateServiceEnrollment(resultJson, errors);
+            default -> {
+                // THE STEPS THIS CLASS DOES NOT KNOW ARE PASSED THROUGH UNTOUCHED.
+                return;
+            }
+        }
+
+        if (!errors.isEmpty()) {
+            throw refusal(errors);
+        }
+    }
+
+    // ---------------------------------------------------------------------
+    //  CUSTOMER_INFORMATION
+    // ---------------------------------------------------------------------
+
+    /**
+     * Validates the customer's particulars.
+     *
+     * <p><strong>THE PERMANENT ADDRESS MAY BE LEFT EMPTY WHEN IT IS THE PRESENT
+     * ADDRESS.</strong> The customer's own word for that is the "same as present" box, and
+     * the platform does not make the customer type the same address twice to say so.
+     *
+     * <p><strong>AND THE SPOUSE IS OPTIONAL, AND THE EMAIL IS OPTIONAL.</strong> Not every
+     * customer is married, and the phone number is the verified contact — the email is
+     * there if the customer wants one.
+     */
+    private void validateCustomerInformation(String resultJson, Map<String, String> errors) {
+
+        JsonNode node = readObject(resultJson, errors);
+        if (node == null) {
+            return;
+        }
+
+        requireText(node, "fullName", 3, 120, errors);
+        requireText(node, "fatherName", 3, 120, errors);
+        requireText(node, "motherName", 3, 120, errors);
+        requireDate(node, "dateOfBirth", errors);
+
+        String gender = optionalText(node, "gender");
+        if (gender != null && !GENDERS.contains(gender.toUpperCase())) {
+            errors.put("gender", "must be one of MALE, FEMALE or OTHER");
+        }
+
+        requireText(node, "profession", 2, 80, errors);
+        requireAmount(node, "monthlyIncome", BigDecimal.ZERO, MAXIMUM_MONTHLY_INCOME, errors);
+        requireText(node, "sourceOfFunds", 2, 120, errors);
+        requireText(node, "presentAddress", 5, 300, errors);
+
+        // THE PERMANENT ADDRESS, UNLESS IT IS THE PRESENT ONE.
+        String sameAsPresent = optionalText(node, "sameAsPresent");
+        boolean same = "true".equalsIgnoreCase(sameAsPresent);
+        if (!same) {
+            requireText(node, "permanentAddress", 5, 300, errors);
+        }
+
+        // THE EMAIL IS OPTIONAL, BUT IF IT IS GIVEN IT MUST LOOK LIKE ONE.
+        String email = optionalText(node, "email");
+        if (email != null && !email.matches("^[^@\\s]+@[^@\\s]+\\.[^@\\s]+$")) {
+            errors.put("email", "must be a valid email address");
+        }
+    }
+
+    // ---------------------------------------------------------------------
+    //  ACCOUNT_TYPE
+    // ---------------------------------------------------------------------
+
+    /**
+     * Validates the account type.
+     *
+     * <p><strong>THE TENANT'S LIST WINS WHEN IT HAS ONE.</strong> The platform's default
+     * is the five types in the PRD, but a bank that offers only two must not have a
+     * customer able to pick one of the other three.
+     */
+    private void validateAccountType(String resultJson, Map<String, Object> config,
+            Map<String, String> errors) {
+
+        JsonNode node = readObject(resultJson, errors);
+        if (node == null) {
+            return;
+        }
+
+        String accountType = optionalText(node, "accountType");
+        if (accountType == null) {
+            errors.put("accountType", "is required");
+            return;
+        }
+
+        Set<String> allowed = accountTypesFrom(config);
+        if (!allowed.contains(accountType)) {
+            errors.put("accountType", "must be one of " + String.join(", ", allowed));
+        }
+    }
+
+    /**
+     * The account types the tenant offers.
+     *
+     * @param config the step's configuration
+     * @return the permitted account types
+     */
+    private Set<String> accountTypesFrom(Map<String, Object> config) {
+        if (config != null) {
+            Object offered = config.get("accountTypes");
+            if (offered instanceof List<?> list && !list.isEmpty()) {
+                Set<String> values = new LinkedHashSet<>();
+                for (Object entry : list) {
+                    if (entry != null) {
+                        values.add(String.valueOf(entry).toUpperCase());
+                    }
+                }
+                if (!values.isEmpty()) {
+                    return values;
+                }
+            }
+        }
+        return DEFAULT_ACCOUNT_TYPES;
+    }
+
+    // ---------------------------------------------------------------------
+    //  ACCOUNT_INFORMATION
+    // ---------------------------------------------------------------------
+
+    /**
+     * Validates the account's money side.
+     *
+     * <p><strong>THE CURRENCY DEFAULTS TO THE BANK'S.</strong> A bank that operates in one
+     * currency does not want the customer choosing, and the client offers the default as
+     * the selected value — but the server accepts a missing currency and records the
+     * default, so a client that does not send it still produces a valid account.
+     */
+    private void validateAccountInformation(String resultJson, Map<String, Object> config,
+            Map<String, String> errors) {
+
+        JsonNode node = readObject(resultJson, errors);
+        if (node == null) {
+            return;
+        }
+
+        String currency = optionalText(node, "currency");
+        if (currency == null) {
+            // THE MISSING CURRENCY IS NOT AN ERROR — THE ACCOUNT IS OPENED IN THE BANK'S
+            // CURRENCY. BUT IT IS NOT A REASON TO STOP LOOKING. An early return here
+            // would skip every other field, so a payload with no currency would never
+            // have its deposit, its mode or its statement preference checked — and a
+            // customer could open an account with an invalid mode of operation simply
+            // by leaving the currency out. The default is applied; the step goes on.
+        } else if (!currency.matches("^[A-Z]{3}$")) {
+            errors.put("currency", "must be a three-letter currency code");
+        }
+
+        JsonNode deposit = node.get("initialDeposit");
+        if (deposit != null && !deposit.isNull()) {
+            BigDecimal amount = asAmount(deposit);
+            if (amount == null) {
+                errors.put("initialDeposit", "must be a number");
+            } else if (amount.compareTo(MINIMUM_INITIAL_DEPOSIT) < 0
+                    || amount.compareTo(MAXIMUM_INITIAL_DEPOSIT) > 0) {
+                errors.put("initialDeposit", "must be between 0 and 10,000,000");
+            }
+        }
+
+        String mode = optionalText(node, "modeOfOperation");
+        if (mode != null && !MODE_OF_OPERATION.contains(mode.toUpperCase())) {
+            errors.put("modeOfOperation", "must be either SINGLE or JOINT");
+        }
+
+        String statement = optionalText(node, "statementPreference");
+        if (statement != null && !STATEMENT_PREFERENCES.contains(statement.toUpperCase())) {
+            errors.put("statementPreference", "must be either E_STATEMENT or PAPER");
+        }
+
+        if (node.has("smsAlert")) {
+            requireBoolean(node, "smsAlert", errors);
+        }
+    }
+
+    // ---------------------------------------------------------------------
+    //  NOMINEE_INFORMATION
+    // ---------------------------------------------------------------------
+
+    /**
+     * Validates the nominations.
+     *
+     * <p><strong>THE SHARES MUST TOTAL ONE HUNDRED.</strong> A nomination that accounts
+     * for ninety per cent of the balance leaves the bank with a gap it cannot pay out on,
+     * and one that accounts for a hundred and ten is not a nomination at all. So the
+     * total is checked, and the error names the total rather than the nominees.
+     *
+     * <p><strong>AND A NOMINEE UNDER EIGHTEEN NEEDS A GUARDIAN.</strong> A minor cannot
+     * hold a nomination in their own right, so the guardian's name and their relationship
+     * to the nominee are required.
+     *
+     * <p><strong>AND THE SHARE IS A WHOLE NUMBER OF PERCENT.</strong> Shares are recorded
+     * as percentages, and a share of a third of a percent is not a share of anything the
+     * bank could pay.
+     */
+    private void validateNominees(String resultJson, Map<String, String> errors) {
+
+        JsonNode node = readObject(resultJson, errors);
+        if (node == null) {
+            return;
+        }
+
+        JsonNode nominees = node.get("nominees");
+        if (nominees == null || nominees.isNull()) {
+            errors.put("nominees", "is required");
+            return;
+        }
+        if (!nominees.isArray()) {
+            errors.put("nominees", "must be a list of nominees");
+            return;
+        }
+        if (nominees.isEmpty()) {
+            errors.put("nominees", "must contain at least one nominee");
+            return;
+        }
+
+        BigDecimal total = BigDecimal.ZERO;
+        boolean totalValid = true;
+
+        for (int index = 0; index < nominees.size(); index++) {
+            JsonNode nominee = nominees.get(index);
+            String prefix = "nominees[" + index + "]";
+
+            if (!nominee.isObject()) {
+                errors.put(prefix, "must be an object");
+                totalValid = false;
+                continue;
+            }
+
+            requireText(nominee, "fullName", 3, 120, errors, prefix);
+            requireText(nominee, "relationship", 2, 40, errors, prefix);
+            requireText(nominee, "nidOrBirthCertificateNo", 4, 40, errors, prefix);
+            requireText(nominee, "address", 5, 300, errors, prefix);
+
+            LocalDate birthDate = dateOf(nominee, "dateOfBirth");
+            if (birthDate == null) {
+                errors.put(prefix + ".dateOfBirth", "is required and must be a date");
+            }
+
+            BigDecimal share = amountOf(nominee, "sharePercentage");
+            if (share == null) {
+                errors.put(prefix + ".sharePercentage", "is required and must be a number");
+                totalValid = false;
+            } else if (share.compareTo(BigDecimal.ZERO) < 0
+                    || share.compareTo(new BigDecimal("100")) > 0) {
+                errors.put(prefix + ".sharePercentage", "must be between 0 and 100");
+                totalValid = false;
+            } else if (share.stripTrailingZeros().scale() > 0) {
+                errors.put(prefix + ".sharePercentage", "must be a whole number of percent");
+                totalValid = false;
+            } else {
+                total = total.add(share);
+            }
+
+            // A NOMINEE WHO IS NOT EIGHTEEN NEEDS A GUARDIAN NAMED.
+            if (birthDate != null) {
+                int age = ageOn(birthDate);
+                if (age < GUARDIAN_AGE) {
+                    requireText(nominee, "guardianName", 3, 120, errors, prefix);
+                    requireText(nominee, "guardianRelationship", 2, 40, errors, prefix);
+                }
+            }
+        }
+
+        if (totalValid && total.compareTo(new BigDecimal("100")) != 0) {
+            errors.put("nominees", "the shares must add up to 100 — they add up to "
+                    + total.stripTrailingZeros().toPlainString());
+        }
+    }
+
+    /**
+     * The age a person was on their last birthday.
+     *
+     * @param birthDate their date of birth
+     * @return their age in years
+     */
+    private int ageOn(LocalDate birthDate) {
+        LocalDate today = LocalDate.now();
+        int age = today.getYear() - birthDate.getYear();
+        if (today.getMonthValue() < birthDate.getMonthValue()
+                || (today.getMonthValue() == birthDate.getMonthValue()
+                        && today.getDayOfMonth() < birthDate.getDayOfMonth())) {
+            age = age - 1;
+        }
+        return age;
+    }
+
+    // ---------------------------------------------------------------------
+    //  SERVICE_ENROLLMENT
+    // ---------------------------------------------------------------------
+
+    /**
+     * Validates the service choices.
+     *
+     * <p><strong>THE TERMS MUST BE ACCEPTED.</strong> Not "the terms must be read" — the
+     * customer has to tick the box, because the tick is what the bank holds as the
+     * customer's agreement, and a pre-ticked box is not an agreement.
+     */
+    private void validateServiceEnrollment(String resultJson, Map<String, String> errors) {
+
+        JsonNode node = readObject(resultJson, errors);
+        if (node == null) {
+            return;
+        }
+
+        requireBoolean(node, "internetBanking", errors);
+        requireBoolean(node, "mobileBanking", errors);
+        requireBoolean(node, "debitCard", errors);
+        requireBoolean(node, "smsBanking", errors);
+        requireBoolean(node, "eStatement", errors);
+
+        JsonNode terms = node.get("termsAccepted");
+        if (terms == null || terms.isNull()) {
+            errors.put("termsAccepted", "is required");
+        } else if (!terms.isBoolean()) {
+            errors.put("termsAccepted", "must be true or false");
+        } else if (!terms.asBoolean()) {
+            errors.put("termsAccepted", "must be accepted before the application can be sent");
+        }
+    }
+
+    // ---------------------------------------------------------------------
+    //  THE FIELD HELPERS
+    // ---------------------------------------------------------------------
+
+    /**
+     * Reads the payload as a JSON object.
+     *
+     * @param resultJson the payload, as JSON
+     * @param errors     the violations, to add to
+     * @return the object, or null if the payload is not one
+     */
+    private JsonNode readObject(String resultJson, Map<String, String> errors) {
+        if (resultJson == null || resultJson.isBlank()) {
+            errors.put("result", "is required");
+            return null;
+        }
+        JsonNode node;
+        try {
+            node = new com.fasterxml.jackson.databind.ObjectMapper().readTree(resultJson);
+        } catch (com.fasterxml.jackson.core.JsonProcessingException malformed) {
+            errors.put("result", "could not be read");
+            return null;
+        }
+        if (node == null || node.isMissingNode() || node.isNull() || !node.isObject()) {
+            errors.put("result", "must be an object");
+            return null;
+        }
+        return node;
+    }
+
+    /**
+     * Reads a string field, trimmed.
+     *
+     * @param node  the object
+     * @param field the field's name
+     * @return the value, or null
+     */
+    private String optionalText(JsonNode node, String field) {
+        JsonNode value = node.get(field);
+        if (value == null || value.isNull() || !value.isValueNode()) {
+            return null;
+        }
+        String text = value.asText().trim();
+        return text.isEmpty() ? null : text;
+    }
+
+    /**
+     * Requires a text field, and says what is wrong with it.
+     *
+     * @param node      the object
+     * @param field     the field's name
+     * @param minimum   the shortest acceptable value
+     * @param maximum   the longest acceptable value
+     * @param errors    the violations, to add to
+     * @param prefix    the field's path, for a field inside a list
+     */
+    private void requireText(JsonNode node, String field, int minimum, int maximum,
+            Map<String, String> errors, String prefix) {
+
+        String path = prefix == null ? field : prefix + "." + field;
+
+        JsonNode value = node.get(field);
+        if (value == null || value.isNull() || !value.isValueNode()) {
+            errors.put(path, "is required");
+            return;
+        }
+
+        String text = value.asText().trim();
+        if (text.isEmpty()) {
+            errors.put(path, "is required");
+            return;
+        }
+        if (text.length() < minimum) {
+            errors.put(path, "must be at least " + minimum + " characters");
+            return;
+        }
+        if (text.length() > maximum) {
+            errors.put(path, "must be at most " + maximum + " characters");
+        }
+    }
+
+    /**
+     * Requires a text field, and says what is wrong with it.
+     *
+     * @param node   the object
+     * @param field  the field's name
+     * @param minimum the shortest acceptable value
+     * @param maximum the longest acceptable value
+     * @param errors the violations, to add to
+     */
+    private void requireText(JsonNode node, String field, int minimum, int maximum,
+            Map<String, String> errors) {
+        requireText(node, field, minimum, maximum, errors, null);
+    }
+
+    /**
+     * Requires a date field, and says what is wrong with it.
+     *
+     * @param node   the object
+     * @param field  the field's name
+     * @param errors the violations, to add to
+     */
+    private void requireDate(JsonNode node, String field, Map<String, String> errors) {
+        if (dateOf(node, field) == null) {
+            errors.put(field, "is required and must be a date in the format YYYY-MM-DD");
+        }
+    }
+
+    /**
+     * Reads a date field.
+     *
+     * @param node  the object
+     * @param field the field's name
+     * @return the date, or null if it is absent or unreadable
+     */
+    private LocalDate dateOf(JsonNode node, String field) {
+        JsonNode value = node.get(field);
+        if (value == null || value.isNull() || !value.isTextual()) {
+            return null;
+        }
+        try {
+            return LocalDate.parse(value.asText().trim());
+        } catch (DateTimeParseException malformed) {
+            return null;
+        }
+    }
+
+    /**
+     * Requires a numeric field within a range.
+     *
+     * @param node    the object
+     * @param field   the field's name
+     * @param minimum the smallest acceptable value
+     * @param maximum the largest acceptable value
+     * @param errors  the violations, to add to
+     */
+    private void requireAmount(JsonNode node, String field, BigDecimal minimum,
+            BigDecimal maximum, Map<String, String> errors) {
+
+        JsonNode value = node.get(field);
+        if (value == null || value.isNull()) {
+            errors.put(field, "is required");
+            return;
+        }
+
+        BigDecimal amount = asAmount(value);
+        if (amount == null) {
+            errors.put(field, "must be a number");
+            return;
+        }
+        if (amount.compareTo(minimum) < 0 || amount.compareTo(maximum) > 0) {
+            errors.put(field, "must be between " + minimum.toPlainString()
+                    + " and " + maximum.toPlainString());
+        }
+    }
+
+    /**
+     * Reads a numeric field.
+     *
+     * @param node  the object
+     * @param field the field's name
+     * @return the amount, or null if it is absent or not a number
+     */
+    private BigDecimal amountOf(JsonNode node, String field) {
+        JsonNode value = node.get(field);
+        if (value == null || value.isNull()) {
+            return null;
+        }
+        return asAmount(value);
+    }
+
+    /**
+     * Reads a JSON value as an amount.
+     *
+     * @param value the value
+     * @return the amount, or null
+     */
+    private BigDecimal asAmount(JsonNode value) {
+        if (value.isNumber()) {
+            return value.decimalValue();
+        }
+        if (value.isTextual()) {
+            try {
+                return new BigDecimal(value.asText().trim());
+            } catch (NumberFormatException malformed) {
+                return null;
+            }
+        }
+        return null;
+    }
+
+    /**
+     * Requires a boolean field.
+     *
+     * @param node   the object
+     * @param field  the field's name
+     * @param errors the violations, to add to
+     */
+    private void requireBoolean(JsonNode node, String field, Map<String, String> errors) {
+        JsonNode value = node.get(field);
+        if (value == null || value.isNull()) {
+            errors.put(field, "is required");
+            return;
+        }
+        if (!value.isBoolean()) {
+            errors.put(field, "must be true or false");
+        }
+    }
+
+    /**
+     * Builds the refusal.
+     *
+     * <p><strong>THE DETAILS CARRY THE FIELDS, AND THE MESSAGE DOES NOT CARRY THE
+     * VALUES.</strong> The details are a map of field name to what is wrong with it — the
+     * shape a form renders field by field. The message says how many fields are wrong and
+     * names them, because a customer who is told "two fields are wrong" and sees which two
+     * can fix them, and one who is told a long sentence has to find the fields themselves.
+     *
+     * @param errors the violations, by field
+     * @return the refusal to throw
+     */
+    private com.ekyc.api.session.SessionExceptions.Unprocessable refusal(
+            Map<String, String> errors) {
+
+        List<String> fields = new ArrayList<>(errors.keySet());
+
+        String message;
+        if (fields.size() == 1) {
+            message = "One field is not valid: " + fields.get(0) + " — "
+                    + errors.get(fields.get(0)) + ".";
+        } else {
+            message = fields.size() + " fields are not valid: "
+                    + String.join(", ", fields) + ".";
+        }
+
+        Map<String, Object> details = new LinkedHashMap<>();
+        details.put("fields", Map.copyOf(errors));
+        details.put("invalidFields", fields);
+
+        return new com.ekyc.api.session.SessionExceptions.Unprocessable(
+                STEP_PAYLOAD_INVALID, message, details);
+    }
+}

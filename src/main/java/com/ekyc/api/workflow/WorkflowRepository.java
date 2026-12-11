@@ -61,8 +61,13 @@ public class WorkflowRepository {
             INSERT INTO workflow.kyc_applications
                 (client_id, session_id, customer_reference, status, review_model,
                  risk_score, risk_grade, branch_code, completed_steps, failed_at_step,
+                 questionnaire_answers, nid_result,
+                 customer_information, account_type, account_information,
+                 nominee_information, service_enrollment,
                  submitted_at, created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?::jsonb, ?, ?, now(), now())
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?::jsonb, ?, ?::jsonb, ?::jsonb,
+                    ?::jsonb, ?::jsonb, ?::jsonb, ?::jsonb, ?::jsonb,
+                    ?, now(), now())
             ON CONFLICT (session_id) DO NOTHING
             RETURNING id
             """;
@@ -79,6 +84,9 @@ public class WorkflowRepository {
     private static final String FIND_APPLICATION_SQL = """
             SELECT id, client_id, session_id, customer_reference, status, review_model,
                    risk_score, risk_grade, branch_code, completed_steps, failed_at_step,
+                   questionnaire_answers, nid_result,
+                   customer_information, account_type, account_information,
+                   nominee_information, service_enrollment,
                    submitted_at, created_at, updated_at, version
             FROM workflow.kyc_applications
             WHERE id = ?
@@ -93,6 +101,9 @@ public class WorkflowRepository {
     private static final String FIND_APPLICATION_BY_SESSION_SQL = """
             SELECT id, client_id, session_id, customer_reference, status, review_model,
                    risk_score, risk_grade, branch_code, completed_steps, failed_at_step,
+                   questionnaire_answers, nid_result,
+                   customer_information, account_type, account_information,
+                   nominee_information, service_enrollment,
                    submitted_at, created_at, updated_at, version
             FROM workflow.kyc_applications
             WHERE session_id = ?
@@ -451,6 +462,13 @@ public class WorkflowRepository {
                     resultSet.getString("branch_code"),
                     completedSteps(resultSet.getString("completed_steps")),
                     resultSet.getString("failed_at_step"),
+                    resultSet.getString("questionnaire_answers"),
+                    resultSet.getString("nid_result"),
+                    resultSet.getString("customer_information"),
+                    resultSet.getString("account_type"),
+                    resultSet.getString("account_information"),
+                    resultSet.getString("nominee_information"),
+                    resultSet.getString("service_enrollment"),
                     resultSet.getTimestamp("submitted_at") == null
                             ? null : resultSet.getTimestamp("submitted_at").toInstant(),
                     resultSet.getTimestamp("created_at").toInstant(),
@@ -620,6 +638,13 @@ public class WorkflowRepository {
      * @param branchCode        the branch it was routed to, or null
      * @param completedSteps    the steps that completed successfully
      * @param failedAtStep      the step it failed at, or null
+     * @param questionnaireAnswers the customer's questionnaire answers, as JSON, or null
+     * @param nidResult            the NID verification's result, as JSON, or null
+     * @param customerInformation  the customer's particulars, as JSON, or null
+     * @param accountType          the account type, as JSON, or null
+     * @param accountInformation   the account's money side, as JSON, or null
+     * @param nomineeInformation   the nominations, as JSON, or null
+     * @param serviceEnrollment    the service choices, as JSON, or null
      * @param submittedAt       when it was submitted
      * @return the new application's identifier, or empty if the session already has one
      */
@@ -633,6 +658,13 @@ public class WorkflowRepository {
             String branchCode,
             List<String> completedSteps,
             String failedAtStep,
+            String questionnaireAnswers,
+            String nidResult,
+            String customerInformation,
+            String accountType,
+            String accountInformation,
+            String nomineeInformation,
+            String serviceEnrollment,
             Instant submittedAt) {
 
         List<String> steps = completedSteps == null ? List.of() : completedSteps;
@@ -649,9 +681,32 @@ public class WorkflowRepository {
                 branchCode,
                 toJsonArray(steps),
                 failedAtStep,
+                toJsonbOrNull(questionnaireAnswers),
+                toJsonbOrNull(nidResult),
+                toJsonbOrNull(customerInformation),
+                toJsonbOrNull(accountType),
+                toJsonbOrNull(accountInformation),
+                toJsonbOrNull(nomineeInformation),
+                toJsonbOrNull(serviceEnrollment),
                 Timestamp.from(submittedAt));
 
         return inserted.isEmpty() ? Optional.empty() : Optional.of(inserted.get(0));
+    }
+
+    /**
+     * A JSON payload, or null.
+     *
+     * <p><strong>THE PAYLOAD IS PASSED THROUGH, NOT PARSED AND RE-SERIALISED.</strong> It
+     * is the customer's own JSON and the platform's step-result shape; the platform does
+     * not interpret it, so it must not re-shape it either. A blank payload is treated as
+     * no payload, because an empty string is not valid JSON and `?::jsonb` would refuse
+     * it.
+     *
+     * @param payload the JSON, or null
+     * @return the JSON, or null
+     */
+    private static String toJsonbOrNull(String payload) {
+        return payload == null || payload.isBlank() ? null : payload;
     }
 
     /**

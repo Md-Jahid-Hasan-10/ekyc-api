@@ -40,6 +40,9 @@ public class RecordRepository {
             session_id, application_id, client_id, customer_reference, status,
             failed_at_step, risk_score, risk_grade, branch_code, review_model,
             completed_steps, phone_masked, customer_email_masked,
+            questionnaire_answers, nid_result,
+            customer_information, account_type, account_information,
+            nominee_information, service_enrollment,
             created_at, updated_at, submitted_at
             """;
 
@@ -110,6 +113,13 @@ public class RecordRepository {
                 readCompletedSteps(resultSet.getString("completed_steps")),
                 resultSet.getString("phone_masked"),
                 resultSet.getString("customer_email_masked"),
+                resultSet.getString("questionnaire_answers"),
+                resultSet.getString("nid_result"),
+                resultSet.getString("customer_information"),
+                resultSet.getString("account_type"),
+                resultSet.getString("account_information"),
+                resultSet.getString("nominee_information"),
+                resultSet.getString("service_enrollment"),
                 submittedAt == null ? null : submittedAt.toInstant(),
                 createdAt == null ? null : createdAt.toInstant(),
                 updatedAt == null ? null : updatedAt.toInstant());

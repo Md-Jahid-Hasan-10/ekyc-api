@@ -38,6 +38,29 @@ import com.ekyc.contracts.domain.RiskGrade;
  * a stored value is a second vocabulary, and the second vocabulary is where the bug
  * lives. {@link #toContractStatus(Status)} is the single boundary between them.
  *
+ * <p><strong>THE STEP FACTS ARE COPIED AND NOT DERIVED, FOR THE SAME REASON.</strong> The
+ * customer's questionnaire answers and the NID result live in
+ * {@code session.step_results.result}, and the {@code ekyc_record_view} role holds NO
+ * privilege on that table. So the facts are copied ONCE, at submission, onto the
+ * application — which is what a maker and a checker read to decide the case. Without the
+ * copy, a reviewer approves a customer on the strength of a list of step NAMES, and the
+ * answers — the whole point of the questionnaire — never reach the person who has to act
+ * on them. Both are nullable: an application submitted before this copy existed carries
+ * NULL in both, which reads as "captured before the facts were recorded", which is true.
+ *
+ * <p><strong>AND THE FIVE ACCOUNT-OPENING FACTS ARE COPIED THE SAME WAY.</strong> The
+ * nine-step journey added five steps — the customer's particulars, the account type, the
+ * account's money side, the nominations and the service choices — and each one's payload
+ * is copied onto its own column. A maker asked to approve an account-opening application
+ * cannot judge it from "NOMINEE_INFORMATION completed": the question is whether the
+ * nomination is legally sound and whether the shares add up, and those are answers.
+ *
+ * <p><strong>THEY ARE FIVE COLUMNS AND NOT ONE BLOB, AND THAT IS THE SAME REASON AGAIN.</strong>
+ * They are separate facts, read separately, and separately optional: a tenant that
+ * enables four of the five steps and disables the fifth produces a case that carries four
+ * facts and a NULL — not a blob with a null member in it, because a blob with a null
+ * member is indistinguishable from a blob that was never filled in.
+ *
  * <p><strong>THE VERSION IS HOW MANY TIMES THE ROW HAS BEEN CHANGED SINCE IT WAS READ.</strong>
  * It is the optimistic-concurrency counter (task 9.3), and it is on the APPLICATION row
  * rather than on the append-only review and verdict tables because those rows never
@@ -57,6 +80,13 @@ public record KycApplication(
         String branchCode,
         List<String> completedSteps,
         String failedAtStep,
+        String questionnaireAnswers,
+        String nidResult,
+        String customerInformation,
+        String accountType,
+        String accountInformation,
+        String nomineeInformation,
+        String serviceEnrollment,
         Instant submittedAt,
         Instant createdAt,
         Instant updatedAt,

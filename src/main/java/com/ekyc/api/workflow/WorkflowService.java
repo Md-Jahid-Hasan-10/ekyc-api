@@ -71,6 +71,13 @@ public class WorkflowService {
      * @param riskScore         the risk score, or null
      * @param riskGrade         the risk grade, or null
      * @param branchCode        the branch it was routed to, or null
+     * @param questionnaireAnswers the customer's questionnaire answers, as JSON, or null
+     * @param nidResult            the NID verification's result, as JSON, or null
+     * @param customerInformation  the customer's particulars, as JSON, or null
+     * @param accountType          the account type, as JSON, or null
+     * @param accountInformation   the account's money side, as JSON, or null
+     * @param nomineeInformation   the nominations, as JSON, or null
+     * @param serviceEnrollment    the service choices, as JSON, or null
      */
     public record Submission(
             String customerReference,
@@ -78,7 +85,54 @@ public class WorkflowService {
             ReviewModel reviewModel,
             BigDecimal riskScore,
             RiskGrade riskGrade,
-            String branchCode) {
+            String branchCode,
+            String questionnaireAnswers,
+            String nidResult,
+            String customerInformation,
+            String accountType,
+            String accountInformation,
+            String nomineeInformation,
+            String serviceEnrollment) {
+
+        /**
+         * A submission with no step facts beyond the branch.
+         *
+         * <p><strong>THE SIX-ARGUMENT FORM IS KEPT, AND IT IS KEPT DELIBERATELY.</strong>
+         * The step facts are new, and the callers that do not have them — the workflow
+         * module's own tests, which build a case directly — say so by using this form.
+         * Overloading rather than replacing means a caller cannot accidentally present a
+         * case as carrying answers it does not have: the compiler asks.
+         */
+        public Submission(String customerReference,
+                List<String> completedSteps,
+                ReviewModel reviewModel,
+                BigDecimal riskScore,
+                RiskGrade riskGrade,
+                String branchCode) {
+            this(customerReference, completedSteps, reviewModel, riskScore, riskGrade,
+                    branchCode, null, null, null, null, null, null, null);
+        }
+
+        /**
+         * A submission with the questionnaire and the NID result but none of the
+         * account-opening steps.
+         *
+         * <p><strong>AND THIS EIGHT-ARGUMENT FORM, FOR THE SAME REASON.</strong> The five
+         * account-opening steps were added on 11 Dec 2026, and the callers that know
+         * about the questionnaire and the NID result but not about them say so by using
+         * this form.
+         */
+        public Submission(String customerReference,
+                List<String> completedSteps,
+                ReviewModel reviewModel,
+                BigDecimal riskScore,
+                RiskGrade riskGrade,
+                String branchCode,
+                String questionnaireAnswers,
+                String nidResult) {
+            this(customerReference, completedSteps, reviewModel, riskScore, riskGrade,
+                    branchCode, questionnaireAnswers, nidResult, null, null, null, null, null);
+        }
     }
 
     /**
@@ -137,6 +191,13 @@ public class WorkflowService {
                     submission.branchCode(),
                     submission.completedSteps(),
                     null,
+                    submission.questionnaireAnswers(),
+                    submission.nidResult(),
+                    submission.customerInformation(),
+                    submission.accountType(),
+                    submission.accountInformation(),
+                    submission.nomineeInformation(),
+                    submission.serviceEnrollment(),
                     now);
 
             if (applicationId.isEmpty()) {

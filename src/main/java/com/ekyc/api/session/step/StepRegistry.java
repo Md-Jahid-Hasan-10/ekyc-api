@@ -21,11 +21,37 @@ import org.springframework.stereotype.Component;
  *   LIVENESS           requires PHONE_OTP
  *   FACE_MATCH         requires LIVENESS and ID_VERIFICATION
  *   QUESTIONNAIRE      requires none
+ *   NID_VERIFICATION   requires PHONE_OTP
  *   PROOF_OF_ADDRESS   requires none      (stub)
  *   E_SIGNATURE        requires none      (stub)
  *   EMAIL_OTP          requires none
  *   BRANCH_DETAILS     requires none
  * </pre>
+ *
+ * <p><strong>AND THE FIVE ACCOUNT-OPENING STEPS, WHICH FORM A CHAIN.</strong> Added on
+ * 11 Dec 2026 for the nine-step journey. The platform's own default journey is:
+ *
+ * <pre>
+ *   1  PHONE_OTP
+ *   2  BRANCH_DETAILS
+ *   3  NID_VERIFICATION
+ *   4  CUSTOMER_INFORMATION     requires NID_VERIFICATION
+ *   5  ACCOUNT_TYPE             requires CUSTOMER_INFORMATION
+ *   6  ACCOUNT_INFORMATION      requires ACCOUNT_TYPE
+ *   7  NOMINEE_INFORMATION      requires ACCOUNT_INFORMATION
+ *   8  SERVICE_ENROLLMENT       requires NOMINEE_INFORMATION
+ *   9  QUESTIONNAIRE            requires SERVICE_ENROLLMENT
+ * </pre>
+ *
+ * <p><strong>THE CHAIN IS WHY THE RESUME LANDS IN THE RIGHT PLACE.</strong> The resume
+ * goes to the first INCOMPLETE step whose prerequisites are MET — not to the first
+ * incomplete step by position. A customer who has done the first three steps therefore
+ * lands on CUSTOMER_INFORMATION, because it is the first step in the chain whose
+ * prerequisite has passed, and every step after it has a prerequisite that has not.
+ *
+ * <p><strong>AND QUESTIONNAIRE IS LAST, NOT FOURTH.</strong> The questionnaire asks why
+ * the customer wants the account, and the account-opening steps are what the answer is
+ * about — so it is asked after them, once the customer knows what they are opening.
  *
  * <p><strong>WHY THE GRAPH LIVES HERE AND NOT IN THE CONFIGURATION.</strong> A tenant
  * configures WHICH steps run and whether a step may be skipped. It does not configure the
@@ -153,9 +179,29 @@ public class StepRegistry {
                         List.of(StepType.LIVENESS, StepType.ID_VERIFICATION),
                         true, 3, true, false, "selfieReference", "similarityScore"),
 
-                // QUESTIONNAIRE — no prerequisites.
-                new StepDefinition(StepType.QUESTIONNAIRE, List.of(),
+                // QUESTIONNAIRE — LAST in the nine-step journey.
+                //
+                // The PRD's graph gives it no prerequisites, and that was right when the
+                // questionnaire was the last thing the customer did. It is not right now:
+                // the questionnaire asks why the customer wants the account, and the
+                // account-opening steps are what the answer is about. So it now requires
+                // SERVICE_ENROLLMENT — the last of the chain — and the customer reaches it
+                // at the end.
+                new StepDefinition(StepType.QUESTIONNAIRE,
+                        List.of(StepType.SERVICE_ENROLLMENT),
                         true, 3, false, false, "answers", "answers"),
+
+                // NID_VERIFICATION — requires the phone.
+                //
+                // The customer shows the camera their national identity document. It
+                // requires the phone because an identity check on an unbound session has
+                // nobody to attach the result to, and the phone is what binds a session
+                // to a customer.
+                //
+                // Retryable, like the document capture: a customer who held the card at
+                // the wrong angle tries again, and that is not an exception.
+                new StepDefinition(StepType.NID_VERIFICATION, List.of(StepType.PHONE_OTP),
+                        true, 3, true, false, "nidImage", "nidResult"),
 
                 // PROOF_OF_ADDRESS — a stub in V1.
                 new StepDefinition(StepType.PROOF_OF_ADDRESS, List.of(),
@@ -171,7 +217,43 @@ public class StepRegistry {
 
                 // BRANCH_DETAILS — mandatory for every application.
                 new StepDefinition(StepType.BRANCH_DETAILS, List.of(),
-                        false, 1, false, true, "branchCode", "branchId"));
+                        false, 1, false, true, "branchCode", "branchId"),
+
+                // CUSTOMER_INFORMATION — requires the identity check.
+                //
+                // The five account-opening steps form a CHAIN, and each one requires the
+                // one before it. The chain is what makes the order the order: the
+                // prerequisites are what the runtime ENFORCES, and a step whose
+                // prerequisite has not passed refuses to open.
+                //
+                // So a customer who has done PHONE_OTP, BRANCH_DETAILS and
+                // NID_VERIFICATION is sent to CUSTOMER_INFORMATION — which is exactly
+                // where the resume has to send them, because the resume goes to the
+                // first INCOMPLETE step whose prerequisites are met, and
+                // CUSTOMER_INFORMATION is the first such step in the chain.
+                new StepDefinition(StepType.CUSTOMER_INFORMATION,
+                        List.of(StepType.NID_VERIFICATION),
+                        true, 3, false, false, "customerInformation", "customerInformation"),
+
+                // ACCOUNT_TYPE — requires the customer's particulars.
+                new StepDefinition(StepType.ACCOUNT_TYPE,
+                        List.of(StepType.CUSTOMER_INFORMATION),
+                        true, 3, false, false, "accountType", "accountType"),
+
+                // ACCOUNT_INFORMATION — requires the account type.
+                new StepDefinition(StepType.ACCOUNT_INFORMATION,
+                        List.of(StepType.ACCOUNT_TYPE),
+                        true, 3, false, false, "accountInformation", "accountInformation"),
+
+                // NOMINEE_INFORMATION — requires the account information.
+                new StepDefinition(StepType.NOMINEE_INFORMATION,
+                        List.of(StepType.ACCOUNT_INFORMATION),
+                        true, 3, false, false, "nominees", "nominees"),
+
+                // SERVICE_ENROLLMENT — requires the nominations.
+                new StepDefinition(StepType.SERVICE_ENROLLMENT,
+                        List.of(StepType.NOMINEE_INFORMATION),
+                        true, 3, false, false, "services", "services"));
     }
 
     /**

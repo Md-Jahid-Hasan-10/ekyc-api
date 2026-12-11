@@ -318,13 +318,29 @@ class ReviewRecordControllerIT {
         // THE CLIENT'S `ReviewRecord` DECLARES EXACTLY THESE FIELDS. A renamed or missing
         // field is a field the client reads as `undefined`, and the reviewer's page would
         // show a blank row with no error.
+        //
+        // THE LIST IS A COPY OF THE CLIENT'S INTERFACE, AND IT HAS TO BE KEPT IN STEP
+        // WITH IT BY HAND. The API repository cannot read the web client's source: the
+        // pipeline checks out the API and the contracts, and the web repository is not
+        // among them — so there is nothing here that could read `reviewApi.ts` and
+        // compare. That makes this list a LINK between two repositories, and a link that
+        // is only checked by one side is not checked at all.
+        //
+        // So it is kept here as the shape the client promises, and the seven fields the
+        // account-opening journey added are part of it. A field the API returns that the
+        // client does not declare is a field the client silently ignores; a field the
+        // client declares that the API does not return is a field the client reads as
+        // `undefined`. Both are failures, and this assertion catches both.
         assertThat(fields)
                 .as("the staff route serves the same record the bank route serves — the "
                         + "client's ReviewRecord interface declares exactly these")
                 .containsExactly("recordId", "sessionId", "applicationId", "customerReference",
                         "status", "verdict", "decisionSource", "riskGrade", "riskScore",
                         "branchCode", "completedSteps", "failedAtStep", "phoneMasked",
-                        "customerEmailMasked", "decision", "trail", "submittedAt", "decidedAt");
+                        "customerEmailMasked", "questionnaireAnswers", "nidResult",
+                        "customerInformation", "accountType", "accountInformation",
+                        "nomineeInformation", "serviceEnrollment",
+                        "decision", "trail", "submittedAt", "decidedAt");
 
         assertThat(data.get("recordId").asText()).isEqualTo(sessionId.toString());
         assertThat(data.get("customerReference").asText()).isEqualTo("CUST-SHAPE");
