@@ -116,4 +116,25 @@ public final class ClientRequests {
             List<String> events,
             String status) {
     }
+
+    /**
+     * The KYC-steps request — the list of steps the tenant asks its customers for.
+     *
+     * <p><strong>THE LIST IS THE WHOLE REQUEST, AND IT IS NOT A PARTIAL UPDATE.</strong>
+     * A PUT replaces the setting, so the list names every step that is on. A partial
+     * update would have to carry a second field saying which of the listed steps the caller
+     * meant to switch off, and two ways of saying the same thing is two ways of saying it
+     * wrongly.
+     *
+     * <p><strong>PHONE_OTP IS NOT A FIELD, BUT IT IS STILL REQUIRED.</strong> The
+     * mandatory step cannot be expressed as something the caller turns off — there is no
+     * flag for it — and a request that omits it is refused. The floor is stated twice on
+     * purpose: the request record cannot disable it, and the service refuses a list that
+     * does not contain it.
+     *
+     * @param enabledSteps the names of the steps that are on
+     */
+    public record UpdateKycSteps(
+            @NotEmpty List<String> enabledSteps) {
+    }
 }

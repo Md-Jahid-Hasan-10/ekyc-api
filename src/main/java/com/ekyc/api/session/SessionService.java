@@ -8,8 +8,11 @@ import com.ekyc.api.session.uniqueness.UniquenessRepository;
 import java.security.SecureRandom;
 import java.sql.Timestamp;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.Base64;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
 import org.slf4j.Logger;
@@ -116,6 +119,26 @@ public class SessionService {
             FROM client.module_config
             WHERE config_version_id = ? AND client_id = ?
             ORDER BY position
+            """;
+
+    /**
+     * The tenant's own choice of which steps its customers are asked for.
+     *
+     * <p><strong>THIS IS THE TENANT'S TOGGLE, AND IT IS SEPARATE FROM THE CONFIGURATION
+     * VERSION'S.</strong> The configuration version says what the bank's published product
+     * contains; this says which of those steps this bank's console administrator has
+     * switched on. The two answer different questions, and a session is pinned by the
+     * AND of them — a step runs when the configuration offers it AND the tenant has it
+     * on.
+     *
+     * <p>This runs on the CLIENT pool, for the same reason the published-version lookup
+     * and the module lookup do: the table lives in the {@code client} schema, which the
+     * session role cannot read.
+     */
+    private static final String TENANT_KYC_STEPS_SQL = """
+            SELECT step_type, enabled
+            FROM client.tenant_kyc_steps
+            WHERE client_id = ?
             """;
 
     /**
@@ -890,6 +913,22 @@ public class SessionService {
      * and the configuration's own dependency list — which the publish-time check has
      * already validated against the registry.
      *
+     * <p><strong>AND THE TENANT'S OWN TOGGLE IS APPLIED HERE — THE AND OF TWO SOURCES.</strong>
+     * A step runs in this session when the published configuration OFFERS it AND the
+     * tenant's administrator has it ON. The configuration says what the bank has
+     * published; the tenant setting says what this bank asks its customers today. Reading
+     * only the configuration would ignore the administrator's choice; reading only the
+     * tenant setting would ignore what the bank has actually published. So the pinned
+     * {@code enabled} flag is the AND of the two.
+     *
+     * <p><strong>AND THE TENANT'S ABSENCE IS NOT A REFUSAL.</strong> A tenant with no row
+     * for a step — one created before the migration, or by a path that did not write the
+     * rows — gets the step ENABLED. The migration backfilled every existing tenant with
+     * all eight on, so "no row" means "the setting was never recorded", and the platform's
+     * default is all eight on. Treating a missing row as off would silently strip a
+     * customer's journey — the worst kind of failure, because it looks like the bank
+     * asked for it.
+     *
      * <p><strong>AN EMPTY CONFIGURATION IS A REFUSAL, NOT AN EMPTY JOURNEY.</strong> A
      * configuration with no modules would produce a session whose journey cannot start,
      * and every step would be refused as "not in this session" — a confusing refusal for
@@ -917,7 +956,64 @@ public class SessionService {
         if (steps.isEmpty()) {
             throw new SessionExceptions.PublishedConfigHasNoModules();
         }
-        return steps;
+
+        Map<String, Boolean> tenantSteps = tenantKycSteps(clientId);
+
+        List<PinnedStep> pinned = new ArrayList<>(steps.size());
+        for (PinnedStep step : steps) {
+            boolean enabledByTenant = tenantSteps.getOrDefault(step.stepType().name(), true);
+            boolean enabled = step.enabled() && enabledByTenant;
+
+            // A STEP THAT IS OUT OF THE JOURNEY IS NOT REQUIRED EITHER.
+            //
+            // The session table's own constraint says it: "a REQUIRED step cannot be
+            // DISABLED — storing that state would mean storing a journey that can never
+            // complete". So a step the tenant has switched off cannot keep the
+            // configuration version's `required` flag — the write would be refused by the
+            // database, and the customer could not start a journey at all.
+            //
+            // The tenant's choice is the one that wins: the configuration version says
+            // "NID_VERIFICATION is required", and the tenant's administrator says "we do
+            // not ask for it". A step that is not asked for is not required — and the
+            // journey that results is a shorter journey, not a broken one.
+            boolean required = step.required() && enabled;
+
+            pinned.add(new PinnedStep(
+                    step.stepType(),
+                    step.position(),
+                    required,
+                    enabled,
+                    step.dependsOnJson()));
+        }
+
+        return pinned;
+    }
+
+    /**
+     * The tenant's own step switches, keyed by step type.
+     *
+     * <p><strong>THIS READS THE CLIENT POOL, INSIDE THE CLIENT SCOPE.</strong> The table
+     * lives in the {@code client} schema, and the tenant setting is transaction-scoped —
+     * so reading it on the session pool would find no rows, and the read would fail
+     * SILENTLY, with the journey quietly falling back to "all eight on" for every
+     * customer. This is the same class of defect as D73, and it is the reason the read
+     * carries its own scope rather than joining the session's.
+     *
+     * @param clientId the tenant
+     * @return each step's switch, missing steps meaning "on"
+     */
+    private Map<String, Boolean> tenantKycSteps(UUID clientId) {
+        return clientTenantScope.inScope(clientId, () -> {
+            Map<String, Boolean> switches = new LinkedHashMap<>();
+            clientJdbcTemplate.query(
+                    TENANT_KYC_STEPS_SQL,
+                    resultSet -> {
+                        switches.put(resultSet.getString("step_type"),
+                                resultSet.getBoolean("enabled"));
+                    },
+                    clientId);
+            return switches;
+        });
     }
 
     /**

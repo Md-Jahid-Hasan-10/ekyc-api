@@ -94,7 +94,17 @@ public class ClientAuditService {
         COMPLIANCE_POLICY_CHANGED,
 
         /** A retention window was changed. */
-        RETENTION_CHANGED
+        RETENTION_CHANGED,
+
+        /**
+         * The set of KYC steps the tenant asks its customers for was changed.
+         *
+         * <p><strong>IT HAS ITS OWN TYPE, AND NOT A SHARE OF A GENERIC ONE.</strong> The
+         * old and new values are the two LISTS of step types, and a caller asking "did
+         * this bank ever stop asking for the nominee information?" needs to find that ONE
+         * change — not every configuration change and then read each one.
+         */
+        KYC_STEPS_CHANGED
     }
 
     /**

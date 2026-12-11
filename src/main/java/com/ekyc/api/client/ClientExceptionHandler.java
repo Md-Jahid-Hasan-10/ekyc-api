@@ -71,8 +71,17 @@ import org.springframework.web.bind.annotation.RestControllerAdvice;
  * ({@code ErrorMappingIT}) — a unit test of the handler methods could not have caught it,
  * because it proves the handler BUILDS a response and proves nothing about whether the
  * handler is ever REACHED.
+ *
+ * <p><strong>AND THE SCOPE LIST NAMES EVERY CONTROLLER THAT THROWS ONE OF THESE.</strong>
+ * {@code assignableTypes} is not a filter — it is the ADVICE'S APPLICABILITY. A controller
+ * that is not named here gets no advice at all, so its designed refusal falls through to
+ * the catch-all and comes back as {@code 500 internal.error}: a caller that asked for an
+ * impossible step list would be told the platform had an internal fault. So
+ * {@link KycStepsController} is named here too, because it refuses an unknown step and a
+ * missing mandatory step by name.
  */
-@RestControllerAdvice(assignableTypes = {ClientController.class, PlatformClientController.class})
+@RestControllerAdvice(assignableTypes = {ClientController.class, PlatformClientController.class,
+        KycStepsController.class})
 @Order(Ordered.HIGHEST_PRECEDENCE + 100)
 public class ClientExceptionHandler {
 

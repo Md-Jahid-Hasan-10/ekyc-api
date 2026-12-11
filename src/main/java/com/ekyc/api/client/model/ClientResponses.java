@@ -130,4 +130,46 @@ public final class ClientResponses {
             endpoints = endpoints == null ? List.of() : List.copyOf(endpoints);
         }
     }
+
+    /**
+     * One step, as the tenant console sees it.
+     *
+     * <p><strong>THE DISPLAY NAME IS HERE AND NOT ONLY IN THE WEB APP.</strong> The
+     * platform knows what each step is, and the name it shows is the platform's — the same
+     * name the customer sees on their own screen. If the console had to look the name up
+     * somewhere else, the two screens could disagree about what a step is called, and a
+     * tenant administrator switching off "NID_VERIFICATION" would have to match a code
+     * against a label by eye.
+     *
+     * @param id          the step's name — the platform's own vocabulary
+     * @param displayName what the step is called
+     * @param order       the step's position in the fixed journey, zero-based
+     * @param enabled     whether the tenant asks its customers for this step
+     * @param mandatory   whether the tenant may switch this step off
+     */
+    public record KycStepView(
+            String id,
+            String displayName,
+            int order,
+            boolean enabled,
+            boolean mandatory) {
+    }
+
+    /**
+     * The tenant's KYC-steps setting — all eight steps, in the fixed order.
+     *
+     * <p><strong>ALL EIGHT ARE ALWAYS IN THE RESPONSE, ENABLED OR NOT.</strong> The
+     * console has to show every step so the tenant administrator can switch one back on,
+     * and a response carrying only the enabled steps could not be rendered as a list of
+     * switches. So the list is the complete set, and the {@code enabled} flag on each row
+     * says whether it is on.
+     *
+     * @param steps the eight steps, in the fixed order
+     */
+    public record KycStepsView(List<KycStepView> steps) {
+
+        public KycStepsView {
+            steps = steps == null ? List.of() : List.copyOf(steps);
+        }
+    }
 }

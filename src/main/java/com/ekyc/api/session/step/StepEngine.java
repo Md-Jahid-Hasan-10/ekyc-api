@@ -8,6 +8,7 @@ import com.ekyc.contracts.domain.ReasonCode;
 import com.ekyc.contracts.domain.StepType;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -777,7 +778,26 @@ public class StepEngine {
     private Map<String, Object> savedData(UUID clientId, UUID sessionId) {
         Map<String, Object> saved = new LinkedHashMap<>();
 
+        // THE JOURNEY'S OWN STEPS, AND ONLY THOSE.
+        //
+        // The saved answers are what the customer's screen is rebuilt from — and a screen
+        // that is rebuilt from a step's answer PREFILLS that step's fields. So an answer
+        // for a step outside this journey must not be handed over: the customer would be
+        // shown fields they are not being asked for, filled in from a question they were
+        // never asked.
+        //
+        // For a step the tenant switched off this cannot happen anyway — a disabled step
+        // has no result rows, because every writer of a result is gated on `enabled`. But
+        // the guard is here rather than relying on that invariant holding at every write
+        // site: the invariant is a property of the writers, and this is a property of the
+        // reader, and a reader that does not check cannot be wrong about it.
+        Set<StepType> inJourney = journeySteps(sessionId);
+
         for (StepType stepType : StepType.values()) {
+            if (!inJourney.contains(stepType)) {
+                continue;
+            }
+
             Optional<SessionStepRepository.SavedResult> result =
                     repository.latestSuccessfulResult(sessionId, stepType);
 
@@ -1060,6 +1080,27 @@ public class StepEngine {
             List<StepView> completed = new ArrayList<>();
             StepView next = null;
 
+            // THE STEPS THAT ARE ACTUALLY IN THIS JOURNEY, AND THE ONES THAT WERE
+            // DELIBERATELY SWITCHED OFF.
+            //
+            // A step the tenant has switched off, or one the platform has retired, is
+            // not part of this journey. The sets are built before the loop, because the
+            // availability check needs them: a step's prerequisites are satisfied by the
+            // steps that are IN the journey, and by the steps the tenant switched off —
+            // but NOT by the steps the bank never offered, which are simply absent.
+            Set<StepType> inJourney = new HashSet<>();
+            for (SessionStep step : steps) {
+                if (step.enabled() && registry.isActive(step.stepType())) {
+                    inJourney.add(step.stepType());
+                }
+            }
+            Set<StepType> switchedOff = new HashSet<>();
+            for (SessionStep step : steps) {
+                if (!step.enabled()) {
+                    switchedOff.add(step.stepType());
+                }
+            }
+
             for (SessionStep step : steps) {
                 if (!step.enabled()) {
                     continue;
@@ -1077,14 +1118,36 @@ public class StepEngine {
                 if (!registry.isActive(step.stepType())) {
                     continue;
                 }
-                StepView view = toView(step, stepConfig);
+
+                // THE INDEX IS THE POSITION IN THE ENABLED LIST — NOT THE STEP'S OWN
+                // POSITION IN THE PUBLISHED CONFIGURATION.
+                //
+                // The client walks the journey by INDEX: it does
+                // `steps[nextStep.index]`, and it sets its pointer to that number. So the
+                // index has to be a position in the very list the client was given.
+                //
+                // The step's own position is a different number. It is where the step
+                // sits in the bank's published configuration — a value from 0 to 7 naming
+                // a place in the platform's eight-step order — and it SURVIVES a step
+                // being switched off. So with NID_VERIFICATION (position 2) off, the
+                // enabled list carried the indices 0, 1, 3, 4, 5, 6, 7, and the customer
+                // who had just done the branch was pointed at index 3 — which in the
+                // client's SEVEN-element array is ACCOUNT_TYPE, not
+                // CUSTOMER_INFORMATION. The customer would have been shown the wrong
+                // screen, and the server would have refused whatever they submitted to
+                // it.
+                //
+                // So the index is renumbered here, contiguously from zero, as the list is
+                // built. The order is unchanged — the list is still in the bank's order —
+                // and only the numbering is made dense.
+                StepView view = toView(step, stepConfig, enabled.size());
                 enabled.add(view);
                 if (step.status().isComplete()) {
                     completed.add(view);
                 }
                 if (next == null
                         && !step.status().isComplete()
-                        && isAvailable(step.stepType(), passed)) {
+                        && isAvailable(step.stepType(), passed, inJourney, switchedOff)) {
                     next = view;
                 }
             }
@@ -1190,12 +1253,85 @@ public class StepEngine {
             return unmet;
         }
         Set<StepType> passed = Set.copyOf(repository.passedSteps(sessionId));
+        Set<StepType> inJourney = journeySteps(sessionId);
+        Set<StepType> switchedOff = switchedOffSteps(sessionId);
         for (StepType prerequisite : definition.prerequisites()) {
+            // A PREREQUISITE THE TENANT SWITCHED OFF IS NOT UNMET.
+            //
+            // The registry says CUSTOMER_INFORMATION requires NID_VERIFICATION. When the
+            // tenant's administrator switches NID_VERIFICATION off, that requirement has
+            // no referent in this session — the customer is never asked for it, so it can
+            // never be passed, and the customer would be stranded on a step they can
+            // never reach. Treating the switched-off step as satisfied is what makes
+            // "turn off the identity check" a thing the platform can actually do.
+            //
+            // BUT A PREREQUISITE THE BANK NEVER OFFERED IS STILL UNMET. "Switched off" and
+            // "never configured" both leave the step out of the journey, and they are not
+            // the same fact. A bank whose configuration lists FACE_MATCH without ever
+            // listing LIVENESS has published a journey whose face match can never run —
+            // and the platform must not wave the customer through a step the bank never
+            // set up. The distinction is in the session's own rows: a step the tenant
+            // switched off is still PINNED, with `enabled = false`; a step the bank never
+            // configured has no row at all.
+            if (switchedOff.contains(prerequisite)) {
+                continue;
+            }
+            if (!inJourney.contains(prerequisite)) {
+                // NOT PINNED AT ALL — THE BANK NEVER OFFERED IT.
+                unmet.add(prerequisite);
+                continue;
+            }
             if (!passed.contains(prerequisite)) {
                 unmet.add(prerequisite);
             }
         }
         return unmet;
+    }
+
+    /**
+     * The step types this session's journey actually contains.
+     *
+     * <p><strong>ENABLED AND ACTIVE.</strong> A step the tenant switched off is not in the
+     * journey; a step the platform has retired is not in the journey either, even though
+     * the session's pinned rows still carry it.
+     *
+     * @param sessionId the session
+     * @return the step types in the journey
+     */
+    private Set<StepType> journeySteps(UUID sessionId) {
+        Set<StepType> inJourney = new HashSet<>();
+        for (SessionStep step : repository.steps(sessionId)) {
+            if (step.enabled() && registry.isActive(step.stepType())) {
+                inJourney.add(step.stepType());
+            }
+        }
+        return inJourney;
+    }
+
+    /**
+     * The step types this session was PINNED WITH, but that are switched off.
+     *
+     * <p><strong>THE DIFFERENCE BETWEEN "SWITCHED OFF" AND "NEVER OFFERED".</strong> A
+     * session pins a row for every step the bank's configuration lists, and a step the
+     * tenant's administrator has switched off is pinned with {@code enabled = false}. A
+     * step the bank's configuration never listed has no row at all.
+     *
+     * <p>So this set is the answer to "which steps did somebody deliberately turn off?"
+     * — and it is the set whose absence satisfies a prerequisite. The two facts are
+     * different, and the platform must not confuse them: a step nobody asked for is
+     * <em>withheld</em>, and a withheld step is not a satisfied prerequisite.
+     *
+     * @param sessionId the session
+     * @return the pinned-but-disabled step types
+     */
+    private Set<StepType> switchedOffSteps(UUID sessionId) {
+        Set<StepType> switchedOff = new HashSet<>();
+        for (SessionStep step : repository.steps(sessionId)) {
+            if (!step.enabled()) {
+                switchedOff.add(step.stepType());
+            }
+        }
+        return switchedOff;
     }
 
     /**
@@ -1211,8 +1347,21 @@ public class StepEngine {
      * possible outcome: the platform tells the customer to do something and then refuses to
      * let them do it. The session row's {@code depends_on} is the tenant's copy, validated
      * against the registry at publish time; the registry is what is enforced.
+     *
+     * <p><strong>AND A PREREQUISITE THE TENANT SWITCHED OFF IS SATISFIED.</strong> The same
+     * rule as {@link #unmetPrerequisites}, applied to the "is it available" question: a
+     * step whose prerequisite was deliberately switched off is available, because the
+     * journey does not ask for that prerequisite at all. A prerequisite the bank never
+     * offered is a different fact, and it leaves the step unavailable.
+     *
+     * @param stepType    the step
+     * @param passed      the steps that have passed
+     * @param inJourney   the steps this journey contains
+     * @param switchedOff the steps this journey was pinned with but that are switched off
+     * @return whether the step can be attempted now
      */
-    private boolean isAvailable(StepType stepType, Set<StepType> passed) {
+    private boolean isAvailable(StepType stepType, Set<StepType> passed, Set<StepType> inJourney,
+            Set<StepType> switchedOff) {
         StepDefinition definition = registry.find(stepType).orElse(null);
         if (definition == null) {
             // A step the platform does not know cannot be attempted, so it is not
@@ -1222,6 +1371,16 @@ public class StepEngine {
             return false;
         }
         for (StepType prerequisite : definition.prerequisites()) {
+            // THE SAME RULE AS THE GATE — SEE {@link #unmetPrerequisites}. A prerequisite
+            // the tenant switched off is satisfied; a prerequisite the bank never offered
+            // is not. The two must answer alike, or the platform would offer the customer
+            // a step the gate then refuses.
+            if (switchedOff.contains(prerequisite)) {
+                continue;
+            }
+            if (!inJourney.contains(prerequisite)) {
+                return false;
+            }
             if (!passed.contains(prerequisite)) {
                 return false;
             }
@@ -1249,13 +1408,20 @@ public class StepEngine {
     /**
      * The view of a step.
      *
+     * <p><strong>THE INDEX IS PASSED IN, NOT READ FROM THE STEP.</strong> The step's own
+     * position names where it sits in the bank's published configuration, and it survives
+     * a step being switched off — so it is not an index into the list of steps the
+     * customer is walking. The caller knows that list's length as it builds it, and that
+     * is the number the client will use to walk it.
+     *
      * @param step       the step
      * @param stepConfig the per-step configuration, keyed by step type
+     * @param index      the step's position in the enabled list
      * @return the view
      */
     private StepView toView(SessionStep step,
-            Map<StepType, Map<String, Object>> stepConfig) {
-        return new StepView(step.stepType(), step.position(), step.required(),
+            Map<StepType, Map<String, Object>> stepConfig, int index) {
+        return new StepView(step.stepType(), index, step.required(),
                 step.status().isComplete(), step.attempts(), step.dependsOn(),
                 stepConfig.getOrDefault(step.stepType(), Map.of()));
     }
@@ -1463,7 +1629,7 @@ public class StepEngine {
      * server, where the review record needs it.
      *
      * @param type          which step
-     * @param index         its position in the pinned order
+     * @param index         its position in the list of enabled steps, counting from zero
      * @param required      whether the journey cannot complete without it
      * @param completed     whether the customer has finished it
      * @param attempts      how many times it has been attempted
