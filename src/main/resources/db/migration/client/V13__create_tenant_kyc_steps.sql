@@ -94,8 +94,43 @@
 --  this migration and the behaviour after it are the same, and the
 --  setting is a NEW thing that defaults to what was already true.
 -- =====================================================================
+--
+--  WHY THIS MIGRATION IS RE-RUNNABLE
+--
+--  Every statement below is written so that running it twice is the same
+--  as running it once. That is not decoration: a developer who applies a
+--  migration by hand — to look at it, to test a statement, to unblock
+--  something — leaves the DATABASE in the state the migration would have
+--  produced and the FLYWAY HISTORY in the state it would not have.
+--
+--  The next boot then finds the table already there and the migration's
+--  `CREATE TABLE` says "relation already exists", and the API does not
+--  start. The developer is left with a platform that will not boot and a
+--  migration that cannot fix itself.
+--
+--  So the statements are idempotent, and each one says WHY it is:
+--
+--    * `CREATE TABLE IF NOT EXISTS` — and the rest of the table's shape
+--      (the CHECK, the index, the policy) is applied by statements that
+--      are themselves repeatable;
+--    * `DROP POLICY IF EXISTS` before `CREATE POLICY` — a policy cannot be
+--      created twice, and dropping the one that is there and recreating it
+--      leaves the same policy with the same body;
+--    * `CREATE INDEX IF NOT EXISTS`;
+--    * `INSERT ... ON CONFLICT DO NOTHING` for the backfill — the backfill
+--      must not duplicate a row that is already there;
+--    * `DROP CONSTRAINT` before `ADD CONSTRAINT` — the constraint is
+--      replaced rather than added, so the statement repeats;
+--    * `GRANT` — repeatable by definition.
+--
+--  AND THE CONSEQUENCE FOR THE AUDIT CONSTRAINT. It is DROPPED and
+--  re-ADDED, so running this twice leaves exactly one constraint with
+--  exactly the right list. A migration that only ADDED the value would
+--  fail on the second run, and would also fail on a database where the
+--  constraint had already been widened by hand.
+-- =====================================================================
 
-CREATE TABLE client.tenant_kyc_steps (
+CREATE TABLE IF NOT EXISTS client.tenant_kyc_steps (
     -- The tenant these rows belong to.
     client_id uuid NOT NULL REFERENCES client.clients (id) ON DELETE CASCADE,
 
@@ -135,7 +170,10 @@ CREATE TABLE client.tenant_kyc_steps (
 
 -- The lookup path: "this tenant's steps, in journey order". The
 -- position carries the ordering so the query does not sort.
-CREATE INDEX idx_tenant_kyc_steps_client_position
+--
+-- `IF NOT EXISTS` so the migration is re-runnable — an index that is
+-- already there is the index this statement would have made.
+CREATE INDEX IF NOT EXISTS idx_tenant_kyc_steps_client_position
     ON client.tenant_kyc_steps (client_id, position);
 
 ALTER TABLE client.tenant_kyc_steps ENABLE ROW LEVEL SECURITY;
@@ -143,6 +181,12 @@ ALTER TABLE client.tenant_kyc_steps FORCE ROW LEVEL SECURITY;
 
 -- ONE policy, with BOTH clauses. See V3's header for why both are
 -- written out rather than relying on the fallback.
+--
+-- THE POLICY IS DROPPED AND RECREATED, because a policy cannot be
+-- created twice. The body is identical either way, so the table's
+-- isolation is the same after the second run as after the first — which
+-- is the whole point of a re-runnable migration.
+DROP POLICY IF EXISTS tenant_isolation ON client.tenant_kyc_steps;
 CREATE POLICY tenant_isolation ON client.tenant_kyc_steps
     USING (client_id = NULLIF(current_setting('app.client_id', true), '')::uuid)
     WITH CHECK (client_id = NULLIF(current_setting('app.client_id', true), '')::uuid);
@@ -166,6 +210,13 @@ GRANT SELECT, INSERT, UPDATE ON client.tenant_kyc_steps TO ekyc_client_app;
 --  `INSERT ... SELECT` with a CROSS JOIN over the eight values, so
 --  the backfill is one statement and reads as what it is: every
 --  tenant, every step, on.
+--
+--  `ON CONFLICT DO NOTHING` so the backfill does not duplicate a row
+--  that is already there. A row that already exists was either written
+--  by an earlier run of this migration or by an administrator who has
+--  already chosen, and NEITHER may be overwritten by a backfill: the
+--  administrator's choice is the bank's decision, and the backfill is
+--  only the starting point.
 -- ---------------------------------------------------------------------
 INSERT INTO client.tenant_kyc_steps (client_id, step_type, enabled, position)
 SELECT c.id, s.step_type, true, s.position
@@ -179,7 +230,8 @@ CROSS JOIN (VALUES
     ('ACCOUNT_INFORMATION', 5),
     ('NOMINEE_INFORMATION', 6),
     ('SERVICE_ENROLLMENT', 7)
-) AS s(step_type, position);
+) AS s(step_type, position)
+ON CONFLICT (client_id, step_type) DO NOTHING;
 
 -- ---------------------------------------------------------------------
 --  THE AUDIT TRAIL'S CLOSED VALUE SET IS EXTENDED.
@@ -200,8 +252,27 @@ CROSS JOIN (VALUES
 --
 --  This is ADDITIVE. No column's type, meaning or nullability
 --  changes; the constraint's allowed set grows by one value.
+--
+--  AND THE DROP IS GUARDED, because Postgres has no
+--  `DROP CONSTRAINT IF EXISTS`. The constraint is dropped only when it
+--  is there, so the migration can run over a database where it has
+--  already been widened by hand — which is exactly the state a
+--  hand-applied migration leaves behind. Without the guard the second
+--  run would fail on the DROP rather than on the CREATE, and the
+--  developer would be looking in the wrong place.
 -- ---------------------------------------------------------------------
-ALTER TABLE client.client_change_audit DROP CONSTRAINT client_change_audit_change_type_check;
+DO $$
+BEGIN
+    IF EXISTS (
+        SELECT 1 FROM pg_constraint
+        WHERE conname = 'client_change_audit_change_type_check'
+          AND conrelid = 'client.client_change_audit'::regclass
+    ) THEN
+        ALTER TABLE client.client_change_audit
+            DROP CONSTRAINT client_change_audit_change_type_check;
+    END IF;
+END
+$$;
 
 ALTER TABLE client.client_change_audit
     ADD CONSTRAINT client_change_audit_change_type_check
