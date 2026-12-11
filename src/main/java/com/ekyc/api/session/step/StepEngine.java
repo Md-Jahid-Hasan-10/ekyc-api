@@ -1020,10 +1020,13 @@ public class StepEngine {
      * possible.
      *
      * <p><strong>THE NEXT STEP IS THE FIRST PENDING STEP WHOSE PREREQUISITES ARE
-     * MET.</strong> Not simply the first pending step — a customer whose QUESTIONNAIRE
-     * comes before their PHONE_OTP in the configuration is not blocked on the
-     * questionnaire, because the questionnaire needs nothing. The next step is the one
-     * they can actually do now.
+     * MET.</strong> Not simply the first pending step — a step whose prerequisite has not
+     * passed yet is not the one the customer can do now. The next step is the one they
+     * can actually do now.
+     *
+     * <p><strong>AND A RETIRED STEP IS NEVER OFFERED.</strong> A session that still
+     * carries a retired step — a session created before the step was retired — does not
+     * have it listed, and does not resume onto it.
      *
      * @param clientId  the tenant
      * @param sessionId the session
@@ -1059,6 +1062,19 @@ public class StepEngine {
 
             for (SessionStep step : steps) {
                 if (!step.enabled()) {
+                    continue;
+                }
+                // A RETIRED STEP IS NOT PART OF THE JOURNEY, EVEN WHEN THE SESSION STILL
+                // CARRIES IT.
+                //
+                // A session pins its steps when it is created, so a session created before
+                // the questionnaire was retired still has a QUESTIONNAIRE row. Showing it
+                // would tell the customer "Step 9 of 9" for a journey the platform does
+                // not ask — and the submission would then demand it. So the row is
+                // IGNORED here: it is not listed, it is not the next step, and it does not
+                // count towards the progress. The row itself stays in the table, because
+                // it is the record of what the bank asked that customer.
+                if (!registry.isActive(step.stepType())) {
                     continue;
                 }
                 StepView view = toView(step, stepConfig);

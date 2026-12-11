@@ -20,7 +20,7 @@ import org.springframework.stereotype.Component;
  *   ID_VERIFICATION    requires PHONE_OTP
  *   LIVENESS           requires PHONE_OTP
  *   FACE_MATCH         requires LIVENESS and ID_VERIFICATION
- *   QUESTIONNAIRE      requires none
+ *   QUESTIONNAIRE      requires none      (RETIRED — the platform no longer asks it)
  *   NID_VERIFICATION   requires PHONE_OTP
  *   PROOF_OF_ADDRESS   requires none      (stub)
  *   E_SIGNATURE        requires none      (stub)
@@ -29,7 +29,7 @@ import org.springframework.stereotype.Component;
  * </pre>
  *
  * <p><strong>AND THE FIVE ACCOUNT-OPENING STEPS, WHICH FORM A CHAIN.</strong> Added on
- * 11 Dec 2026 for the nine-step journey. The platform's own default journey is:
+ * 11 Dec 2026 for the account-opening journey. The platform's own default journey is:
  *
  * <pre>
  *   1  PHONE_OTP
@@ -40,7 +40,6 @@ import org.springframework.stereotype.Component;
  *   6  ACCOUNT_INFORMATION      requires ACCOUNT_TYPE
  *   7  NOMINEE_INFORMATION      requires ACCOUNT_INFORMATION
  *   8  SERVICE_ENROLLMENT       requires NOMINEE_INFORMATION
- *   9  QUESTIONNAIRE            requires SERVICE_ENROLLMENT
  * </pre>
  *
  * <p><strong>THE CHAIN IS WHY THE RESUME LANDS IN THE RIGHT PLACE.</strong> The resume
@@ -49,9 +48,13 @@ import org.springframework.stereotype.Component;
  * lands on CUSTOMER_INFORMATION, because it is the first step in the chain whose
  * prerequisite has passed, and every step after it has a prerequisite that has not.
  *
- * <p><strong>AND QUESTIONNAIRE IS LAST, NOT FOURTH.</strong> The questionnaire asks why
- * the customer wants the account, and the account-opening steps are what the answer is
- * about — so it is asked after them, once the customer knows what they are opening.
+ * <p><strong>AND THE QUESTIONNAIRE IS RETIRED, NOT DELETED.</strong> The questionnaire
+ * asked why the customer wants the account, and it was asked last, after the
+ * account-opening steps. The bank's own account-opening journey no longer asks it, so
+ * the platform no longer RUNS it — see {@link #RETIRED_STEP_TYPES}. Retiring a step is
+ * not deleting it: the step type is still in the contracts' enum, the answers a customer
+ * already gave are still on their case, and the dashboard still shows them. What is gone
+ * is the platform's obligation to ask.
  *
  * <p><strong>WHY THE GRAPH LIVES HERE AND NOT IN THE CONFIGURATION.</strong> A tenant
  * configures WHICH steps run and whether a step may be skipped. It does not configure the
@@ -79,6 +82,36 @@ import org.springframework.stereotype.Component;
  */
 @Component
 public class StepRegistry {
+
+    /**
+     * The step types the platform has RETIRED — steps it once asked and no longer does.
+     *
+     * <p><strong>WHAT RETIRED MEANS, EXACTLY.</strong> A retired step is not part of the
+     * active journey: it is never offered to a customer, it never appears in the step
+     * list, and it never blocks a submission. The platform simply does not ask it any
+     * more.
+     *
+     * <p><strong>AND RETIRING A STEP IS NOT DELETING IT.</strong> The step type is still
+     * in the contracts' {@code StepType} enum, because a customer's answers were written
+     * under it and they must still load. The answers are still copied onto the case, and
+     * the dashboard still shows them for the cases that have them. What is retired is the
+     * PLATFORM'S OBLIGATION TO ASK — not the record of what the customer already said.
+     *
+     * <p><strong>WHY THE LIST LIVES HERE AND NOT IN THE CONFIGURATION.</strong> The same
+     * reason the dependency graph lives here: a tenant configures WHICH steps run, and
+     * the platform decides which steps EXIST. If a tenant could retire a step, then
+     * "the platform asks these eight things" would be a sentence about a tenant's
+     * settings.
+     *
+     * <p><strong>AND WHY A SESSION THAT STILL CARRIES ONE IS NOT AN ERROR.</strong> A
+     * session pins its steps when it is created, so a session created before the
+     * retirement still has a QUESTIONNAIRE row. That row is IGNORED — the customer
+     * resumes at the first incomplete step among the eight, and the submission requires
+     * the eight. The row stays in the table, because deleting it would be a write to a
+     * customer's journey history for no benefit, and because it is the evidence of what
+     * the bank asked that customer.
+     */
+    private static final Set<StepType> RETIRED_STEP_TYPES = Set.of(StepType.QUESTIONNAIRE);
 
     /**
      * The registry, keyed by step type.
@@ -179,18 +212,6 @@ public class StepRegistry {
                         List.of(StepType.LIVENESS, StepType.ID_VERIFICATION),
                         true, 3, true, false, "selfieReference", "similarityScore"),
 
-                // QUESTIONNAIRE — LAST in the nine-step journey.
-                //
-                // The PRD's graph gives it no prerequisites, and that was right when the
-                // questionnaire was the last thing the customer did. It is not right now:
-                // the questionnaire asks why the customer wants the account, and the
-                // account-opening steps are what the answer is about. So it now requires
-                // SERVICE_ENROLLMENT — the last of the chain — and the customer reaches it
-                // at the end.
-                new StepDefinition(StepType.QUESTIONNAIRE,
-                        List.of(StepType.SERVICE_ENROLLMENT),
-                        true, 3, false, false, "answers", "answers"),
-
                 // NID_VERIFICATION — requires the phone.
                 //
                 // The customer shows the camera their national identity document. It
@@ -287,6 +308,36 @@ public class StepRegistry {
      */
     public Set<StepType> stepTypes() {
         return definitions.keySet();
+    }
+
+    /**
+     * The steps the platform has retired — steps it once asked and no longer does.
+     *
+     * <p>A retired step is never offered, never listed, and never blocks a submission.
+     * A session that still carries one is not an error: the row is ignored.
+     *
+     * @see #RETIRED_STEP_TYPES
+     */
+    public Set<StepType> retiredStepTypes() {
+        return RETIRED_STEP_TYPES;
+    }
+
+    /**
+     * Whether a step is part of the ACTIVE journey.
+     *
+     * <p><strong>THE ONE QUESTION EVERY "IS THIS STEP STILL ASKED?" DECISION ASKS.</strong>
+     * The step list, the resume's next step, and the submission's validation all have to
+     * answer it, and they must answer it the same way — a customer shown eight steps
+     * whose submission then demands a ninth is told a lie by the platform about itself.
+     *
+     * <p>A step the platform does not know is not active either: it is not in the registry,
+     * so it cannot be asked.
+     *
+     * @param stepType which step
+     * @return whether the platform asks it
+     */
+    public boolean isActive(StepType stepType) {
+        return definitions.containsKey(stepType) && !RETIRED_STEP_TYPES.contains(stepType);
     }
 
     /**

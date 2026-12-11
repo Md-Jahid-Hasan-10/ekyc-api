@@ -174,7 +174,7 @@ class StepModuleIT {
         // Publish a SECOND version that adds a step. The session already exists, and it
         // must be judged by the version it STARTED under — that is the whole reason the
         // order is copied rather than read (task 8.14).
-        publishNewVersion(tenant, config("QUESTIONNAIRE", 2, true, true, List.of()));
+        publishNewVersion(tenant, config("EMAIL_OTP", 2, true, true, List.of()));
 
         List<String> pinned = queryStrings(
                 "SELECT step_type FROM session.session_steps WHERE session_id = '"
@@ -187,7 +187,7 @@ class StepModuleIT {
     @DisplayName("a DISABLED step is pinned too — as disabled, so the bank can see it was off")
     void aDisabledStepIsPinnedAsDisabled() throws SQLException {        UUID tenant = seedTenantWithConfig(
                 config("PHONE_OTP", 0, true, true, List.of()),
-                config("QUESTIONNAIRE", 1, false, false, List.of()));
+                config("EMAIL_OTP", 1, false, false, List.of()));
 
         SessionResponses.CreatedSession created = sessionService.create(tenant,
                 new SessionRequests.CreateSession("CUST-DIS", null));
@@ -195,7 +195,7 @@ class StepModuleIT {
 
         String enabled = queryString(
                 "SELECT enabled FROM session.session_steps WHERE session_id = '"
-                        + created.sessionId() + "' AND step_type = 'QUESTIONNAIRE'");
+                        + created.sessionId() + "' AND step_type = 'EMAIL_OTP'");
 
         // Postgres renders a boolean as 't'/'f' — the JDBC string form, not the SQL
         // literal's spelling.
@@ -225,10 +225,10 @@ class StepModuleIT {
     void aDisabledStepIsRefused() throws SQLException {
         UUID tenant = seedTenantWithConfig(
                 config("PHONE_OTP", 0, true, true, List.of()),
-                config("QUESTIONNAIRE", 1, false, false, List.of()));
+                config("EMAIL_OTP", 1, false, false, List.of()));
         UUID sessionId = createSession(tenant, "CUST-G1");
 
-        assertThatThrownBy(() -> stepEngine.attempt(tenant, sessionId, StepType.QUESTIONNAIRE,
+        assertThatThrownBy(() -> stepEngine.attempt(tenant, sessionId, StepType.EMAIL_OTP,
                 success()))
                 .isInstanceOf(SessionExceptions.Unprocessable.class)
                 .hasMessageContaining("not part of this journey")
@@ -645,7 +645,7 @@ class StepModuleIT {
         UUID tenant = seedTenantWithConfig(
                 config("PHONE_OTP", 0, true, true, List.of()),
                 config("ID_VERIFICATION", 1, true, true, List.of("PHONE_OTP")),
-                config("QUESTIONNAIRE", 2, false, false, List.of()));
+                config("EMAIL_OTP", 2, false, false, List.of()));
         UUID sessionId = createSession(tenant, "CUST-PR");
 
         StepEngine.SessionProgress progress = stepEngine.progress(tenant, sessionId);

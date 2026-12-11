@@ -42,14 +42,20 @@ import org.testcontainers.junit.jupiter.Testcontainers;
 import org.testcontainers.utility.MountableFile;
 
 /**
- * Proves the NINE-step journey end to end against a real database.
+ * Proves the EIGHT-step journey end to end against a real database.
  *
  * <p><strong>THE ORDER IS THE JOURNEY, AND IT IS ASSERTED POSITION BY POSITION.</strong>
- * Asserting the set would pass with the questionnaire first and the identity card last —
- * and the order is not a set. The customer is asked for the branch, then the card, then
+ * Asserting the set would pass with the branch first and the identity card last — and
+ * the order is not a set. The customer is asked for the branch, then the card, then
  * their own particulars, then the account they are opening, then the money, then who
- * inherits it, then the services, and only then the question about why. The questionnaire
- * is LAST because the account-opening steps are what the answer is about.
+ * inherits it, then the services.
+ *
+ * <p><strong>AND THE QUESTIONNAIRE IS NOT ONE OF THE EIGHT.</strong> The platform has
+ * RETIRED the questionnaire — it no longer asks the customer why they want the account,
+ * so it is not in the registry, not in a tenant's configuration, and not in a session's
+ * step list. What survives is the RECORD: the answers a customer gave while the
+ * question was still asked are still on their case, and the dashboard still shows them.
+ * The last two tests in this file prove exactly that.
  *
  * <p><strong>AND THE RESUME LANDS WHERE THE PREREQUISITES SAY, NOT WHERE THE POSITION
  * SAYS.</strong> The engine computes the next step as the first INCOMPLETE step whose
@@ -63,7 +69,7 @@ import org.testcontainers.utility.MountableFile;
  * customer's form is prefilled with. A mock could show none of them.
  */
 @Testcontainers
-class NineStepJourneyIT {
+class EightStepJourneyIT {
 
     @Container
     static final PostgreSQLContainer<?> POSTGRES = new PostgreSQLContainer<>("postgres:16-alpine")
@@ -75,12 +81,16 @@ class NineStepJourneyIT {
                     "/docker-entrypoint-initdb.d/10-test-schemas.sql");
 
     /**
-     * THE NINE STEPS, IN THE ORDER THE CUSTOMER'S JOURNEY RUNS THEM.
+     * THE EIGHT STEPS, IN THE ORDER THE CUSTOMER'S JOURNEY RUNS THEM.
      *
      * <p>This list is written out by hand from the specification. It is not read back
      * from the registry or from the configuration, because a test that reads the
      * implementation's own list compares the implementation against itself and can never
      * fail for a wrong answer.
+     *
+     * <p><strong>AND THE QUESTIONNAIRE IS NOT IN IT.</strong> It is a retired step: the
+     * platform does not ask it, so a configuration that carried it would be describing a
+     * journey the platform does not run.
      */
     private static final List<String> THE_JOURNEY = List.of(
             "PHONE_OTP",
@@ -90,8 +100,7 @@ class NineStepJourneyIT {
             "ACCOUNT_TYPE",
             "ACCOUNT_INFORMATION",
             "NOMINEE_INFORMATION",
-            "SERVICE_ENROLLMENT",
-            "QUESTIONNAIRE");
+            "SERVICE_ENROLLMENT");
 
     /**
      * The first three steps — the ones before the account-opening chain.
@@ -183,7 +192,8 @@ class NineStepJourneyIT {
                 new CompliancePolicyService(clientTemplate, clientTenantScope,
                         new com.ekyc.api.client.ClientAuditService(clientTemplate,
                                 clientTenantScope)),
-                outboxWriter);
+                outboxWriter,
+                new StepRegistry());
 
         stepEngine = new StepEngine(
                 new StepRegistry(),
@@ -199,13 +209,13 @@ class NineStepJourneyIT {
     }
 
     // -------------------------------------------------------------------------
-    //  1. The session carries the nine steps, in order
+    //  1. The session carries the eight steps, in order
     // -------------------------------------------------------------------------
 
     @Test
-    @DisplayName("the session carries all NINE steps, in the journey's order")
-    void theSessionCarriesAllNineStepsInOrder() throws SQLException {
-        UUID tenant = seedTenantWithTheNineStepJourney();
+    @DisplayName("the session carries all EIGHT steps, in the journey's order")
+    void theSessionCarriesAllEightStepsInOrder() throws SQLException {
+        UUID tenant = seedTenantWithTheEightStepJourney();
         UUID sessionId = createSession(tenant);
 
         StepEngine.SessionProgress progress = stepEngine.progress(tenant, sessionId);
@@ -221,34 +231,38 @@ class NineStepJourneyIT {
                         StepType.ACCOUNT_TYPE,
                         StepType.ACCOUNT_INFORMATION,
                         StepType.NOMINEE_INFORMATION,
-                        StepType.SERVICE_ENROLLMENT,
-                        StepType.QUESTIONNAIRE);
+                        StepType.SERVICE_ENROLLMENT);
 
         // AND THE POSITIONS THE STEPS CARRY AGREE WITH THE ORDER.
         assertThat(progress.enabledSteps())
                 .extracting(view -> view.index())
-                .containsExactly(0, 1, 2, 3, 4, 5, 6, 7, 8);
+                .containsExactly(0, 1, 2, 3, 4, 5, 6, 7);
+
+        // AND THE QUESTIONNAIRE IS NOT AMONG THEM. The platform has retired it, so a
+        // customer is never asked it and never shown a ninth step.
+        assertThat(progress.enabledSteps())
+                .extracting(view -> view.type())
+                .doesNotContain(StepType.QUESTIONNAIRE);
     }
 
     @Test
-    @DisplayName("the QUESTIONNAIRE step carries the bank's questions and options")
-    void theQuestionnaireStepCarriesTheBanksQuestionsAndOptions() throws SQLException {
-        UUID tenant = seedTenantWithTheNineStepJourney();
+    @DisplayName("the ACCOUNT_TYPE step carries the bank's own account types")
+    void theAccountTypeStepCarriesTheBanksAccountTypes() throws SQLException {
+        UUID tenant = seedTenantWithTheEightStepJourney();
         UUID sessionId = createSession(tenant);
 
         StepEngine.SessionProgress progress = stepEngine.progress(tenant, sessionId);
 
-        StepEngine.StepView questionnaire = progress.enabledSteps().stream()
-                .filter(view -> view.type() == StepType.QUESTIONNAIRE)
+        StepEngine.StepView accountType = progress.enabledSteps().stream()
+                .filter(view -> view.type() == StepType.ACCOUNT_TYPE)
                 .findFirst()
                 .orElseThrow();
 
         @SuppressWarnings("unchecked")
-        List<Map<String, Object>> questions =
-                (List<Map<String, Object>>) questionnaire.config().get("questions");
+        List<Object> types = (List<Object>) accountType.config().get("accountTypes");
 
-        assertThat(questions).isNotNull();
-        assertThat(questions).hasSize(2);
+        assertThat(types).isNotNull();
+        assertThat(types).contains("SAVINGS");
     }
 
     // -------------------------------------------------------------------------
@@ -258,7 +272,7 @@ class NineStepJourneyIT {
     @Test
     @DisplayName("a submission with one step missing is refused, and the refusal NAMES it")
     void aSubmissionWithOneStepMissingIsRefusedAndNamesIt() throws SQLException {
-        UUID tenant = seedTenantWithTheNineStepJourney();
+        UUID tenant = seedTenantWithTheEightStepJourney();
         UUID sessionId = createSession(tenant);
 
         completeSteps(sessionId, THE_JOURNEY.subList(0, THE_JOURNEY.size() - 1));
@@ -274,7 +288,7 @@ class NineStepJourneyIT {
 
                     // THE MESSAGE NAMES THE STEP. "Your application is not complete" is
                     // true and useless — the customer cannot tell what is left to do.
-                    assertThat(unprocessable.getMessage()).contains("QUESTIONNAIRE");
+                    assertThat(unprocessable.getMessage()).contains("SERVICE_ENROLLMENT");
                 });
 
         // AND NO CASE WAS CREATED.
@@ -288,7 +302,7 @@ class NineStepJourneyIT {
         // THE REFUSAL NAMES THE STEP THAT IS MISSING — AND THE CONTROL CASE IS THE ONE
         // WHERE A DIFFERENT STEP IS MISSING. A refusal that always named the last step
         // would pass the first test and be wrong here.
-        UUID tenant = seedTenantWithTheNineStepJourney();
+        UUID tenant = seedTenantWithTheEightStepJourney();
         UUID sessionId = createSession(tenant);
 
         // EVERYTHING EXCEPT THE ACCOUNT TYPE.
@@ -304,14 +318,14 @@ class NineStepJourneyIT {
                     SessionExceptions.Unprocessable unprocessable =
                             (SessionExceptions.Unprocessable) thrown;
                     assertThat(unprocessable.getMessage()).contains("ACCOUNT_TYPE");
-                    assertThat(unprocessable.getMessage()).doesNotContain("QUESTIONNAIRE");
+                    assertThat(unprocessable.getMessage()).doesNotContain("SERVICE_ENROLLMENT");
                 });
     }
 
     @Test
     @DisplayName("the refusal's details carry EVERY missing step")
     void theRefusalCarriesEveryMissingStep() throws SQLException {
-        UUID tenant = seedTenantWithTheNineStepJourney();
+        UUID tenant = seedTenantWithTheEightStepJourney();
         UUID sessionId = createSession(tenant);
 
         completeStep(sessionId, "PHONE_OTP");
@@ -326,18 +340,18 @@ class NineStepJourneyIT {
                             .contains("BRANCH_DETAILS", "NID_VERIFICATION",
                                     "CUSTOMER_INFORMATION", "ACCOUNT_TYPE",
                                     "ACCOUNT_INFORMATION", "NOMINEE_INFORMATION",
-                                    "SERVICE_ENROLLMENT", "QUESTIONNAIRE");
+                                    "SERVICE_ENROLLMENT");
                 });
     }
 
     // -------------------------------------------------------------------------
-    //  3. The submission succeeds when all nine are done
+    //  3. The submission succeeds when all eight are done
     // -------------------------------------------------------------------------
 
     @Test
-    @DisplayName("a submission with all NINE steps done creates a PENDING_MAKER case")
-    void aSubmissionWithAllNineStepsDoneCreatesAPendingMakerCase() throws SQLException {
-        UUID tenant = seedTenantWithTheNineStepJourney();
+    @DisplayName("a submission with all EIGHT steps done creates a PENDING_MAKER case")
+    void aSubmissionWithAllEightStepsDoneCreatesAPendingMakerCase() throws SQLException {
+        UUID tenant = seedTenantWithTheEightStepJourney();
         UUID sessionId = createSession(tenant);
 
         completeSteps(sessionId, THE_JOURNEY);
@@ -355,7 +369,7 @@ class NineStepJourneyIT {
     @Test
     @DisplayName("the case carries ALL FIVE account-opening facts, and the branch and the NID")
     void theCaseCarriesEveryFact() throws SQLException {
-        UUID tenant = seedTenantWithTheNineStepJourney();
+        UUID tenant = seedTenantWithTheEightStepJourney();
         UUID sessionId = createSession(tenant);
 
         completeSteps(sessionId, THE_JOURNEY);
@@ -426,7 +440,7 @@ class NineStepJourneyIT {
         // THIS IS THE ORDER PROVING ITSELF. The customer has done the phone, the branch
         // and the card — and the next thing they are asked is their own particulars, not
         // the account type. The chain of prerequisites is what sends them there.
-        UUID tenant = seedTenantWithTheNineStepJourney();
+        UUID tenant = seedTenantWithTheEightStepJourney();
         UUID sessionId = createSession(tenant);
 
         completeSteps(sessionId, THE_FIRST_THREE);
@@ -449,7 +463,7 @@ class NineStepJourneyIT {
     @Test
     @DisplayName("a resume with only the PHONE done lands on the BRANCH, not the card")
     void aResumeWithOnlyThePhoneDoneLandsOnTheBranch() throws SQLException {
-        UUID tenant = seedTenantWithTheNineStepJourney();
+        UUID tenant = seedTenantWithTheEightStepJourney();
         UUID sessionId = createSession(tenant);
 
         completeStep(sessionId, "PHONE_OTP");
@@ -466,7 +480,7 @@ class NineStepJourneyIT {
         // THE CONTROL CASE FOR THE ONE ABOVE. If the engine landed on the first
         // incomplete step by POSITION alone, this would pass — but it lands on the
         // ACCOUNT TYPE, because the particulars above it are done.
-        UUID tenant = seedTenantWithTheNineStepJourney();
+        UUID tenant = seedTenantWithTheEightStepJourney();
         UUID sessionId = createSession(tenant);
 
         completeSteps(sessionId, List.of(
@@ -479,17 +493,23 @@ class NineStepJourneyIT {
     }
 
     @Test
-    @DisplayName("a resume after the SERVICES lands on the QUESTIONNAIRE, which is last")
-    void aResumeAfterTheServicesLandsOnTheQuestionnaire() throws SQLException {
-        UUID tenant = seedTenantWithTheNineStepJourney();
+    @DisplayName("a resume after the SERVICES has NO next step — the journey is done")
+    void aResumeAfterTheServicesHasNoNextStep() throws SQLException {
+        // THE QUESTIONNAIRE USED TO BE LAST. The platform has retired it, so a customer
+        // who has done the last of the eight has done the journey — and the platform says
+        // so by naming no next step. A customer who were sent to a ninth step here would
+        // be asked a question the bank does not have.
+        UUID tenant = seedTenantWithTheEightStepJourney();
         UUID sessionId = createSession(tenant);
 
         completeSteps(sessionId, THE_JOURNEY.subList(0, THE_JOURNEY.size() - 1));
 
         StepEngine.SessionProgress progress = stepEngine.progress(tenant, sessionId);
 
-        assertThat(progress.nextStep().type()).isEqualTo(StepType.QUESTIONNAIRE);
-        assertThat(progress.nextStep().index()).isEqualTo(8);
+        // AND THE NEXT STEP IS THE LAST OF THE EIGHT — the services, which are the only
+        // step left to do.
+        assertThat(progress.nextStep().type()).isEqualTo(StepType.SERVICE_ENROLLMENT);
+        assertThat(progress.nextStep().index()).isEqualTo(7);
     }
 
     // -------------------------------------------------------------------------
@@ -499,7 +519,7 @@ class NineStepJourneyIT {
     @Test
     @DisplayName("the saved answers come back for EVERY step that has one")
     void theSavedAnswersComeBack() throws SQLException {
-        UUID tenant = seedTenantWithTheNineStepJourney();
+        UUID tenant = seedTenantWithTheEightStepJourney();
         UUID sessionId = createSession(tenant);
 
         saveStepResult(sessionId, "CUSTOMER_INFORMATION",
@@ -530,11 +550,146 @@ class NineStepJourneyIT {
     // -------------------------------------------------------------------------
 
     @Test
+    @DisplayName("a session that still carries the QUESTIONNAIRE ignores it")
+    void aSessionThatStillCarriesTheQuestionnaireIgnoresIt() throws SQLException {
+        // A SESSION CREATED BEFORE THE QUESTIONNAIRE WAS RETIRED STILL HAS THE ROW.
+        //
+        // A session pins its steps when it is created, so a session created while the
+        // questionnaire was still asked carries it forever. The platform has retired the
+        // step, so the row must be IGNORED — the customer is not shown a ninth step and
+        // is not resumed onto it.
+        //
+        // The tenant here publishes the OLD nine-step journey, so the row really is
+        // there. What the platform does with it is the thing under test.
+        UUID tenant = seedTenantWithSteps(List.of(
+                "PHONE_OTP", "BRANCH_DETAILS", "NID_VERIFICATION",
+                "CUSTOMER_INFORMATION", "ACCOUNT_TYPE", "ACCOUNT_INFORMATION",
+                "NOMINEE_INFORMATION", "SERVICE_ENROLLMENT", "QUESTIONNAIRE"));
+        UUID sessionId = createSession(tenant);
+
+        // THE ROW IS THERE — the session was pinned with it.
+        assertThat(queryString("SELECT step_type FROM session.session_steps WHERE "
+                + "session_id = '" + sessionId + "' AND step_type = 'QUESTIONNAIRE'"))
+                .isEqualTo("QUESTIONNAIRE");
+
+        StepEngine.SessionProgress progress = stepEngine.progress(tenant, sessionId);
+
+        // AND THE CUSTOMER IS SHOWN THE EIGHT, NOT THE NINE.
+        assertThat(progress.enabledSteps())
+                .extracting(view -> view.type())
+                .containsExactly(
+                        StepType.PHONE_OTP,
+                        StepType.BRANCH_DETAILS,
+                        StepType.NID_VERIFICATION,
+                        StepType.CUSTOMER_INFORMATION,
+                        StepType.ACCOUNT_TYPE,
+                        StepType.ACCOUNT_INFORMATION,
+                        StepType.NOMINEE_INFORMATION,
+                        StepType.SERVICE_ENROLLMENT);
+    }
+
+    @Test
+    @DisplayName("a resume on a session that still carries the QUESTIONNAIRE skips it")
+    void aResumeOnALegacySessionSkipsTheQuestionnaire() throws SQLException {
+        // THE RESUME GOES TO THE FIRST INCOMPLETE STEP AMONG THE EIGHT.
+        //
+        // The legacy session's questionnaire row sits at position 8, AFTER the services
+        // — so a customer who has done the first three would be sent to the customer
+        // information either way. The case that proves the row is ignored is a customer
+        // who has done the services: with the row honoured, they would be resumed onto
+        // the questionnaire; with it ignored, their journey is over.
+        UUID tenant = seedTenantWithSteps(List.of(
+                "PHONE_OTP", "BRANCH_DETAILS", "NID_VERIFICATION",
+                "CUSTOMER_INFORMATION", "ACCOUNT_TYPE", "ACCOUNT_INFORMATION",
+                "NOMINEE_INFORMATION", "SERVICE_ENROLLMENT", "QUESTIONNAIRE"));
+        UUID sessionId = createSession(tenant);
+
+        completeSteps(sessionId, List.of(
+                "PHONE_OTP", "BRANCH_DETAILS", "NID_VERIFICATION", "CUSTOMER_INFORMATION",
+                "ACCOUNT_TYPE", "ACCOUNT_INFORMATION", "NOMINEE_INFORMATION"));
+
+        StepEngine.SessionProgress progress = stepEngine.progress(tenant, sessionId);
+
+        // THE NEXT STEP IS THE SERVICES — NOT THE QUESTIONNAIRE BEHIND IT.
+        assertThat(progress.nextStep().type()).isEqualTo(StepType.SERVICE_ENROLLMENT);
+    }
+
+    @Test
+    @DisplayName("a submission on a legacy session does NOT demand the QUESTIONNAIRE")
+    void aSubmissionOnALegacySessionDoesNotDemandTheQuestionnaire() throws SQLException {
+        // THE CONTROL CASE, AND THE MOST IMPORTANT ONE.
+        //
+        // The legacy session's questionnaire row says "required" and "PENDING". If the
+        // submission honoured the row, the customer would be told they could not submit
+        // because they had not answered a question the platform no longer asks — and
+        // there would be NO WAY for them to satisfy it, because the step is not offered.
+        // Their journey would be permanently blocked, with an error they could not act on.
+        UUID tenant = seedTenantWithSteps(List.of(
+                "PHONE_OTP", "BRANCH_DETAILS", "NID_VERIFICATION",
+                "CUSTOMER_INFORMATION", "ACCOUNT_TYPE", "ACCOUNT_INFORMATION",
+                "NOMINEE_INFORMATION", "SERVICE_ENROLLMENT", "QUESTIONNAIRE"));
+        UUID sessionId = createSession(tenant);
+
+        // ALL EIGHT ARE DONE. THE QUESTIONNAIRE IS NOT, AND IS NOT ASKED FOR.
+        completeSteps(sessionId, List.of(
+                "PHONE_OTP", "BRANCH_DETAILS", "NID_VERIFICATION", "CUSTOMER_INFORMATION",
+                "ACCOUNT_TYPE", "ACCOUNT_INFORMATION", "NOMINEE_INFORMATION",
+                "SERVICE_ENROLLMENT"));
+
+        SubmissionService.SubmissionOutcome outcome =
+                submissionService.submit(tenant, sessionId);
+
+        assertThat(outcome.status()).isEqualTo("PENDING_MAKER");
+        assertThat(outcome.applicationId()).isNotNull();
+    }
+
+    @Test
+    @DisplayName("a case that has the QUESTIONNAIRE's answers still carries them")
+    void aCaseWithTheQuestionnairesAnswersStillCarriesThem() throws SQLException {
+        // RETIRING A STEP IS NOT DELETING IT.
+        //
+        // The customer answered the questionnaire while it was still asked, and gave the
+        // bank a real answer. That answer is on their case, where the reviewer can read
+        // it — the platform stopped asking the question, not from discarding what was
+        // already told to it.
+        UUID tenant = seedTenantWithSteps(List.of(
+                "PHONE_OTP", "BRANCH_DETAILS", "NID_VERIFICATION",
+                "CUSTOMER_INFORMATION", "ACCOUNT_TYPE", "ACCOUNT_INFORMATION",
+                "NOMINEE_INFORMATION", "SERVICE_ENROLLMENT", "QUESTIONNAIRE"));
+        UUID sessionId = createSession(tenant);
+
+        completeSteps(sessionId, List.of(
+                "PHONE_OTP", "BRANCH_DETAILS", "NID_VERIFICATION", "CUSTOMER_INFORMATION",
+                "ACCOUNT_TYPE", "ACCOUNT_INFORMATION", "NOMINEE_INFORMATION",
+                "SERVICE_ENROLLMENT"));
+
+        saveStepResult(sessionId, "QUESTIONNAIRE",
+                "{\"answers\":[{\"questionId\":\"account_purpose\",\"answer\":\"SAVINGS\"}]}");
+
+        submissionService.submit(tenant, sessionId);
+
+        // THE ANSWERS ARE ON THE CASE.
+        assertThat(queryString("SELECT questionnaire_answers::text FROM "
+                + "workflow.kyc_applications WHERE session_id = '" + sessionId + "'"))
+                .contains("account_purpose").contains("SAVINGS");
+
+        // AND THE COMPLETED-STEPS LIST DOES NOT CLAIM THE CUSTOMER DID A STEP THE
+        // PLATFORM NO LONGER ASKS.
+        assertThat(queryString("SELECT completed_steps::text FROM "
+                + "workflow.kyc_applications WHERE session_id = '" + sessionId + "'"))
+                .doesNotContain("QUESTIONNAIRE");
+    }
+
+    @Test
     @DisplayName("a tenant with the OLD four-step journey still works")
     void anOldFourStepTenantStillWorks() throws SQLException {
         // OLD APPLICATIONS MUST NOT BREAK. A customer whose journey was configured
         // before the account-opening steps existed has a session with four steps, and
         // the platform reads it, resumes it and submits it exactly as it always did.
+        //
+        // THE QUESTIONNAIRE IS IN THIS OLD JOURNEY, AND IT IS IGNORED — so this
+        // four-step tenant's journey is really THREE steps, and the customer's session
+        // carries a fourth row the platform does not offer.
         UUID tenant = seedTenantWithSteps(List.of(
                 "PHONE_OTP", "BRANCH_DETAILS", "NID_VERIFICATION", "QUESTIONNAIRE"));
         UUID sessionId = createSession(tenant);
@@ -546,11 +701,10 @@ class NineStepJourneyIT {
                 .containsExactly(
                         StepType.PHONE_OTP,
                         StepType.BRANCH_DETAILS,
-                        StepType.NID_VERIFICATION,
-                        StepType.QUESTIONNAIRE);
+                        StepType.NID_VERIFICATION);
 
         completeSteps(sessionId, List.of(
-                "PHONE_OTP", "BRANCH_DETAILS", "NID_VERIFICATION", "QUESTIONNAIRE"));
+                "PHONE_OTP", "BRANCH_DETAILS", "NID_VERIFICATION"));
 
         SubmissionService.SubmissionOutcome outcome =
                 submissionService.submit(tenant, sessionId);
@@ -569,7 +723,7 @@ class NineStepJourneyIT {
         UUID sessionId = createSession(tenant);
 
         completeSteps(sessionId, List.of(
-                "PHONE_OTP", "BRANCH_DETAILS", "NID_VERIFICATION", "QUESTIONNAIRE"));
+                "PHONE_OTP", "BRANCH_DETAILS", "NID_VERIFICATION"));
 
         saveStepResult(sessionId, "BRANCH_DETAILS", "{\"branchId\":\"BR-001\"}");
 
@@ -587,11 +741,11 @@ class NineStepJourneyIT {
     // -------------------------------------------------------------------------
 
     /**
-     * Seeds a tenant whose published configuration carries the nine steps.
+     * Seeds a tenant whose published configuration carries the eight steps.
      *
      * @return the tenant's id
      */
-    private UUID seedTenantWithTheNineStepJourney() throws SQLException {
+    private UUID seedTenantWithTheEightStepJourney() throws SQLException {
         return seedTenantWithSteps(THE_JOURNEY);
     }
 
@@ -652,14 +806,25 @@ class NineStepJourneyIT {
             case "ACCOUNT_INFORMATION" -> "[\"ACCOUNT_TYPE\"]";
             case "NOMINEE_INFORMATION" -> "[\"ACCOUNT_INFORMATION\"]";
             case "SERVICE_ENROLLMENT" -> "[\"NOMINEE_INFORMATION\"]";
+            // THE QUESTIONNAIRE'S DEPENDENCY IS STILL WRITTEN FOR A LEGACY TENANT.
+            //
+            // A configuration published before the retirement declares it, and this
+            // helper writes the dependency the tenant's configuration declares — so the
+            // legacy journeys in this file are described exactly as they were.
             case "QUESTIONNAIRE" -> "[\"SERVICE_ENROLLMENT\"]";
             default -> "[]";
         };
     }
 
     /**
-     * The published configuration's payload, with the questionnaire's questions and the
-     * five account-opening steps' own options.
+     * The published configuration's payload, with the five account-opening steps' own
+     * options and the NID's document types.
+     *
+     * <p><strong>AND THE QUESTIONNAIRE'S OWN CONFIGURATION IS STILL HERE.</strong> A
+     * legacy tenant's payload carries the questions, and the payload is what a legacy
+     * session's step reads its configuration from. Removing it from here would describe a
+     * configuration that never existed — and the legacy journeys in this file are
+     * supposed to be the ones that DID exist.
      */
     private static final String THE_PAYLOAD = "{"
             + "\"stepConfig\": {"

@@ -6,6 +6,7 @@ import com.ekyc.api.client.model.ClientCompliancePolicies;
 import com.ekyc.api.client.model.ClientSettings;
 import com.ekyc.api.session.step.SessionStep;
 import com.ekyc.api.session.step.SessionStepRepository;
+import com.ekyc.api.session.step.StepRegistry;
 import com.ekyc.api.session.step.StepStatus;
 import com.ekyc.api.workflow.WorkflowService;
 import com.ekyc.contracts.domain.ReviewModel;
@@ -102,6 +103,8 @@ public class SubmissionService {
 
     private final SessionOutboxWriter outboxWriter;
 
+    private final StepRegistry stepRegistry;
+
     /**
      * @param tenantScope            the session's tenant scope
      * @param stepRepository         the session's step rows
@@ -110,6 +113,7 @@ public class SubmissionService {
      * @param clientService          the tenant's settings
      * @param compliancePolicyService the tenant's compliance policies
      * @param outboxWriter           the outbox writer, or null
+     * @param stepRegistry           the platform's active steps
      */
     @org.springframework.beans.factory.annotation.Autowired
     public SubmissionService(
@@ -119,7 +123,8 @@ public class SubmissionService {
             WorkflowService workflowService,
             ClientService clientService,
             CompliancePolicyService compliancePolicyService,
-            SessionOutboxWriter outboxWriter) {
+            SessionOutboxWriter outboxWriter,
+            StepRegistry stepRegistry) {
         this.tenantScope = tenantScope;
         this.stepRepository = stepRepository;
         this.submissionRepository = submissionRepository;
@@ -127,6 +132,7 @@ public class SubmissionService {
         this.clientService = clientService;
         this.compliancePolicyService = compliancePolicyService;
         this.outboxWriter = outboxWriter;
+        this.stepRegistry = stepRegistry;
     }
 
     /**
@@ -189,6 +195,18 @@ public class SubmissionService {
                 // NOT_APPLICABLE all count as done, and only PENDING and FAILED do not. So
                 // a step that was attempted and found to have nothing to do does not block
                 // the submission, and a step that was refused does.
+                //
+                // AND A RETIRED STEP IS NOT REQUIRED, WHATEVER ITS ROW SAYS.
+                //
+                // A session created before a step was retired still carries its row, and
+                // that row says "required". If the row were taken at its word, the customer
+                // would be told they could not submit because they had not answered a
+                // question the platform no longer asks — and there would be no way for them
+                // to ever satisfy it, because the step is not offered. So the row is
+                // ignored: what the platform asks is what the submission requires.
+                if (!stepRegistry.isActive(step.stepType())) {
+                    continue;
+                }
                 if (step.enabled() && step.required() && !step.status().isComplete()) {
                     incomplete.add(step.stepType().name());
                 }
@@ -205,6 +223,16 @@ public class SubmissionService {
 
             List<String> completedSteps = new ArrayList<>();
             for (SessionStep step : steps) {
+                // A RETIRED STEP IS NOT ONE OF THE COMPLETED STEPS EITHER.
+                //
+                // The completed-steps list is what the bank's record says the customer
+                // did, and the platform does not ask a retired step — so a customer is not
+                // reported as having done it. A step the customer DID answer while it was
+                // still asked keeps its answers on the case (read below), but it is not
+                // counted among the steps of a journey that no longer includes it.
+                if (!stepRegistry.isActive(step.stepType())) {
+                    continue;
+                }
                 if (step.enabled() && step.status().isPassed()) {
                     completedSteps.add(step.stepType().name());
                 }
@@ -226,6 +254,17 @@ public class SubmissionService {
             // separate `branch_code` on the session would be a second copy of a fact
             // that already has one home, and two copies of a fact are two facts.
             String branchCode = branchCodeFrom(sessionId);
+            // THE QUESTIONNAIRE'S ANSWERS ARE STILL READ, EVEN THOUGH THE PLATFORM NO
+            // LONGER ASKS THE QUESTION.
+            //
+            // The step was RETIRED, not deleted. A customer who answered it while it was
+            // still asked gave the bank a real answer, and that answer is on their case
+            // — where the reviewer can still read it. A session with no questionnaire
+            // answer yields null, which is honest: the bank did not ask.
+            //
+            // The read is unaffected by the retirement in every other way: it is a lookup
+            // of a saved result, and a step that was never attempted has no result to
+            // find.
             String questionnaireAnswers = stepResultJson(sessionId, StepType.QUESTIONNAIRE);
             String nidResult = stepResultJson(sessionId, StepType.NID_VERIFICATION);
 
@@ -425,8 +464,8 @@ public class SubmissionService {
      * The message a customer is shown when the journey is not finished.
      *
      * <p><strong>THE MESSAGE NAMES THE STEPS, AND NOT JUST THE COUNT.</strong> A
-     * customer who has finished three of four steps and is told "this journey is not
-     * finished yet" has to guess which step is left. A customer told "the QUESTIONNAIRE
+     * customer who has finished three of eight steps and is told "this journey is not
+     * finished yet" has to guess which step is left. A customer told "the ACCOUNT_TYPE
      * step is still to be completed" knows exactly what to do next, and the client can
      * also use the code's parameters to send the customer straight to it.
      *

@@ -8,7 +8,7 @@ import java.util.Objects;
  * One step's definition, as the registry holds it.
  *
  * <p><strong>WHAT THE REGISTRY IS, AND WHY IT IS DECLARATIVE RATHER THAN A SWITCH
- * STATEMENT.</strong> The platform has nine end-user step types, and for each of them the
+ * STATEMENT.</strong> The platform has a set of end-user step types, and for each of them the
  * platform must know six things: what input it accepts, what output it produces, what must
  * have happened before it, how it is executed, whether a customer may retry it, and whether
  * it is mandatory for every journey.

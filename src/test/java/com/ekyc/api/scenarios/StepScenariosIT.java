@@ -292,13 +292,13 @@ class StepScenariosIT {
         // journey never asked for.
         UUID disabledTenant = seedTenantWithConfig(
                 new ModuleConfig("PHONE_OTP", 0, true, true, List.of()),
-                new ModuleConfig("QUESTIONNAIRE", 1, false, false, List.of()));
+                new ModuleConfig("EMAIL_OTP", 1, false, false, List.of()));
 
         SessionResponses.CreatedSession created = wiring.sessionService().create(disabledTenant,
                 new SessionRequests.CreateSession("CUST-S3-DIS", null));
 
         assertThatThrownBy(() -> stepEngine.attempt(disabledTenant, created.sessionId(),
-                StepType.QUESTIONNAIRE, passed()))
+                StepType.EMAIL_OTP, passed()))
                 .as("a DISABLED step must be refused — it was not part of the journey")
                 .isInstanceOf(SessionExceptions.Unprocessable.class)
                 .satisfies(thrown -> assertThat(

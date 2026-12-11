@@ -158,7 +158,8 @@ class SubmissionModuleIT {
                 new CompliancePolicyService(clientTemplate, clientTenantScope,
                         new com.ekyc.api.client.ClientAuditService(clientTemplate,
                                 clientTenantScope)),
-                outboxWriter);
+                outboxWriter,
+                new com.ekyc.api.session.step.StepRegistry());
     }
 
     // -------------------------------------------------------------------------
@@ -336,12 +337,17 @@ class SubmissionModuleIT {
         //
         // A step that is enabled but not required can be skipped and the journey
         // continues — so a DISABLED step must not block a submission either.
+        //
+        // THE STEP IS AN EMAIL OTP, NOT THE QUESTIONNAIRE. The questionnaire has been
+        // RETIRED, so a row for it is ignored for a completely different reason — and a
+        // test that passed because of the retirement would prove nothing about the
+        // disabled-step rule it is named for.
         try (Connection connection = ownerConnection();
                 Statement statement = connection.createStatement()) {
             statement.executeUpdate(
                     "INSERT INTO session.session_steps (client_id, session_id, step_type, "
                             + "position, required, enabled, status, depends_on, attempts) VALUES ('"
-                            + tenant + "', '" + sessionId + "', 'QUESTIONNAIRE', 9, false, false, "
+                            + tenant + "', '" + sessionId + "', 'EMAIL_OTP', 9, false, false, "
                             + "'PENDING', '[]'::jsonb, 0)");
         }
 

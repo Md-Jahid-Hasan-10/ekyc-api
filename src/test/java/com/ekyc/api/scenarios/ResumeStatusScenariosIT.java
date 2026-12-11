@@ -296,7 +296,8 @@ class ResumeStatusScenariosIT {
                 clientService,
                 new CompliancePolicyService(clientTemplate, clientTenantScope,
                         new ClientAuditService(clientTemplate, clientTenantScope)),
-                null);
+                null,
+                new com.ekyc.api.session.step.StepRegistry());
     }
 
     // -------------------------------------------------------------------------
