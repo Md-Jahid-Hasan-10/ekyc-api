@@ -61,6 +61,26 @@ public class PlatformClientService {
             List.of("TENANT_ADMIN", "PLATFORM_ADMIN");
 
     /**
+     * The code the last-administrator refusal carries.
+     *
+     * <p><strong>A MACHINE CODE, BECAUSE THE CLIENT HAS TO BRANCH ON IT.</strong> The
+     * console renders this refusal in the customer's language, and it cannot do that from a
+     * sentence — so the client matches on the code and shows its own Bangla text. The same
+     * reason {@code auth.unknown_role} and {@code auth.forbidden} carry codes.
+     */
+    static final String LAST_ADMIN_CODE = "client.last_tenant_admin";
+
+    /**
+     * The most invitations one bulk request may carry.
+     *
+     * <p><strong>THE FIRST CAP ON INVITATIONS IN THIS CODEBASE.</strong> There was no cap
+     * before, because there was no bulk operation — one invitation at a time cannot flood
+     * anything. A batch endpoint can, so the bound belongs here: a hundred rows is a
+     * whole department, and anything larger is a mistake or an attack.
+     */
+    static final int MAX_BULK_INVITATIONS = 100;
+
+    /**
      * The cross-tenant listing.
      *
      * <p>A call to the SECURITY DEFINER function. A plain SELECT would return zero rows
@@ -337,6 +357,17 @@ public class PlatformClientService {
      * Bumping the version makes every outstanding token stop working IMMEDIATELY, which is
      * the same reason the JWT filter re-reads the stored user on every request.
      *
+     * <p><strong>THE LAST ADMINISTRATOR CANNOT BE REMOVED.</strong> A bank with no
+     * administrator is a bank nobody can run: only an administrator may issue an
+     * invitation, so an unstaffable bank is a bank that can never hire again. The refusal
+     * is a 422 — the request is well-formed and the target exists, but the tenant's current
+     * state does not permit it.
+     *
+     * <p><strong>THE CHECK COMES BEFORE THE UPDATE, AND THAT IS LOAD-BEARING.</strong> If
+     * the count came afterwards, the administrator would already be deactivated when the
+     * refusal was raised — and the transaction would have to roll back to undo it. Counting
+     * first means the refusal is raised while the tenant is still in its original state.
+     *
      * @param clientId the tenant
      * @param userId   the user being deactivated
      * @return true when the user was deactivated, false when they were already inactive
@@ -344,6 +375,54 @@ public class PlatformClientService {
     @Transactional
     public boolean deactivateStaff(UUID clientId, UUID userId) {
         return authTenantScope.inScope(clientId, () -> {
+            // IS THE TARGET AN ACTIVE TENANT ADMINISTRATOR AT ALL?
+            //
+            // The role comes from the STORED rows, not from the caller's token — a role
+            // revoked since the token was issued lives only in the table.
+            //
+            // AND THE USER MUST BE ACTIVE. A DEACTIVATED administrator still holds the
+            // role row, but they are not one of the tenant's active administrators and the
+            // UPDATE below would not touch them — so the last-admin check must not count
+            // them, or the answer would be "you must appoint another administrator" when
+            // the truth is "there is no such active staff member".
+            //
+            // AND IT IS TENANT_ADMIN, NOT "ANY ADMINISTRATIVE ROLE". The count the
+            // refusal is measured against counts TENANT_ADMINs, so the test for the
+            // target has to use the same role — otherwise the two disagree about who
+            // counts, and a platform admin anchored at this tenant would look like a
+            // tenant administrator who cannot be removed.
+            boolean targetIsActiveAdmin = authJdbcTemplate.queryForObject("""
+                    SELECT EXISTS (
+                        SELECT 1
+                        FROM auth.users u
+                        JOIN auth.user_roles ur
+                          ON ur.user_id = u.id AND ur.client_id = u.client_id
+                        WHERE u.id = ?
+                          AND u.client_id = ?
+                          AND u.status = 'ACTIVE'
+                          AND ur.role = 'TENANT_ADMIN'
+                    )
+                    """, Boolean.class, userId, clientId) == Boolean.TRUE;
+
+            if (targetIsActiveAdmin) {
+                long activeAdmins = countActiveTenantAdmins(clientId);
+
+                // THE COUNT IS THE ADMINISTRATORS, NOT THE USERS. One person holding two
+                // roles is one administrator, and the function counts DISTINCT users.
+                //
+                // The refusal is raised only when this administrator is the LAST one — a
+                // tenant with two administrators can still lose one of them.
+                if (activeAdmins <= 1) {
+                    log.warn("Refused to deactivate the last administrator of tenant {}",
+                            clientId);
+                    throw new ClientExceptions.Unprocessable(
+                            LAST_ADMIN_CODE,
+                            "A bank must keep at least one administrator. Appoint another "
+                                    + "administrator before removing this one.",
+                            java.util.Map.of("clientId", clientId.toString()));
+                }
+            }
+
             int updated = authJdbcTemplate.update("""
                     UPDATE auth.users
                     SET status = 'DEACTIVATED', token_version = token_version + 1, updated_at = ?
@@ -361,6 +440,24 @@ public class PlatformClientService {
 
             return true;
         });
+    }
+
+    /**
+     * Counts a tenant's active administrators.
+     *
+     * <p>A call to the SECURITY DEFINER function. A plain COUNT would be filtered by the
+     * tenant policy — silently, returning zero — and a tenant with two administrators would
+     * read as a tenant with none, so the last administrator would be removable.
+     *
+     * @param clientId the tenant
+     * @return how many active administrators the tenant has
+     */
+    private long countActiveTenantAdmins(UUID clientId) {
+        Long count = authJdbcTemplate.queryForObject(
+                "SELECT admin_count FROM auth.count_active_tenant_admins(?)",
+                Long.class, clientId);
+
+        return count == null ? 0L : count;
     }
 
     /**
@@ -458,6 +555,111 @@ public class PlatformClientService {
     }
 
     /**
+     * Issues several invitations at once.
+     *
+     * <p><strong>ONE BAD ROW DOES NOT FAIL THE BATCH.</strong> A bank onboarding twenty
+     * people has one typo in it — an address without an {@code @} — and that must not cost
+     * them the other nineteen invitations. So each row is validated on its own, the rows
+     * that are well-formed are issued, and the rows that are not come back as failures
+     * with a reason. The response says exactly which ones were issued and which were not.
+     *
+     * <p><strong>A DUPLICATE ADDRESS IS A 422, AND THAT IS THE ONE THING THAT FAILS THE
+     * WHOLE BATCH.</strong> The address is the identity of the invitation — {@code UNIQUE
+     * (client_id, email)} — so two rows for the same address cannot both be issued. Which
+     * of them wins is not a question this method can answer without a rule the caller did
+     * not give it, so the batch is refused before anything is written and the caller is
+     * told which addresses collided. A duplicate is a mistake in the request, not a
+     * property of one row of it, so it fails the request rather than failing one row.
+     *
+     * <p><strong>THE COMPARISON IS CASE-INSENSITIVE, BECAUSE THE COLUMN IS
+     * {@code citext}.</strong> {@code Bank@Example.com} and {@code bank@example.com} are the
+     * SAME address to the database, so they are the same address here. Comparing them
+     * case-sensitively would let a request through that the database then refuses with a
+     * duplicate-key error — a 500 for something the caller got wrong.
+     *
+     * @param clientId   the tenant
+     * @param invitations the addresses and roles to invite
+     * @param invitedBy  the staff user sending the invitations
+     * @return the issued invitations and the rows that could not be issued
+     */
+    public BulkInvitations inviteBulk(
+            UUID clientId, List<BulkInvitationEntry> invitations, UUID invitedBy) {
+
+        if (invitations.isEmpty()) {
+            throw new ClientExceptions.Unprocessable(
+                    "client.empty_bulk",
+                    "No invitations were given to issue.",
+                    java.util.Map.of());
+        }
+
+        if (invitations.size() > MAX_BULK_INVITATIONS) {
+            throw new ClientExceptions.Unprocessable(
+                    "client.bulk_too_large",
+                    "At most " + MAX_BULK_INVITATIONS
+                            + " invitations can be issued in one request.",
+                    java.util.Map.of("maximum", MAX_BULK_INVITATIONS, "given", invitations.size()));
+        }
+
+        // THE DUPLICATE CHECK, BEFORE ANYTHING IS WRITTEN.
+        //
+        // The map is keyed by the LOWERCASED address, because the column is citext and the
+        // database compares case-insensitively. The value is the first row that used the
+        // address, so the refusal can name it.
+        java.util.Map<String, BulkInvitationEntry> seen = new java.util.LinkedHashMap<>();
+        for (BulkInvitationEntry entry : invitations) {
+            String key = entry.email().trim().toLowerCase(java.util.Locale.ROOT);
+
+            BulkInvitationEntry first = seen.putIfAbsent(key, entry);
+
+            if (first != null) {
+                throw new ClientExceptions.Unprocessable(
+                        "client.duplicate_bulk_email",
+                        "The same address appears more than once in the request.",
+                        java.util.Map.of(
+                                "email", entry.email().trim(),
+                                "firstRole", first.role()));
+            }
+        }
+
+        // THE PER-ROW VALIDATION.
+        //
+        // A row that names a role the platform does not know is a failure of that row, not
+        // of the batch — so the role is resolved here and the reason is kept with the row.
+        java.util.List<InvitationService.BulkInvitationRequest> issuable =
+                new java.util.ArrayList<>();
+        java.util.List<BulkInvitationFailure> failures = new java.util.ArrayList<>();
+
+        for (BulkInvitationEntry entry : invitations) {
+            String email = entry.email().trim();
+
+            if (email.isEmpty()) {
+                failures.add(new BulkInvitationFailure(email, entry.role(),
+                        "The address is empty."));
+                continue;
+            }
+
+            try {
+                issuable.add(new InvitationService.BulkInvitationRequest(
+                        email, resolveRole(entry.role())));
+            } catch (ClientExceptions.Unprocessable refused) {
+                failures.add(new BulkInvitationFailure(email, entry.role(), refused.getMessage()));
+            }
+        }
+
+        if (issuable.isEmpty()) {
+            return new BulkInvitations(List.of(), failures);
+        }
+
+        List<InvitationService.IssuedInvitation> issued = invitationService.inviteBulk(
+                clientId, issuable, invitedBy);
+
+        log.info("{} invitations issued at tenant {} in one batch, {} refused",
+                issued.size(), clientId, failures.size());
+
+        return new BulkInvitations(issued, failures);
+    }
+
+    /**
      * How long an invitation stays open.
      *
      * @return the invitation's lifetime
@@ -478,6 +680,53 @@ public class PlatformClientService {
      * @param inviteToken the invitation token — shown ONCE
      */
     public record CreatedTenant(Client tenant, String adminEmail, String inviteToken) {
+    }
+
+    /**
+     * One row of a bulk invitation request, as the caller wrote it.
+     *
+     * <p><strong>THE ROLE IS A STRING HERE, AND AN ENUM ONE LEVEL DOWN.</strong> The caller
+     * may name a role the platform does not know, and that has to be a failure of that row
+     * rather than a 500 — so the raw code is carried this far and resolved per row.
+     *
+     * @param email the address to invite
+     * @param role  the role code the caller named
+     */
+    public record BulkInvitationEntry(String email, String role) {
+    }
+
+    /**
+     * A row of a bulk request that could not be issued.
+     *
+     * <p><strong>THE REASON IS IN THE RESPONSE, NOT ONLY IN THE LOG.</strong> The admin
+     * needs to know WHICH row failed and WHY, or the request is a guessing game: they would
+     * fix one address, resubmit, and find the next one broken.
+     *
+     * @param email  the address that failed
+     * @param role   the role that was asked for
+     * @param reason what was wrong with the row
+     */
+    public record BulkInvitationFailure(String email, String role, String reason) {
+    }
+
+    /**
+     * The answer to a bulk invitation request.
+     *
+     * <p><strong>BOTH HALVES, ALWAYS.</strong> The issued invitations and the failures.
+     * A response that only said "here are your tokens" would leave the admin unable to
+     * tell whether the nineteen people they invited are all invited.
+     *
+     * @param issued   the invitations that were issued, each with its token
+     * @param failures the rows that could not be issued, each with a reason
+     */
+    public record BulkInvitations(
+            List<InvitationService.IssuedInvitation> issued,
+            List<BulkInvitationFailure> failures) {
+
+        public BulkInvitations {
+            issued = issued == null ? List.of() : List.copyOf(issued);
+            failures = failures == null ? List.of() : List.copyOf(failures);
+        }
     }
 
     /**

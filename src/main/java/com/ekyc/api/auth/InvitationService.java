@@ -331,6 +331,76 @@ public class InvitationService {
     }
 
     /**
+     * Issues several invitations at once.
+     *
+     * <p><strong>EACH INVITATION GETS ITS OWN TOKEN, AND THEY ARE ALL WRITTEN IN ONE
+     * TRANSACTION.</strong> The {@code token_hash} column is globally UNIQUE, so one token
+     * cannot be shared between rows — each row needs its own generated token and its own
+     * hash. The whole batch is written inside one scope and one transaction, so a bank
+     * onboarding twenty staff members either gets twenty open invitations or none.
+     *
+     * <p><strong>THE WRITE IS A LOOP OF SINGLE-ROW INSERTS, NOT ONE MULTI-ROW INSERT.</strong>
+     * A multi-row {@code INSERT} with an {@code ON CONFLICT} clause has a subtlety: the
+     * conflict target applies to the whole statement, so a batch containing the same address
+     * twice would have the second row update the first — and the caller would be handed two
+     * tokens of which only the second was live. The loop keeps the single-invite semantics
+     * exactly, one statement at a time, so the behaviour is the same whether the bank
+     * invites one person or twenty.
+     *
+     * <p><strong>THE CALLER HAS ALREADY CHECKED FOR DUPLICATES.</strong> This method is the
+     * write; the decision about what a duplicate means belongs to the caller, which is why
+     * the duplicate check is not here.
+     *
+     * @param clientId   the tenant
+     * @param invitations the addresses and roles to invite, already checked for duplicates
+     * @param invitedBy  the staff user sending the invitations
+     * @return one issued invitation per entry, in the order they were given
+     */
+    @Transactional
+    public List<IssuedInvitation> inviteBulk(
+            UUID clientId, List<BulkInvitationRequest> invitations, UUID invitedBy) {
+
+        Instant now = Instant.now();
+        Timestamp expiresAt = Timestamp.from(now.plus(properties.getInvitationTtl()));
+
+        // THE SCOPE. The whole batch runs inside one scope and one transaction, so the
+        // table's WITH CHECK clause is satisfied for every row and a partial batch is
+        // impossible.
+        return tenantScope.inScope(clientId, () -> {
+            List<IssuedInvitation> issued = new java.util.ArrayList<>(invitations.size());
+
+            for (BulkInvitationRequest request : invitations) {
+                String plaintext = AuthService.generateToken();
+
+                authJdbcTemplate.update("""
+                        INSERT INTO auth.user_invitations
+                            (client_id, email, role, invited_by, token_hash, expires_at, created_at)
+                        VALUES (?, ?, ?, ?, ?, ?, ?)
+                        ON CONFLICT (client_id, email) DO UPDATE
+                            SET role = EXCLUDED.role,
+                                token_hash = EXCLUDED.token_hash,
+                                invited_by = EXCLUDED.invited_by,
+                                expires_at = EXCLUDED.expires_at,
+                                accepted_at = NULL,
+                                created_at = EXCLUDED.created_at
+                        """,
+                        clientId, request.email(), request.role().code(), invitedBy,
+                        AuthService.hashToken(plaintext),
+                        expiresAt,
+                        Timestamp.from(now));
+
+                issued.add(new IssuedInvitation(
+                        request.email(), request.role().code(), plaintext,
+                        expiresAt.toInstant()));
+            }
+
+            log.info("{} invitations issued at a tenant in one batch", issued.size());
+
+            return issued;
+        });
+    }
+
+    /**
      * Accepts an invitation and sets the invitee's first password.
      *
      * <p><strong>THE PASSWORD IS THE INVITEE'S, AND THE USER IS CREATED WITH
@@ -611,5 +681,36 @@ public class InvitationService {
             UUID clientId,
             String email,
             String role) {
+    }
+
+    /**
+     * One row of a bulk invitation request.
+     *
+     * <p><strong>THE ROLE IS AN ENUM, NOT A STRING.</strong> The same discipline the single
+     * invitation follows: the caller resolves the role code once, and the service cannot be
+     * handed a role the platform does not know.
+     *
+     * @param email the address to invite
+     * @param role  the role the invitee will hold
+     */
+    public record BulkInvitationRequest(String email, UserRole role) {
+    }
+
+    /**
+     * One invitation that was issued.
+     *
+     * <p><strong>THE TOKEN IS HERE, AND IT IS SHOWN ONCE.</strong> Only its hash is stored,
+     * so it cannot be recovered afterwards. The admin hands these over personally.
+     *
+     * @param email     the address that was invited
+     * @param role      the role the invitee will hold
+     * @param token     the PLAINTEXT invitation token
+     * @param expiresAt when the invitation stops being acceptable
+     */
+    public record IssuedInvitation(
+            String email,
+            String role,
+            String token,
+            Instant expiresAt) {
     }
 }

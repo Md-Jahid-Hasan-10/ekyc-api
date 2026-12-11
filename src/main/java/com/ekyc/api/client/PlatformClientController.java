@@ -193,6 +193,49 @@ public class PlatformClientController {
                 CorrelationIdHolder.getOrCreate()));
     }
 
+    /**
+     * Issues several invitations at once.
+     *
+     * <p><strong>THIS IS THE SAME OPERATION AS THE SINGLE INVITATION, AT A DIFFERENT
+     * SCALE.</strong> A bank that hires a department in a week would otherwise make a
+     * hundred round trips, and a hundred round trips is a hundred chances for the tab to
+     * be closed half-way through.
+     *
+     * <p><strong>ONLY AN ADMINISTRATIVE ROLE MAY INVITE, AND THE CHECK IS THE SAME ONE
+     * THE SINGLE INVITATION MAKES.</strong> An invitation creates somebody who will be able
+     * to review cases, so a MAKER who could invite could mint the second pair of eyes on a
+     * case and defeat the four-eyes rule by themselves.
+     *
+     * <p><strong>THE ROLE MAY BE TENANT_ADMIN.</strong> A bank may need a second
+     * administrator — that is exactly what the last-administrator rule requires to be
+     * possible. The role the invitation names is the role the invitee will hold.
+     *
+     * @param request the invitations to issue
+     * @return the issued invitations and the rows that could not be issued
+     */
+    @PostMapping("/dashboard/v1/client/staff/invitations/bulk")
+    public ResponseEntity<ApiResponse<PlatformClientService.BulkInvitations>> inviteStaffInBulk(
+            @Valid @RequestBody BulkInvitationsRequest request) {
+
+        UUID userId = currentUserId();
+        UUID clientId = currentClientId();
+
+        platformClientService.requireTenantAdministrator(clientId, userId);
+
+        java.util.List<PlatformClientService.BulkInvitationEntry> entries =
+                new java.util.ArrayList<>(request.invitations().size());
+
+        for (BulkInvitationEntry entry : request.invitations()) {
+            entries.add(new PlatformClientService.BulkInvitationEntry(entry.email(), entry.role()));
+        }
+
+        PlatformClientService.BulkInvitations result =
+                platformClientService.inviteBulk(clientId, entries, userId);
+
+        return ResponseEntity.ok(
+                ApiResponse.success(result, CorrelationIdHolder.getOrCreate()));
+    }
+
     // -------------------------------------------------------------------------
     //  Helpers
     // -------------------------------------------------------------------------
@@ -269,6 +312,34 @@ public class PlatformClientController {
      */
     public record InviteStaffRequest(
             @NotBlank @Email String email,
+            @NotBlank String role) {
+    }
+
+    /**
+     * The bulk invitation request.
+     *
+     * <p><strong>THE LIST IS THE BODY, WRAPPED.</strong> A bare JSON array would be a
+     * slightly smaller thing to write, but it leaves no room for the fields a bulk
+     * operation may need later — and a wrapper is what every other request in this
+     * codebase looks like.
+     *
+     * @param invitations the invitations to issue
+     */
+    public record BulkInvitationsRequest(
+            @NotNull @Valid List<BulkInvitationEntry> invitations) {
+    }
+
+    /**
+     * One row of a bulk invitation request.
+     *
+     * <p><strong>THERE IS NO PASSWORD FIELD, AND THERE MUST NEVER BE ONE.</strong> The
+     * invitee chooses their own password when they accept. See {@link InviteStaffRequest}.
+     *
+     * @param email the address to invite
+     * @param role  the role the invitee will hold — MAKER, CHECKER or TENANT_ADMIN
+     */
+    public record BulkInvitationEntry(
+            @NotBlank String email,
             @NotBlank String role) {
     }
 }
