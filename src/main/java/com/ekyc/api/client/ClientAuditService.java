@@ -104,7 +104,17 @@ public class ClientAuditService {
          * this bank ever stop asking for the nominee information?" needs to find that ONE
          * change — not every configuration change and then read each one.
          */
-        KYC_STEPS_CHANGED
+        KYC_STEPS_CHANGED,
+
+        /**
+         * The tenant's risk matrix was changed.
+         *
+         * <p><strong>IT HAS ITS OWN TYPE, AND NOT A SHARE OF A GENERIC ONE.</strong> The
+         * old and new values are the two rendered matrices, and a caller asking "was this
+         * bank's risk rules ever changed, and what were they before?" needs to find that
+         * ONE change — not every configuration change and then read each one.
+         */
+        RISK_MATRIX_CHANGED
     }
 
     /**

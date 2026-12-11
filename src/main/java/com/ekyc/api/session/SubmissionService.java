@@ -4,14 +4,18 @@ import com.ekyc.api.client.ClientService;
 import com.ekyc.api.client.CompliancePolicyService;
 import com.ekyc.api.client.model.ClientCompliancePolicies;
 import com.ekyc.api.client.model.ClientSettings;
+import com.ekyc.api.risk.RiskEvaluation;
+import com.ekyc.api.risk.RiskScoringService;
 import com.ekyc.api.session.step.SessionStep;
 import com.ekyc.api.session.step.SessionStepRepository;
 import com.ekyc.api.session.step.StepRegistry;
 import com.ekyc.api.session.step.StepStatus;
 import com.ekyc.api.workflow.WorkflowService;
 import com.ekyc.contracts.domain.ReviewModel;
+import com.ekyc.contracts.domain.RiskGrade;
 import com.ekyc.contracts.domain.StepType;
 import com.fasterxml.jackson.databind.JsonNode;
+import java.math.BigDecimal;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
@@ -105,6 +109,8 @@ public class SubmissionService {
 
     private final StepRegistry stepRegistry;
 
+    private final RiskScoringService riskScoringService;
+
     /**
      * @param tenantScope            the session's tenant scope
      * @param stepRepository         the session's step rows
@@ -114,6 +120,7 @@ public class SubmissionService {
      * @param compliancePolicyService the tenant's compliance policies
      * @param outboxWriter           the outbox writer, or null
      * @param stepRegistry           the platform's active steps
+     * @param riskScoringService     the tenant's risk matrix and the score it produces
      */
     @org.springframework.beans.factory.annotation.Autowired
     public SubmissionService(
@@ -124,7 +131,8 @@ public class SubmissionService {
             ClientService clientService,
             CompliancePolicyService compliancePolicyService,
             SessionOutboxWriter outboxWriter,
-            StepRegistry stepRegistry) {
+            StepRegistry stepRegistry,
+            RiskScoringService riskScoringService) {
         this.tenantScope = tenantScope;
         this.stepRepository = stepRepository;
         this.submissionRepository = submissionRepository;
@@ -133,6 +141,7 @@ public class SubmissionService {
         this.compliancePolicyService = compliancePolicyService;
         this.outboxWriter = outboxWriter;
         this.stepRegistry = stepRegistry;
+        this.riskScoringService = riskScoringService;
     }
 
     /**
@@ -303,12 +312,39 @@ public class SubmissionService {
         // decidable by one person because the bank changed its policy halfway through.
         ReviewModel reviewModel = reviewModelFor(clientId);
 
+        // THE RISK IS SCORED HERE, BEFORE THE CASE IS CREATED.
+        //
+        // **WHY THE SCORE IS COMPUTED FIRST.** The case's own `risk_score` and
+        // `risk_grade` columns are written by the workflow module as part of the case's
+        // INSERT — and the workflow role holds no grant on the `client` schema, so the
+        // score CANNOT be read from the risk tables by the writer. So the score is
+        // computed here, on the facts the customer just gave, and handed to the
+        // submission. The case is therefore CREATED WITH ITS SCORE, rather than created
+        // without one and patched afterwards — which means there is no window in which
+        // a reviewer could see a case with no score on it.
+        //
+        // **AND THE FACTS ARE THE ONES THE CASE WILL CARRY.** The same customer
+        // information, the same account type, the same NID result and the same branch
+        // are read here and copied onto the case — so the score is computed from exactly
+        // what the reviewer will read. A score computed from anything else would be a
+        // score of a customer who does not exist.
+        RiskEvaluation evaluation = riskScoringService.evaluate(clientId,
+                new RiskScoringService.CustomerFacts(
+                        facts.customerInformation(),
+                        facts.accountType(),
+                        facts.nidResult(),
+                        facts.branchCode()));
+
+        BigDecimal riskScore = evaluation == null
+                ? null : BigDecimal.valueOf(evaluation.score());
+        RiskGrade riskGrade = evaluation == null ? null : evaluation.contractGrade();
+
         WorkflowService.Submission submission = new WorkflowService.Submission(
                 facts.customerReference(),
                 facts.completedSteps(),
                 reviewModel,
-                null,
-                null,
+                riskScore,
+                riskGrade,
                 facts.branchCode(),
                 facts.questionnaireAnswers(),
                 facts.nidResult(),
@@ -335,6 +371,32 @@ public class SubmissionService {
                     sessionId,
                     result.application().id(),
                     result.application().status().value());
+        }
+
+        // THE SCORE'S SNAPSHOT IS STORED, KEYED ON THE CASE.
+        //
+        // **WHY IT IS A SEPARATE WRITE, AND NOT PART OF THE CASE'S INSERT.** The
+        // snapshot lives in the `client` schema, and the case lives in `workflow` — two
+        // schemas, two roles, two pools, two transactions. The platform's boundary is one
+        // role per schema, and a write that spans both would need a role that holds
+        // privileges in both — which is exactly the boundary the platform exists to
+        // hold. So the snapshot is written separately, in the `client` pool, and the two
+        // are reconciled by the case's identifier.
+        //
+        // **AND A FAILURE HERE DOES NOT UNDO THE SUBMISSION.** The case exists, the
+        // customer's journey is submitted, the event is published. A snapshot that
+        // could not be written is a reviewer who sees a score with no breakdown, which
+        // is bad — and it is NOT a customer who lost their submission, which would be
+        // worse. So the write is attempted, and a failure is logged.
+        if (evaluation != null) {
+            try {
+                riskScoringService.storeSnapshot(clientId, result.application().id(), evaluation);
+            } catch (RuntimeException snapshotFailed) {
+                log.error("Application {} was created and scored, but the score's breakdown "
+                        + "could not be stored. The case carries its score and grade, and a "
+                        + "reviewer will see no breakdown for it.",
+                        result.application().id(), snapshotFailed);
+            }
         }
 
         // THE SESSION'S OWN STATUS IS MOVED TO PENDING_MAKER, AND THE EVENT IS WRITTEN —

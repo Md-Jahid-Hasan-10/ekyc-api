@@ -85,6 +85,17 @@ public class RecordController {
                     Map.of("status", status));
         }
 
+        // AND THE RISK GRADE IS CHECKED THE SAME WAY — a grade the platform does not
+        // know would match no rows, and an empty list looks exactly like "there are no
+        // cases at that grade".
+        if (!RecordService.isKnownRiskGrade(riskGrade)) {
+            throw new RecordExceptions.Unprocessable(
+                    "record.unknown_risk_grade",
+                    "The risk grade '" + riskGrade + "' is not one the platform knows. Valid "
+                            + "values are: LOW, MEDIUM, HIGH.",
+                    Map.of("riskGrade", riskGrade));
+        }
+
         RecordService.RecordPage found = recordService.list(clientId,
                 new RecordService.Query(customerReference, status, branchCode, riskGrade,
                         from, to),

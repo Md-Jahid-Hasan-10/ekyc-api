@@ -79,9 +79,23 @@ import org.springframework.web.bind.annotation.RestControllerAdvice;
  * impossible step list would be told the platform had an internal fault. So
  * {@link KycStepsController} is named here too, because it refuses an unknown step and a
  * missing mandatory step by name.
+ *
+ * <p><strong>AND THE RISK-MATRIX CONTROLLER IS NAMED HERE FOR THE SAME REASON.</strong> It
+ * refuses an unknown factor, an unknown answer, weights that do not add up, bands that
+ * overlap and a factor without its "not collected" answer — each with its own code, so
+ * the console can tell the tenant exactly which rule it broke. Without this advice those
+ * refusals would be answered {@code 500 internal.error}, and a tenant administrator would
+ * be told the platform had an internal fault when the truth was that their matrix was
+ * wrong.
+ *
+ * <p><strong>AND SO IS THE RISK-SCORE CONTROLLER, WHICH THE REVIEWER READS.</strong> It
+ * refuses a caller who is not a MAKER or a CHECKER. A tenant administrator who asked for
+ * a case's risk would be told "only a reviewer may read a case's risk" — a rule, and a
+ * 403 — rather than {@code 500 internal.error}, which says the platform is broken.
  */
 @RestControllerAdvice(assignableTypes = {ClientController.class, PlatformClientController.class,
-        KycStepsController.class})
+        KycStepsController.class, com.ekyc.api.risk.RiskMatrixController.class,
+        com.ekyc.api.risk.RiskScoreController.class})
 @Order(Ordered.HIGHEST_PRECEDENCE + 100)
 public class ClientExceptionHandler {
 
