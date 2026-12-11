@@ -183,6 +183,15 @@ class EightStepJourneyIT {
         ClientTenantScope clientTenantScope =
                 new ClientTenantScope(clientTemplate, gatewayProperties);
 
+        // THE RISK MODULE, OVER THE REAL CLIENT POOL.
+        //
+        // The submission scores the case, and the score comes from the tenant's matrix —
+        // which lives in the `client` schema and is tenant-scoped. A stub here would let
+        // the submission path look green while the live platform scored nothing, because
+        // a read made outside a scope matches zero rows SILENTLY.
+        com.ekyc.api.risk.RiskTestFixture.Wiring risk =
+                com.ekyc.api.risk.RiskTestFixture.build(clientDataSource);
+
         submissionService = new SubmissionService(
                 wiring.tenantScope(),
                 new SessionStepRepository(sessionTemplate),
@@ -193,7 +202,8 @@ class EightStepJourneyIT {
                         new com.ekyc.api.client.ClientAuditService(clientTemplate,
                                 clientTenantScope)),
                 outboxWriter,
-                new StepRegistry());
+                new StepRegistry(),
+                risk.scoringService());
 
         stepEngine = new StepEngine(
                 new StepRegistry(),

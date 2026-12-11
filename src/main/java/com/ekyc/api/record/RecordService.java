@@ -5,6 +5,7 @@ import com.ekyc.api.workflow.model.CaseReview;
 import com.ekyc.api.workflow.model.FinalVerdict;
 import com.ekyc.api.workflow.model.KycApplication;
 import com.ekyc.contracts.api.PageMeta;
+import com.ekyc.contracts.domain.RiskGrade;
 import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
@@ -252,6 +253,37 @@ public class RecordService {
 
         for (KycApplication.Status candidate : KycApplication.Status.values()) {
             if (candidate.value().equals(status)) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * Whether a risk grade is one the platform knows.
+     *
+     * <p><strong>AN UNKNOWN GRADE IS REFUSED, FOR THE SAME REASON AN UNKNOWN STATUS IS.</strong>
+     * A filter that matched nothing looks exactly like a filter for a grade that has no
+     * records — and a reviewer who spelled the grade wrong would read the queue as empty
+     * and go home. The grade that is refused is named in the message, so the caller can
+     * correct it.
+     *
+     * <p><strong>AND THE LIST IS THE CONTRACT'S THREE, NOT FOUR.</strong> The contract's
+     * {@code RiskGrade} is {@code LOW}, {@code MEDIUM} and {@code HIGH}. There is no
+     * {@code CRITICAL} — the database's CHECK constraint refuses it — so offering it in a
+     * filter would put a reviewer in front of a list that can never be filled.
+     *
+     * @param riskGrade the grade to check
+     * @return whether the platform knows it
+     */
+    public static boolean isKnownRiskGrade(String riskGrade) {
+        if (riskGrade == null || riskGrade.isBlank()) {
+            return true;
+        }
+
+        for (RiskGrade candidate : RiskGrade.values()) {
+            if (candidate.name().equals(riskGrade)) {
                 return true;
             }
         }

@@ -297,7 +297,13 @@ class ResumeStatusScenariosIT {
                 new CompliancePolicyService(clientTemplate, clientTenantScope,
                         new ClientAuditService(clientTemplate, clientTenantScope)),
                 null,
-                new com.ekyc.api.session.step.StepRegistry());
+                new com.ekyc.api.session.step.StepRegistry(),
+                // THE RISK MODULE, OVER THE REAL CLIENT POOL. The submission scores the
+                // case, and the score comes from the tenant's matrix — which lives in the
+                // `client` schema and is tenant-scoped. A stub here would let the
+                // submission path look green while the live platform scored nothing,
+                // because a read made outside a scope matches zero rows SILENTLY.
+                com.ekyc.api.risk.RiskTestFixture.build(clientDataSource).scoringService());
     }
 
     // -------------------------------------------------------------------------

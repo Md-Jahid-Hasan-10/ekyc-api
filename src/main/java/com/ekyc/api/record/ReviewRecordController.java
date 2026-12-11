@@ -122,6 +122,22 @@ public class ReviewRecordController {
                     Map.of("status", status));
         }
 
+        // AND THE RISK GRADE IS CHECKED THE SAME WAY.
+        //
+        // A grade the platform does not know would match no rows, and an EMPTY LIST
+        // looks exactly like "there are no cases at that grade" — so a reviewer who
+        // spelled a grade wrong would read the queue as empty and go home. The status
+        // filter is refused for exactly this reason, and a filter that refuses one
+        // unknown value must refuse them all: a reviewer who learns that a mistyped
+        // status is refused will reasonably expect a mistyped grade to be refused too.
+        if (!RecordService.isKnownRiskGrade(riskGrade)) {
+            throw new RecordExceptions.Unprocessable(
+                    "record.unknown_risk_grade",
+                    "The risk grade '" + riskGrade + "' is not one the platform knows. Valid "
+                            + "values are: LOW, MEDIUM, HIGH.",
+                    Map.of("riskGrade", riskGrade));
+        }
+
         RecordService.RecordPage found = recordService.list(clientId,
                 new RecordService.Query(customerReference, status, branchCode, riskGrade,
                         from, to),
