@@ -7,6 +7,7 @@ import com.ekyc.api.session.SessionTenantScope;
 import com.ekyc.api.session.otp.ContactNormaliser;
 import com.ekyc.api.session.otp.OtpCodeGenerator;
 import com.ekyc.api.session.otp.OtpSender;
+import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.SecureRandom;
 import java.time.Instant;
@@ -173,6 +174,16 @@ public class ResumeService {
     private final SessionTenantScope tenantScope;
 
     /**
+     * The OTP module's configuration — read for the FIXED CODE.
+     *
+     * <p><strong>IT IS THE OTP MODULE'S PROPERTIES, NOT THIS MODULE'S.</strong> There is
+     * exactly one answer to "is the fixed code on" and it must not be two settings that
+     * can disagree — a configuration that made the step's code fixed and left the
+     * resume's code random would make the resume journey unwalkable.
+     */
+    private final com.ekyc.api.session.otp.OtpProperties otpProperties;
+
+    /**
      * The session module's configuration, for the hosted flow's base URL.
      *
      * <p><strong>IT IS A CONSTRUCTOR ARGUMENT, NOT A SETTER.</strong> A setter-injected
@@ -192,12 +203,220 @@ public class ResumeService {
             ResumeProperties properties,
             SessionTenantScope tenantScope,
             SessionProperties sessionProperties) {
+        this(repository, sender, codeGenerator, properties, tenantScope, sessionProperties,
+                new com.ekyc.api.session.otp.OtpProperties());
+    }
+
+    /**
+     * Creates a resume service.
+     *
+     * <p>This is the constructor Spring uses — the only one it can satisfy, because the
+     * annotation is on it.
+     *
+     * @param otpProperties the OTP module's configuration, read for the fixed code
+     */
+    @org.springframework.beans.factory.annotation.Autowired
+    public ResumeService(
+            ResumeRepository repository,
+            OtpSender sender,
+            OtpCodeGenerator codeGenerator,
+            ResumeProperties properties,
+            SessionTenantScope tenantScope,
+            SessionProperties sessionProperties,
+            com.ekyc.api.session.otp.OtpProperties otpProperties) {
         this.repository = repository;
         this.sender = sender;
         this.codeGenerator = codeGenerator;
         this.properties = properties;
         this.tenantScope = tenantScope;
         this.sessionProperties = sessionProperties;
+        this.otpProperties = otpProperties;
+    }
+
+    // -------------------------------------------------------------------------
+    //  The continuation's code
+    // -------------------------------------------------------------------------
+
+    /**
+     * Issues a code for the CONTINUATION flow — the one that picks a journey back up.
+     *
+     * <p><strong>THIS IS NOT {@link #issueOtp}, AND THE DIFFERENCE IS THE WHOLE POINT.</strong>
+     * {@code issueOtp} looks up the sessions a phone could RESUME — the ones that are
+     * {@code IN_PROGRESS} and have not expired — because that path serves the resume LINK
+     * and the link's fallback, and both of them are about a LIVE session.
+     *
+     * <p>The continuation path is about a journey the customer WALKED AWAY FROM. That
+     * session's status is {@code ABANDONED}, and the narrow lookup hides every
+     * {@code ABANDONED} session — so the customer who most needs to come back is the one
+     * the narrow lookup cannot find. That is why the lookup here is the all-statuses one,
+     * and why it lives beside the narrow one instead of replacing it: the narrow one IS
+     * the enumeration guard, and widening it would widen that oracle.
+     *
+     * <p><strong>AND THE RESPONSE IS THE SAME FOR EVERY NUMBER, STILL.</strong> The guard
+     * does not weaken here: the code is issued to every candidate the number is bound to,
+     * the send is unconditional, and nothing in the response says how many candidates
+     * there were.
+     *
+     * @param phone the number, as the customer typed it
+     * @return what the customer is told
+     */
+    public ResumeCodeIssued issueContinuationOtp(String phone) {
+        String normalised = normalisePhone(phone);
+        String phoneHash = FieldEncryptionService.hash(normalised);
+
+        Instant now = Instant.now();
+        Instant expiresAt = now.plus(properties.getOtpTtl());
+
+        List<ResumeRepository.PhoneSession> candidates =
+                repository.findSessionsByPhoneHashAllStatuses(phoneHash);
+
+        String code = fixedCode();
+        if (code == null) {
+            code = codeGenerator.generate(properties.getCodeDigits());
+        }
+        String codeHash = FieldEncryptionService.hash(code);
+
+        for (ResumeRepository.PhoneSession candidate : candidates) {
+            tenantScope.inScope(candidate.clientId(), () -> {
+                Optional<ResumeRepository.ResumeChallenge> live =
+                        repository.findChallenge(candidate.sessionId(), phoneHash);
+
+                int resends = 0;
+
+                if (live.isPresent()) {
+                    Optional<Integer> consumed = repository.consumeResend(
+                            candidate.sessionId(), phoneHash,
+                            now.minus(properties.getResendWindow()), now,
+                            properties.getMaxResends());
+
+                    if (consumed.isEmpty()) {
+                        throw new SessionExceptions.Unprocessable(
+                                RESUME_OTP_RESEND_LIMIT,
+                                "Too many codes have been sent to this number. Wait an "
+                                        + "hour and try again.",
+                                Map.of());
+                    }
+
+                    resends = consumed.get();
+                }
+
+                repository.upsertChallenge(candidate.clientId(), candidate.sessionId(),
+                        phoneHash, codeHash, expiresAt, resends);
+                return null;
+            });
+        }
+
+        // THE SEND IS UNCONDITIONAL, INCLUDING WHEN THERE WERE NO CANDIDATES. The
+        // enumeration guard does not weaken on this path — see issueOtp's own note.
+        if (fixedCode() != null) {
+            log.info("A continuation code was issued for {} candidate session(s) — FIXED "
+                    + "MODE, so nothing was sent to anyone.", candidates.size());
+            return new ResumeCodeIssued(expiresAt, properties.getOtpTtl());
+        }
+
+        sender.send(com.ekyc.api.session.otp.OtpChannel.PHONE, normalised, code,
+                "RESUME_VERIFICATION");
+
+        log.info("A continuation code was issued for {} candidate session(s).",
+                candidates.size());
+
+        return new ResumeCodeIssued(expiresAt, properties.getOtpTtl());
+    }
+
+    /**
+     * Verifies a code for the CONTINUATION flow.
+     *
+     * <p><strong>IT IS THE SAME VERIFICATION AS THE RESUME OTP'S, OVER A WIDER SET OF
+     * CANDIDATES.</strong> The attempt is consumed first, the fixed code is checked next,
+     * the stored hash is compared last, and the challenge is marked verified — in that
+     * order, and for the same reasons as {@link #verifyOtp}. The only difference is the
+     * candidate set: the sessions a phone is bound to in EVERY status, so an
+     * {@code ABANDONED} journey can be picked up.
+     *
+     * <p><strong>AND THE SESSION IS NOT REPLACED HERE.</strong> This method only proves
+     * the number. The token replacement, the progress and the saved answers belong to
+     * {@link ResumeContinuationService}, which is the module that owns the continuation.
+     * Two modules replacing the same token would be two writers of one credential.
+     *
+     * @param phone the number, as the customer typed it
+     * @param code  the code, as the customer typed it
+     */
+    public void verifyContinuationOtp(String phone, String code) {
+        String normalised = normalisePhone(phone);
+        String phoneHash = FieldEncryptionService.hash(normalised);
+
+        if (code == null || code.isBlank()) {
+            throw new SessionExceptions.Unprocessable(RESUME_OTP_INVALID,
+                    "That code is not correct. Check it and try again.",
+                    Map.of());
+        }
+
+        String submittedCode = code.trim();
+        String codeHash = FieldEncryptionService.hash(submittedCode);
+        Instant now = Instant.now();
+
+        List<ResumeRepository.PhoneSession> candidates =
+                repository.findSessionsByPhoneHashAllStatuses(phoneHash);
+
+        // THE NUMBER IS BOUND TO NO SESSION AT ALL. There is nothing to continue.
+        //
+        // THE ENUMERATION GUARD DOES NOT APPLY HERE, and the reason is the same one
+        // {@link ResumeContinuationService#findByPhone} gives: the guard protects the
+        // ISSUE step, where the caller has proved nothing. By the time a code comes
+        // back, the caller has received a message AT that number — so the number is
+        // theirs, and there is no oracle left to protect.
+        //
+        // SO THE CODE IS STILL CHECKED, AND IT IS STILL CHECKED AGAINST WHAT WAS SENT.
+        // The challenge table is keyed by (session, phone) and there is no session here,
+        // so there is no challenge row to compare against — but in FIXED MODE the
+        // platform knows the code in the clear, and a submitted code that is not it is
+        // refused. The customer is told the code was wrong because it WAS.
+        //
+        // AND WHEN THE CODE IS RIGHT, THE ROUTE CONTINUES — to the continuation service,
+        // which finds nothing and tells the customer to start a new journey. The
+        // alternative — refusing here with "that code is not correct" — would be a lie
+        // about a code that was correct and was sent to the number the customer owns.
+        if (candidates.isEmpty()) {
+            String fixed = fixedCode();
+
+            if (fixed != null && !MessageDigest.isEqual(
+                    fixed.getBytes(StandardCharsets.UTF_8),
+                    submittedCode.getBytes(StandardCharsets.UTF_8))) {
+                throw new SessionExceptions.Unprocessable(RESUME_OTP_INVALID,
+                        "That code is not correct. Check it and try again.",
+                        Map.of());
+            }
+
+            log.info("A continuation was verified for a number bound to no journey — "
+                    + "there is nothing to continue.");
+            return;
+        }
+
+        Verification outcome = null;
+
+        for (ResumeRepository.PhoneSession candidate : candidates) {
+            Verification attempt = verifyCandidate(candidate, phoneHash, codeHash,
+                    submittedCode, now, false);
+
+            if (attempt.succeeded()) {
+                outcome = attempt;
+                break;
+            }
+
+            if (outcome == null) {
+                outcome = attempt;
+            }
+        }
+
+        if (outcome == null) {
+            outcome = refused(new SessionExceptions.Unprocessable(RESUME_OTP_INVALID,
+                    "That code is not correct. Check it and try again.",
+                    Map.of()));
+        }
+
+        if (outcome.refusal() != null) {
+            throw outcome.refusal();
+        }
     }
 
     // -------------------------------------------------------------------------
@@ -490,7 +709,10 @@ public class ResumeService {
         List<ResumeRepository.PhoneSession> candidates =
                 repository.findSessionsByPhoneHash(phoneHash);
 
-        String code = codeGenerator.generate(properties.getCodeDigits());
+        String code = fixedCode();
+        if (code == null) {
+            code = codeGenerator.generate(properties.getCodeDigits());
+        }
         String codeHash = FieldEncryptionService.hash(code);
 
         for (ResumeRepository.PhoneSession candidate : candidates) {
@@ -561,6 +783,21 @@ public class ResumeService {
         // is no session to bind it to) and sends it — so the customer still receives an
         // SMS, still waits the same time for it, and still submits a code that will not
         // verify. From outside, the two cases are the same event.
+        //
+        // AND IN FIXED MODE THERE IS NO SEND AT ALL.
+        //
+        // THE FIXED CODE IS A DEMONSTRATION CREDENTIAL, AND DEMONSTRATION CREDENTIALS
+        // ARE NOT DELIVERED TO REAL PHONES. A send here would put 111111 in a real
+        // customer's inbox — a code that every customer of every bank on this platform
+        // would accept. The customer types the code the demonstration told them to type,
+        // and nobody's handset carries a message.
+        if (fixedCode() != null) {
+            log.info("A resume code was issued for {} candidate session(s) — FIXED MODE, so "
+                    + "nothing was sent to anyone.", candidates.size());
+
+            return new ResumeCodeIssued(expiresAt, properties.getOtpTtl());
+        }
+
         sender.send(com.ekyc.api.session.otp.OtpChannel.PHONE, normalised, code,
                 "RESUME_VERIFICATION");
 
@@ -568,6 +805,39 @@ public class ResumeService {
                 candidates.size());
 
         return new ResumeCodeIssued(expiresAt, properties.getOtpTtl());
+    }
+
+    /**
+     * The fixed code, when fixed mode is on — and null when it is off.
+     *
+     * <p><strong>THE SAME PROPERTY THE STEP OTP READS, FOR THE SAME REASON.</strong> The
+     * resume code and the step code are two different codes for two different moments,
+     * but in a demonstration they are the SAME demonstration: the operator types 111111
+     * and expects the journey to move. A configuration that made the step code fixed and
+     * left the resume code random would make the resume journey unwalkable — and an
+     * unwalkable journey is one nobody tests.
+     *
+     * <p>The property is read from {@link com.ekyc.api.session.otp.OtpProperties} rather
+     * than duplicated into {@link ResumeProperties}, because there is exactly one answer
+     * to "is the fixed code on" and it must not be two settings that can disagree.
+     *
+     * @return the fixed code, or null when fixed mode is off
+     */
+    private String fixedCode() {
+        if (!otpProperties.isFixedEnabled()) {
+            return null;
+        }
+
+        String fixed = otpProperties.getFixedValue();
+
+        if (fixed == null || fixed.isBlank()) {
+            log.warn("The fixed OTP is enabled but no value is configured, so a resume code "
+                    + "will be generated instead. Set ekyc.otp.fixed-value to the code to "
+                    + "use.");
+            return null;
+        }
+
+        return fixed.trim();
     }
 
     /**
@@ -597,7 +867,8 @@ public class ResumeService {
                     Map.of());
         }
 
-        String codeHash = FieldEncryptionService.hash(code.trim());
+        String submittedCode = code.trim();
+        String codeHash = FieldEncryptionService.hash(submittedCode);
         Instant now = Instant.now();
 
         List<ResumeRepository.PhoneSession> candidates =
@@ -621,7 +892,7 @@ public class ResumeService {
         Verification outcome = null;
         for (ResumeRepository.PhoneSession candidate : candidates) {
             Verification attempt =
-                    verifyCandidate(candidate, phoneHash, codeHash, now);
+                    verifyCandidate(candidate, phoneHash, codeHash, submittedCode, now, true);
 
             if (attempt.succeeded()) {
                 outcome = attempt;
@@ -664,11 +935,20 @@ public class ResumeService {
      * @param candidate the session the code might belong to
      * @param phoneHash the phone's hash
      * @param codeHash  the submitted code's hash
+     * @param submittedCode the code, as the customer typed it — needed because in fixed
+     *                      mode the platform knows the code in the clear
      * @param now       the moment of the attempt
+     * @param rotateToken whether a fresh session token is minted for the matched session.
+     *                    The RESUME path mints one — the session is being resumed, and
+     *                    the customer needs a credential. The CONTINUATION path does not:
+     *                    there the continuation module owns the token, and two writers of
+     *                    one credential would leave the customer holding a token the
+     *                    server has already replaced.
      * @return the decision
      */
     private Verification verifyCandidate(ResumeRepository.PhoneSession candidate,
-            String phoneHash, String codeHash, Instant now) {
+            String phoneHash, String codeHash, String submittedCode, Instant now,
+            boolean rotateToken) {
 
         return tenantScope.inScope(candidate.clientId(), () -> {
             // THE ATTEMPT IS CONSUMED FIRST, AND IT IS ONE STATEMENT.
@@ -716,6 +996,34 @@ public class ResumeService {
                         Map.of()));
             }
 
+            // IN FIXED MODE, THE FIXED CODE IS THE ONLY CODE — AND THIS CHECK COMES AFTER
+            // THE ATTEMPT IS CONSUMED, NOT BEFORE.
+            //
+            // THE ORDER IS THE POINT, and it is the same order the step OTP uses. A
+            // refusal raised before the attempt is consumed would spend nothing, and the
+            // brute-force budget would not exist in fixed mode — the very thing the
+            // budget is for. So the attempt is consumed first, exactly as it is in
+            // normal mode, and the fixed-code check is the NEXT question.
+            //
+            // THE COMPARISON IS PLAINTEXT AGAINST PLAINTEXT. The fixed code is a code the
+            // platform knows in the clear, and the submitted code is the code the
+            // customer typed — so the two are compared directly, in constant time. It is
+            // NOT compared against the hash: a hash of the fixed code could not be
+            // compared against a hash of what the customer typed without hashing the
+            // fixed code first, and this code already knows the fixed code.
+            //
+            // IT IS A REFUSAL AND NOT AN EXCEPTION, because a wrong code is a wrong code
+            // and the customer is told the same thing either way.
+            String fixed = fixedCode();
+            if (fixed != null && !MessageDigest.isEqual(
+                    fixed.getBytes(StandardCharsets.UTF_8),
+                    submittedCode == null ? new byte[0]
+                            : submittedCode.getBytes(StandardCharsets.UTF_8))) {
+                return refused(new SessionExceptions.Unprocessable(RESUME_OTP_INVALID,
+                        "That code is not correct. Check it and try again.",
+                        Map.of()));
+            }
+
             // THE ATTEMPT WAS ADMITTED — THE BUDGET IS NOT SPENT — BUT WAS THE CODE RIGHT?
             //
             // The counter moves for every submission, so an admitted attempt is NOT the
@@ -748,13 +1056,42 @@ public class ResumeService {
 
             // THE SESSION MUST STILL BE RESUMABLE. Scenario #6, on the OTP path as well
             // as the link path.
+            //
+            // AND ON THE CONTINUATION PATH THE STATUS IS NOT DECIDED HERE AT ALL.
+            //
+            // THE REFUSAL ABOVE SAYS "that code is not correct" — and that is the right
+            // answer for the RESUME path, where the phone might be bound to a live session
+            // and to a finished one, and the two must be indistinguishable. But the
+            // CONTINUATION path exists precisely to TELL the customer which of those it
+            // is: "your application is already with the bank" and "your code was wrong"
+            // are different facts with different actions, and the customer who is told
+            // the wrong one is sent round a loop of guessing codes for an application
+            // that is already with the bank.
+            //
+            // So on the continuation path this check is SKIPPED, and the session's status
+            // is left for {@link ResumeContinuationService} to read and report — it can
+            // name the status, and this module cannot.
             Optional<ResumeRepository.SessionIdentity> session =
                     repository.findSession(candidate.clientId(), candidate.sessionId());
 
-            if (session.isEmpty() || !isResumable(session.get().status())) {
+            if (session.isEmpty()) {
                 return refused(new SessionExceptions.Unprocessable(RESUME_OTP_INVALID,
                         "That code is not correct. Check it and try again.",
                         Map.of()));
+            }
+
+            if (rotateToken && !isResumable(session.get().status())) {
+                return refused(new SessionExceptions.Unprocessable(RESUME_OTP_INVALID,
+                        "That code is not correct. Check it and try again.",
+                        Map.of()));
+            }
+
+            if (!rotateToken) {
+                // THE CONTINUATION PATH. The proof is enough; the token belongs to the
+                // module that owns the continuation, and minting one here would replace
+                // it twice — the customer would be handed the second, and the first would
+                // already be dead.
+                return succeeded(session.get(), candidate.clientId(), null);
             }
 
             // A FRESH SESSION TOKEN, AND THE OLD ONE IS REPLACED — HERE, IN THIS SCOPE.
@@ -911,8 +1248,21 @@ public class ResumeService {
             String sessionToken,
             SessionExceptions.Unprocessable refusal) {
 
+        /**
+         * Whether the code was RIGHT and the session matched.
+         *
+         * <p><strong>THE TOKEN IS NOT PART OF THIS.</strong> The success of a verification
+         * is "the code matched and the session is resumable" — the token is a CONSEQUENCE
+         * of that success, and the continuation path deliberately does not mint one (the
+         * continuation module owns it). So a successful continuation verification carries
+         * a null token and still SUCCEEDED.
+         *
+         * <p>Deriving success from the token's presence instead would have made every
+         * continuation verification look like a refusal, and the customer would have been
+         * told their code was wrong when it was right.
+         */
         boolean succeeded() {
-            return refusal == null && session != null && sessionToken != null;
+            return refusal == null && session != null;
         }
     }
 

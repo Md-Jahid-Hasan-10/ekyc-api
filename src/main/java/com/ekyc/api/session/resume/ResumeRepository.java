@@ -202,6 +202,50 @@ public class ResumeRepository {
             """;
 
     /**
+     * The sessions a phone number is bound to, in EVERY status.
+     *
+     * <p><strong>THIS IS A DIFFERENT FUNCTION FROM THE ONE ABOVE, AND THE DIFFERENCE IS
+     * THE POINT.</strong> The function above answers "which LIVE sessions could this phone
+     * resume?" and filters on {@code status = 'IN_PROGRESS'} — which is what makes it safe
+     * for the enumeration-guarded path, where a caller must not learn whether a phone
+     * belongs to a decided application.
+     *
+     * <p>This one answers "what is this phone bound to, and what state is each in?", and
+     * it returns EVERY status. The resume-after-cancel flow needs that, because the two
+     * situations it must tell apart look identical to the narrow function: a session the
+     * customer abandoned is {@code ABANDONED}, and a session whose application was
+     * submitted is {@code PENDING_MAKER}. Neither is {@code IN_PROGRESS}, so the narrow
+     * function hides both — and the customer who abandoned their journey (the one who most
+     * needs to resume) is exactly the customer the narrow function cannot find.
+     *
+     * <p><strong>THE CALLER HAS ALREADY PROVED OWNERSHIP BEFORE CALLING THIS.</strong> It
+     * is used on the path where the customer has just verified an OTP sent to that
+     * number, which is why it is safe for it to answer a question the narrow function
+     * must not.
+     */
+    private static final String FIND_SESSIONS_BY_PHONE_ALL_STATUSES_SQL = """
+            SELECT id, client_id, status, expires_at
+            FROM session.find_sessions_by_phone_hash_all_statuses(?)
+            """;
+
+    /**
+     * The latest SUCCESSFUL result for a step — the saved data the customer gave.
+     *
+     * <p><strong>THE STATUS PREDICATE IS NOT OPTIONAL.</strong> A step that was attempted
+     * three times and failed twice has three result rows, and the LAST one is not
+     * necessarily the successful one. The resume must show the customer what they
+     * successfully submitted, so the row read is the latest one whose status is
+     * {@code SUCCESS} — not the latest row of any kind.
+     */
+    private static final String FIND_SUCCESS_RESULT_SQL = """
+            SELECT step_type, result
+            FROM session.step_results
+            WHERE session_id = ? AND step_type = ? AND status = 'SUCCESS'
+            ORDER BY created_at DESC
+            LIMIT 1
+            """;
+
+    /**
      * The replacement of the session's token hash.
      *
      * <p><strong>THE WHERE CLAUSE IS THE GUARD, AND IT ADMITS TWO STATUSES, NOT
@@ -360,6 +404,48 @@ public class ResumeRepository {
                         resultSet.getObject("id", UUID.class),
                         resultSet.getObject("client_id", UUID.class)),
                 phoneHash);
+    }
+
+    /**
+     * The sessions a phone number is bound to, in every status.
+     *
+     * <p><strong>THIS IS A PRE-TENANT-SCOPED LOOKUP.</strong> The phone number is
+     * presented before the tenant is known — the number resolves to the session, and the
+     * session carries the tenant — so {@code app.client_id} has never been set and the
+     * table's RLS policy matches no rows. See
+     * {@link #FIND_SESSIONS_BY_PHONE_ALL_STATUSES_SQL}.
+     *
+     * @param phoneHash the phone's hash
+     * @return every session that phone is bound to, newest first
+     */
+    public List<PhoneSession> findSessionsByPhoneHashAllStatuses(String phoneHash) {
+        return sessionJdbcTemplate.query(FIND_SESSIONS_BY_PHONE_ALL_STATUSES_SQL,
+                (resultSet, rowNum) -> new PhoneSession(
+                        resultSet.getObject("id", UUID.class),
+                        resultSet.getObject("client_id", UUID.class),
+                        resultSet.getString("status"),
+                        resultSet.getTimestamp("expires_at") == null
+                                ? null
+                                : resultSet.getTimestamp("expires_at").toInstant()),
+                phoneHash);
+    }
+
+    /**
+     * The saved result of a step the customer completed.
+     *
+     * <p><strong>MUST run inside the tenant scope.</strong>
+     *
+     * @param sessionId the session
+     * @param stepType  the step
+     * @return the step's payload, or empty if the step has no successful result
+     */
+    public Optional<SavedResult> findSavedResult(UUID sessionId, String stepType) {
+        List<SavedResult> rows = sessionJdbcTemplate.query(FIND_SUCCESS_RESULT_SQL,
+                (resultSet, rowNum) -> new SavedResult(
+                        resultSet.getString("step_type"),
+                        resultSet.getString("result")),
+                sessionId, stepType);
+        return rows.stream().findFirst();
     }
 
     /**
@@ -557,10 +643,46 @@ public class ResumeRepository {
     /**
      * A session a phone number could resume.
      *
+     * <p><strong>THE STATUS AND THE EXPIRY ARE ON THIS RECORD BECAUSE THE RESUME NEEDS TO
+     * TELL THE CUSTOMER WHY THEY CANNOT CONTINUE.</strong> "That code is not correct" is
+     * the wrong answer to a customer whose application was decided last week, and it is
+     * the wrong answer to a customer whose session expired. Both of those are facts about
+     * the session, and the session is what this record names.
+     *
+     * <p>The narrow lookup — {@link #FIND_SESSIONS_BY_PHONE_SQL} — returns only the
+     * session's id and its tenant, because the enumeration guard needs nothing more. So
+     * the status and the expiry are null on that path, and every reader of them must
+     * treat null as "not read" rather than as "unknown".
+     *
      * @param sessionId the session
      * @param clientId  the tenant it belongs to
+     * @param status    the session's status, or null when it was not read
+     * @param expiresAt when the session expires, or null when it was not read
      */
-    public record PhoneSession(UUID sessionId, UUID clientId) {
+    public record PhoneSession(
+            UUID sessionId,
+            UUID clientId,
+            String status,
+            Instant expiresAt) {
+
+        /**
+         * A candidate whose status and expiry were not read.
+         *
+         * @param sessionId the session
+         * @param clientId  the tenant it belongs to
+         */
+        public PhoneSession(UUID sessionId, UUID clientId) {
+            this(sessionId, clientId, null, null);
+        }
+    }
+
+    /**
+     * A step's saved result — what the customer submitted.
+     *
+     * @param stepType which step
+     * @param result   the payload, as JSON
+     */
+    public record SavedResult(String stepType, String result) {
     }
 
     /**

@@ -84,6 +84,26 @@ ekyc:
   cors:
     allowed-origins: "*"
 
+  # ---------------------------------------------------------------------------
+  # THE FIXED OTP — ON HERE, AND ONLY HERE.
+  #
+  # THE SANDBOX HAS NO SMS CARRIER AND NO MAIL SERVER. The OTP sender is a MOCK that
+  # logs a hash and delivers nothing, so a customer in this environment has no way to
+  # receive a code — and a journey nobody can walk is a journey nobody can test.
+  #
+  # So in the sandbox every code is 111111, and NOTHING IS SENT. The demonstration
+  # types 111111, and no handset anywhere carries a message. That is the whole point:
+  # a fixed credential that reached a real phone would be a credential every customer
+  # of every bank on the platform would accept.
+  #
+  # THIS IS A SANDBOX-ONLY CONVENIENCE. The prod profile states it as false
+  # EXPLICITLY, so the dangerous value can never be reached by accident — only by an
+  # edit that also has to edit the prod file.
+  # ---------------------------------------------------------------------------
+  otp:
+    fixed-enabled: true
+    fixed-value: 111111
+
   datasources:
     url: ${EKYC_DB_URL:jdbc:postgresql://localhost:5432/ekyc}
     password: ${EKYC_DB_PASSWORD:ekyc_local_dev}

@@ -131,6 +131,22 @@ ekyc:
   auth:
     expose-reset-token: false
 
+  # ---------------------------------------------------------------------------
+  # THE FIXED OTP — STATED AS FALSE HERE, EXPLICITLY.
+  #
+  # The sandbox turns this on so that a demonstration can type 111111 and walk the
+  # whole journey without an SMS carrier. A fixed code is a CREDENTIAL PUBLISHED IN
+  # THE REPOSITORY: in production every customer of the platform would accept the
+  # same code, and it would prove nothing about the phone number it was sent to.
+  #
+  # So the dangerous value is not merely absent here — it is stated as FALSE. The
+  # sandbox profile sets it TRUE, and this file is the one an operator reads when
+  # they are wondering why production behaves differently from the sandbox. A value
+  # that is only FALSE by default is one environment variable away from being TRUE.
+  # ---------------------------------------------------------------------------
+  otp:
+    fixed-enabled: false
+
   # Restrictive CORS. The origins are the bank's dashboard and the customer flow, and nothing
   # else. "*" is a sandbox value and must never reach production.
   cors:

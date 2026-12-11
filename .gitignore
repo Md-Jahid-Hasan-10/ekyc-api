@@ -30,6 +30,12 @@ application-local.properties
 *.log
 logs/
 
+# --- Test output ---
+# The Playwright suite writes here when it is run from this directory. It is a
+# build artefact, not source.
+test-results/
+playwright-report/
+
 # --- OS ---
 .DS_Store
 Thumbs.db

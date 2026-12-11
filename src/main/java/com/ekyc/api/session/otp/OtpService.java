@@ -8,6 +8,8 @@ import com.ekyc.api.session.step.StepOutcomeParser;
 import com.ekyc.api.session.step.StepStatus;
 import com.ekyc.contracts.domain.ReasonCode;
 import com.ekyc.contracts.domain.StepType;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.Map;
@@ -266,12 +268,22 @@ public class OtpService {
 
         Instant now = Instant.now();
 
-        // THE CODE IS GENERATED AND STORED HASHED.
+        // THE FIXED CODE, OR A GENERATED ONE.
         //
-        // The code is generated OUTSIDE the scope, so that generating it is not part of
-        // the transaction — the code is not a database concern and holding a transaction
-        // open across a SecureRandom call would be holding a connection for nothing.
-        String code = codeGenerator.generate(properties.getCodeDigits());
+        // THE FIXED CODE IS A DEMONSTRATION CREDENTIAL, AND IT IS THE ONLY ONE THAT IS
+        // STORED WHILE IT IS ON. A generated code is generated OUTSIDE the scope, so that
+        // generating it is not part of the transaction — the code is not a database
+        // concern and holding a transaction open across a SecureRandom call would be
+        // holding a connection for nothing.
+        //
+        // THE HASH IS COMPUTED FROM WHICHEVER CODE WILL BE ACCEPTED, AND THE HASH IS
+        // THE WHOLE OF THE VERIFICATION. So a fixed-mode challenge stores the FIXED
+        // code's hash — and a submitted fixed code compares equal to it. That is what
+        // makes 111111 the only accepted value without a second code path.
+        String code = fixedCode();
+        if (code == null) {
+            code = codeGenerator.generate(properties.getCodeDigits());
+        }
         String codeHash = FieldEncryptionService.hash(code);
         Instant expiresAt = now.plus(properties.getTtl());
 
@@ -366,6 +378,25 @@ public class OtpService {
         // failure is not counted against a customer who never received a code. The
         // challenge row survives a failed send, which is right: the platform did intend
         // to send, and asking again replaces the code rather than leaving two live ones.
+        //
+        // AND IN FIXED MODE THERE IS NO SEND AT ALL.
+        //
+        // THE FIXED CODE IS A DEMONSTRATION CREDENTIAL, AND DEMONSTRATION CREDENTIALS
+        // ARE NOT DELIVERED TO REAL PHONES. A send here would put 111111 in a real
+        // customer's inbox — a code that every customer of every bank on this platform
+        // would accept. The customer types the code the demonstration told them to type,
+        // and nobody's handset carries a message.
+        //
+        // THE ATTEMPT IS STILL LOGGED, because the log records that a code was ISSUED —
+        // the customer was told to expect one, and the record of that is part of the
+        // journey's history.
+        if (properties.isFixedEnabled()) {
+            log.info("OTP issued for session {} on the {} channel — FIXED MODE, so nothing "
+                    + "was sent to anyone.", sessionId, channel);
+            recordIssuedAttempt(clientId, sessionId, channel);
+            return new OtpIssued(channel, expiresAt, properties.getTtl());
+        }
+
         sender.send(channel, normalised, code, purposeOf(channel));
 
         // THE ATTEMPT IS LOGGED, AND IT IS LOGGED ONLY IF THE SEND SUCCEEDED.
@@ -375,16 +406,57 @@ public class OtpService {
         // an operator reads when asking whether a phone number is being attacked — and
         // an operator asking that question wants to see the submissions that actually
         // reached a phone, not the ones the carrier refused to deliver.
-        tenantScope.inScope(clientId, () -> {
-            int attemptNumber = repository.nextAttemptNumber(sessionId, channel);
-            repository.recordAttempt(clientId, sessionId, channel, attemptNumber, false);
-            return null;
-        });
+        recordIssuedAttempt(clientId, sessionId, channel);
 
         log.info("OTP issued for session {} on the {} channel — expires at {}.",
                 sessionId, channel, expiresAt);
 
         return new OtpIssued(channel, expiresAt, properties.getTtl());
+    }
+
+    /**
+     * Records that a code was issued for a channel.
+     *
+     * <p>MUST run inside the tenant scope.
+     *
+     * @param clientId  the tenant
+     * @param sessionId the session
+     * @param channel   which channel
+     */
+    private void recordIssuedAttempt(UUID clientId, UUID sessionId, OtpChannel channel) {
+        tenantScope.inScope(clientId, () -> {
+            int attemptNumber = repository.nextAttemptNumber(sessionId, channel);
+            repository.recordAttempt(clientId, sessionId, channel, attemptNumber, false);
+            return null;
+        });
+    }
+
+    /**
+     * The fixed code, when fixed mode is on — and null when it is off.
+     *
+     * <p><strong>NULL MEANS "GENERATE ONE", AND IT IS NOT A BLANK STRING.</strong> An
+     * empty fixed value would be stored as the hash of nothing, and every submission
+     * would have to be blank to match — which is a way of disabling the check rather
+     * than of fixing the code. So a blank configured value falls back to generating,
+     * and the misconfiguration is a configuration value that is not read rather than a
+     * platform that accepts any code.
+     *
+     * @return the fixed code, or null when fixed mode is off
+     */
+    private String fixedCode() {
+        if (!properties.isFixedEnabled()) {
+            return null;
+        }
+
+        String fixed = properties.getFixedValue();
+
+        if (fixed == null || fixed.isBlank()) {
+            log.warn("The fixed OTP is enabled but no value is configured, so a code will be "
+                    + "generated instead. Set ekyc.otp.fixed-value to the code to use.");
+            return null;
+        }
+
+        return fixed.trim();
     }
 
     /**
@@ -398,10 +470,83 @@ public class OtpService {
      */
     public OtpVerified verify(UUID clientId, UUID sessionId, OtpChannel channel, String code) {
 
-        if (code == null || code.isBlank()) {
+        OtpOutcome outcome = verifyOutcome(clientId, sessionId, channel, code);
+
+        if (outcome.refusal() != null) {
+            throw outcome.refusal();
+        }
+
+        // A SPENT CODE IS SPENT — ON THIS ENDPOINT.
+        //
+        // The direct endpoint is a CREDENTIAL CHECK: the code is a secret and it has been
+        // used. Submitting it a second time is a replay, and a replay of a credential is
+        // refused — no matter that the code was right.
+        //
+        // This is NOT the same answer the step endpoint gives, and the difference is the
+        // POINT of the two methods. The step endpoint asks "has the customer completed
+        // the phone step?", and the answer to that is yes. This endpoint asks "is this
+        // code still valid?", and the answer to that is no.
+        //
+        // The refusal carries the ordinary "that code is not correct" message, because
+        // from a credential's point of view a spent code and a wrong code are the same
+        // thing — and telling them apart would tell a caller something about the
+        // server's state that helps them guess.
+        if (outcome.alreadyConfirmed()) {
             throw new SessionExceptions.Unprocessable(OTP_INVALID,
                     "That code is not correct. Check it and try again.",
                     Map.of("channel", channel.purpose()));
+        }
+
+        return outcome.verified();
+    }
+
+    /**
+     * Verifies a submitted code and says what it MEANT, rather than only what to do about
+     * it.
+     *
+     * <p><strong>WHY THIS EXISTS, AND WHY IT IS NOT THE SAME METHOD AS
+     * {@link #verify(UUID, UUID, OtpChannel, String)}.</strong>
+     *
+     * <p>The direct endpoint {@code POST /verify/v1/otp/verify} is a CREDENTIAL CHECK. The
+     * code is a secret, it has been spent, and a second use of it is refused — that is
+     * right, and it stays right.
+     *
+     * <p>The step endpoint {@code POST /verify/v1/steps/PHONE_OTP} is NOT a credential
+     * check. It is the customer saying "I have completed the phone step", and the answer
+     * has to be "yes, you have — here is where you are now". A customer who closed the page
+     * after verifying and came back has done nothing wrong, and the platform must not tell
+     * them their code was wrong — it WAS right. Telling a customer that a code they
+     * correctly entered is "not correct" is a lie, and it is the lie the old code path
+     * told.
+     *
+     * <p>So the two callers get two answers, from ONE decision:
+     *
+     * <ul>
+     *   <li>{@link #verify} throws the refusal. A spent code is spent.</li>
+     *   <li>{@link #verifyOutcome} returns the outcome and does not throw, so the caller
+     *       can tell "already confirmed" from "wrong code".</li>
+     * </ul>
+     *
+     * <p><strong>THE HOUSE RULE STILL HOLDS: THE SCOPE DECIDES AND COMMITS, AND THE
+     * REFUSAL IS RAISED OUTSIDE IT.</strong> The refusal is RETURNED here rather than
+     * thrown, and the caller raises it after the transaction has committed — so the attempt
+     * counter and the attempt log survive a refusal. See {@link #verify} and MASTER.md
+     * D99.
+     *
+     * @param clientId  the tenant
+     * @param sessionId the session
+     * @param channel   which channel
+     * @param code      the code, as the customer typed it
+     * @return the outcome — a confirmation, an already-confirmed confirmation, or a refusal
+     */
+    public OtpOutcome verifyOutcome(UUID clientId, UUID sessionId, OtpChannel channel,
+            String code) {
+
+        if (code == null || code.isBlank()) {
+            return new OtpOutcome(channel, null, null, false,
+                    new SessionExceptions.Unprocessable(OTP_INVALID,
+                            "That code is not correct. Check it and try again.",
+                            Map.of("channel", channel.purpose())));
         }
 
         Instant now = Instant.now();
@@ -420,16 +565,25 @@ public class OtpService {
         // the transaction. The counter and the log survive the refusal, because the
         // refusal is not an error in the transaction — it is the transaction's result.
         Verification outcome = tenantScope.inScope(clientId, () ->
-                decide(clientId, sessionId, channel, codeHash, now));
+                decide(clientId, sessionId, channel, codeHash, code.trim(), now));
 
         if (outcome.refusal() != null) {
-            throw outcome.refusal();
+            return new OtpOutcome(channel, null, null, false, outcome.refusal());
+        }
+
+        if (outcome.alreadyConfirmed()) {
+            log.info("OTP for session {} on the {} channel was already confirmed — the "
+                    + "submitted code was the right one, so the contact stands.", sessionId,
+                    channel);
+            return new OtpOutcome(channel, outcome.verified().masked(),
+                    outcome.verified().hash(), true, null);
         }
 
         log.info("OTP verified for session {} on the {} channel — the contact is confirmed.",
                 sessionId, channel);
 
-        return outcome.verified();
+        return new OtpOutcome(channel, outcome.verified().masked(),
+                outcome.verified().hash(), false, null);
     }
 
     /**
@@ -448,11 +602,12 @@ public class OtpService {
      * @param sessionId the session
      * @param channel   which channel
      * @param codeHash  the submitted code's hash
+     * @param submittedCode the submitted code, in the clear — for the fixed-code check
      * @param now       the moment of the attempt
      * @return the decision
      */
     private Verification decide(UUID clientId, UUID sessionId, OtpChannel channel,
-            String codeHash, Instant now) {
+            String codeHash, String submittedCode, Instant now) {
 
         // THE ATTEMPT IS CONSUMED FIRST, AND IT IS ONE STATEMENT.
         //
@@ -480,13 +635,97 @@ public class OtpService {
             OtpRepository.ChallengeState current = state.get();
 
             if (current.verifiedAt() != null) {
-                // ALREADY VERIFIED. The code was right and has been spent. This is not a
-                // wrong code, and telling the customer it was would be a lie — but
-                // repeating the confirmation is also wrong, because the step's replay
-                // guard will refuse a second attempt anyway.
-                return refused(new SessionExceptions.Unprocessable(OTP_INVALID,
-                        "That code is not correct. Check it and try again.",
-                        Map.of("channel", channel.purpose())));
+                // ALREADY VERIFIED. The code was right and has been spent.
+                //
+                // THIS IS NOT A WRONG CODE, AND SAYING THAT IT WAS WOULD BE A LIE. The old
+                // code here refused with "That code is not correct", which was false — the
+                // customer had typed the right code, and the platform had already spent it.
+                //
+                // So the code is COMPARED AGAIN, against the challenge's stored hash. The
+                // hash is still readable on a spent challenge (the consume statement's
+                // `verified_at IS NULL` predicate is what blocks the UPDATE, not the read),
+                // so the comparison can be made honestly.
+                //
+                // Three outcomes, and they are three DIFFERENT facts:
+                //
+                //   1. THE CODE IS RIGHT  -> the customer has proved they own the contact
+                //      again. The confirmation stands. No refusal.
+                //   2. THE CODE IS WRONG  -> a wrong code is a wrong code, and it is
+                //      counted against the budget.
+                //   3. THE BUDGET IS SPENT -> the channel is locked, whatever the code.
+                //
+                // THE ORDER IS THE POINT: the budget is checked BEFORE the right code is
+                // accepted, so a locked channel is not re-admitted by a correct code. The
+                // budget exists to stop a script; a script that has spent the budget is
+                // refused whether or not it now knows the code.
+                //
+                // THE ATTEMPT COUNTER IS NOT CONSUMED ON THE RIGHT-CODE BRANCH, and that is
+                // correct: the consume statement matched zero rows (the challenge is
+                // already verified), so nothing was spent. A customer who re-verifies with
+                // the RIGHT code is not spending anything. A customer who re-verifies with
+                // a WRONG code IS — that is the consume below.
+                //
+                // AND THE BUDGET IS CHECKED BEFORE THE CODE IS COMPARED, so a locked
+                // channel is not re-admitted by a correct code. The budget exists to stop
+                // a script; a script that has spent the budget is refused whether or not it
+                // now knows the code.
+                if (current.attempts() >= properties.getMaxAttempts()) {
+                    recordFailedAttempt(clientId, sessionId, channel);
+                    return refused(new SessionExceptions.Unprocessable(OTP_LOCKED,
+                            "Too many incorrect codes. Start a new session to try again.",
+                            Map.of("channel", channel.purpose(),
+                                    "maxAttempts", properties.getMaxAttempts())));
+                }
+
+                if (!MessageDigest.isEqual(
+                        current.codeHash().getBytes(StandardCharsets.UTF_8),
+                        codeHash.getBytes(StandardCharsets.UTF_8))) {
+                    // A WRONG CODE, ON AN ALREADY-CONFIRMED CHANNEL. It is counted
+                    // against the budget — and the counter DOES move here, on a spent
+                    // challenge, because the main consume statement cannot run on one.
+                    //
+                    // The empty result means a concurrent attempt took the last slot.
+                    Optional<Integer> consumed = repository.consumeAttemptOnVerified(
+                            sessionId, channel, properties.getMaxAttempts());
+
+                    recordFailedAttempt(clientId, sessionId, channel);
+
+                    if (consumed.isEmpty()) {
+                        return refused(new SessionExceptions.Unprocessable(OTP_LOCKED,
+                                "Too many incorrect codes. Start a new session to try again.",
+                                Map.of("channel", channel.purpose(),
+                                        "maxAttempts", properties.getMaxAttempts())));
+                    }
+
+                    return refused(new SessionExceptions.Unprocessable(OTP_INVALID,
+                            "That code is not correct. Check it and try again.",
+                            Map.of("channel", channel.purpose())));
+                }
+
+                // THE CODE IS RIGHT AND HAS ALREADY BEEN SPENT. The contact stands, and
+                // the step is complete — which it already was.
+                //
+                // NO ATTEMPT IS RECORDED AND NO STEP EVENT IS WRITTEN. The challenge's
+                // completion is a fact that has not changed, and the repository refuses to
+                // complete an already-passed step, so nothing is written twice.
+                Optional<OtpRepository.ContactBinding> confirmed =
+                        repository.readContact(clientId, sessionId, channel);
+
+                if (confirmed.isEmpty()) {
+                    // The session carries no address for this channel, so there is nothing
+                    // to confirm. This cannot happen for a verified challenge — the
+                    // address is recorded when the code is issued, and the challenge is
+                    // verified against it — but the platform does not assume.
+                    return refused(new SessionExceptions.Unprocessable(OTP_INVALID,
+                            "That code is not correct. Check it and try again.",
+                            Map.of("channel", channel.purpose())));
+                }
+
+                return new Verification(
+                        new OtpVerified(channel, confirmed.get().masked(),
+                                confirmed.get().hash()),
+                        null,
+                        true);
             }
 
             if (!current.expiresAt().isAfter(now)) {
@@ -516,6 +755,37 @@ public class OtpService {
                     Map.of("channel", channel.purpose())));
         }
 
+        // IN FIXED MODE, THE FIXED CODE IS THE ONLY CODE — AND THIS CHECK COMES AFTER
+        // THE ATTEMPT IS CONSUMED, NOT BEFORE.
+        //
+        // THE ORDER IS THE POINT. A refusal raised before the attempt is consumed would
+        // spend nothing, and the brute-force budget would not exist in fixed mode — the
+        // very thing the budget is for. So the attempt is consumed first, exactly as it
+        // is in normal mode, and the fixed-code check is the NEXT question.
+        //
+        // THE CHALLENGE'S STORED HASH IS THE FIXED CODE'S HASH, SO THE COMPARISON BELOW
+        // ALREADY ENFORCES THIS — a submitted code that is not the fixed one hashes to
+        // something else and fails the comparison. This check is the SECOND opinion, and
+        // it exists because the comparison is not enough on its own:
+        //
+        // THE CHALLENGE MIGHT HAVE BEEN ISSUED BEFORE FIXED MODE WAS TURNED ON. Its
+        // stored hash would then be a GENERATED code's hash, and the comparison would
+        // accept that generated code — a code the customer was never told and nobody
+        // knows. The check refuses it, so the only value that can ever be accepted is
+        // the configured fixed one.
+        //
+        // IT IS A REFUSAL AND NOT AN EXCEPTION, because a wrong code is a wrong code and
+        // the customer is told the same thing either way.
+        String fixed = fixedCode();
+        if (fixed != null && !MessageDigest.isEqual(
+                fixed.getBytes(StandardCharsets.UTF_8),
+                submittedCode.getBytes(StandardCharsets.UTF_8))) {
+            recordFailedAttempt(clientId, sessionId, channel);
+            return refused(new SessionExceptions.Unprocessable(OTP_INVALID,
+                    "That code is not correct. Check it and try again.",
+                    Map.of("channel", channel.purpose())));
+        }
+
         // THE ATTEMPT WAS ADMITTED — THE BUDGET IS NOT SPENT — BUT WAS THE CODE RIGHT?
         //
         // The counter moves for every submission, so an admitted attempt is NOT the same
@@ -526,9 +796,9 @@ public class OtpService {
         // constant time by the JDK's {@code MessageDigest.isEqual}, and both operands are
         // hashes — the comparison reveals nothing about the code itself, only whether the
         // caller already knew it.
-        if (!java.security.MessageDigest.isEqual(
-                admitted.get().codeHash().getBytes(java.nio.charset.StandardCharsets.UTF_8),
-                codeHash.getBytes(java.nio.charset.StandardCharsets.UTF_8))) {
+        if (!MessageDigest.isEqual(
+                admitted.get().codeHash().getBytes(StandardCharsets.UTF_8),
+                codeHash.getBytes(StandardCharsets.UTF_8))) {
 
             // A WRONG CODE, AND THE ATTEMPT IS SPENT. The customer may try again, until
             // the budget runs out.
@@ -611,7 +881,8 @@ public class OtpService {
         }
 
         return new Verification(
-                new OtpVerified(channel, binding.get().masked(), binding.get().hash()), null);
+                new OtpVerified(channel, binding.get().masked(), binding.get().hash()), null,
+                false);
     }
 
     /**
@@ -727,7 +998,7 @@ public class OtpService {
      * @return the decision
      */
     private Verification refused(SessionExceptions.Unprocessable refusal) {
-        return new Verification(null, refusal);
+        return new Verification(null, refusal, false);
     }
 
     /**
@@ -735,9 +1006,12 @@ public class OtpService {
      *
      * @param verified the confirmation, or null if the submission was refused
      * @param refusal  what the customer is told, or null if the code was right
+     * @param alreadyConfirmed whether the contact had ALREADY been confirmed and the
+     *                         submitted code was the right one again
      */
     private record Verification(OtpVerified verified,
-            SessionExceptions.Unprocessable refusal) {
+            SessionExceptions.Unprocessable refusal,
+            boolean alreadyConfirmed) {
     }
 
     /**
@@ -804,5 +1078,46 @@ public class OtpService {
      * @param hash    the confirmed contact's hash
      */
     public record OtpVerified(OtpChannel channel, String masked, String hash) {
+    }
+
+    /**
+     * What a submitted code MEANT, as distinct from what to do about it.
+     *
+     * <p><strong>THE OUTCOME CARRIES THE REFUSAL RATHER THAN THROWING IT.</strong> The
+     * caller raises the refusal after the transaction has committed, so the attempt
+     * counter and the attempt log survive it — the house rule (MASTER.md D99). See
+     * {@link #verifyOutcome(UUID, UUID, OtpChannel, String)}.
+     *
+     * <p><strong>{@code alreadyConfirmed} IS THE DISTINCTION THE STEP ENDPOINT NEEDS.</strong>
+     * It says: the contact was ALREADY confirmed, and the code submitted now was the right
+     * one again. That is a SUCCESS — the customer closed the page and came back — and it
+     * is the opposite of a refusal.
+     *
+     * @param channel          which channel
+     * @param masked           the confirmed contact, masked, or null if the code was refused
+     * @param hash             the confirmed contact's hash, or null if the code was refused
+     * @param alreadyConfirmed whether the contact had already been confirmed
+     * @param refusal          what the customer is told, or null if the code was right
+     */
+    public record OtpOutcome(
+            OtpChannel channel,
+            String masked,
+            String hash,
+            boolean alreadyConfirmed,
+            SessionExceptions.Unprocessable refusal) {
+
+        /**
+         * The confirmation, when there is one.
+         *
+         * @return the confirmation
+         * @throws IllegalStateException if the outcome carries a refusal
+         */
+        public OtpVerified verified() {
+            if (refusal != null) {
+                throw new IllegalStateException(
+                        "This outcome carries a refusal, so it has no confirmation.");
+            }
+            return new OtpVerified(channel, masked, hash);
+        }
     }
 }

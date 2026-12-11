@@ -229,15 +229,26 @@ class StepScenariosIT {
         // prerequisite gate. The prerequisite gate asks "may this step be attempted NOW";
         // the replay guard asks "has this step ALREADY happened". A journey where the first
         // step has passed satisfies every prerequisite — so only the replay guard can
-        // refuse this.
-        assertThatThrownBy(() -> stepEngine.attempt(tenant, sessionId,
-                StepType.PHONE_OTP, passed()))
-                .as("a step that has ALREADY PASSED must not be attempted again — this is the "
-                        + "REPLAY half of scenario #3")
-                .isInstanceOf(SessionExceptions.Unprocessable.class)
-                .satisfies(thrown -> assertThat(
-                        ((SessionExceptions.Unprocessable) thrown).getCode())
-                        .isEqualTo(StepEngine.STEP_ALREADY_COMPLETED));
+        // answer this, and the answer it gives now is that the step's VALUE IS OVERWRITTEN
+        // rather than that the attempt is refused.
+        //
+        // THE REPLAY GUARD STILL ANSWERS DIFFERENTLY FROM THE PREREQUISITE GATE, and that
+        // is what D140 asks for: a test that cannot tell two mechanisms apart proves
+        // neither. The prerequisite gate REFUSES with STEP_OUT_OF_ORDER; the replay guard
+        // ACCEPTS and says so — the attempt carries `alreadyCompleted`, which a
+        // prerequisite refusal cannot produce.
+        StepEngine.StepAttempt replayed = stepEngine.attempt(tenant, sessionId,
+                StepType.PHONE_OTP, passed());
+
+        assertThat(replayed.alreadyCompleted())
+                .as("a step that has ALREADY PASSED must be reported as such, so the caller "
+                        + "knows its value was overwritten rather than that this was a fresh "
+                        + "completion")
+                .isTrue();
+        assertThat(replayed.status())
+                .as("a repeat of a completed step is NOT a refusal — the customer completed "
+                        + "it, came back, and completed it again")
+                .isEqualTo(StepStatus.SUCCESS);
 
         // --- AND THE JOURNEY IS NOT POISONED BY THE REFUSALS. -----------------
         //
@@ -296,17 +307,17 @@ class StepScenariosIT {
     }
 
     @Test
-    @DisplayName("#3 — a REPLAY is refused by the REPLAY GUARD, not by the prerequisite gate")
-    void aReplayIsRefusedByTheReplayGuard() {
+    @DisplayName("#3 — a REPLAY is reported by the REPLAY GUARD, not by the prerequisite gate")
+    void aReplayIsReportedByTheReplayGuard() {
         // THE TWO GATES MUST BE DISTINGUISHABLE.
         //
         // D140: a test that cannot tell two mechanisms apart proves neither. So this
-        // asserts the CODE of the replay refusal, and the code is different from the
-        // out-of-order code — because a different gate refused it.
+        // asserts what the replay guard PRODUCES, and the shape is different from the
+        // out-of-order refusal — because a different gate answered.
         //
         // The shape matters: at the moment of the replay, EVERY prerequisite of
         // PHONE_OTP is satisfied (it has no prerequisites, and it has already passed). So
-        // the prerequisite gate cannot be what refuses — only the replay guard can.
+        // the prerequisite gate cannot be what answered — only the replay guard can.
         SessionResponses.CreatedSession created = wiring.sessionService().create(tenant,
                 new SessionRequests.CreateSession("CUST-S3-GUARD", null));
         UUID sessionId = created.sessionId();
@@ -316,21 +327,27 @@ class StepScenariosIT {
         // THE PREREQUISITE GATE WOULD ALLOW THIS ATTEMPT.
         //
         // PHONE_OTP has no prerequisites, and the engine's progress shows it PASSED — so
-        // the prerequisite gate has nothing to object to. What refuses is the replay guard.
+        // the prerequisite gate has nothing to object to. What answers is the replay
+        // guard.
         assertThat(stepEngine.progress(tenant, sessionId).completedSteps())
                 .extracting(StepEngine.StepView::type)
                 .containsExactly(StepType.PHONE_OTP);
 
-        assertThatThrownBy(() -> stepEngine.attempt(tenant, sessionId,
-                StepType.PHONE_OTP, passed()))
-                .isInstanceOf(SessionExceptions.Unprocessable.class)
-                .satisfies(thrown -> assertThat(
-                        ((SessionExceptions.Unprocessable) thrown).getCode())
-                        .as("the refusal must come from the REPLAY GUARD, and be reported as "
-                                + "such — a caller needs to know that the step is done, not that "
-                                + "it is in the wrong order")
-                        .isEqualTo(StepEngine.STEP_ALREADY_COMPLETED)
-                        .isNotEqualTo(StepEngine.STEP_OUT_OF_ORDER));
+        StepEngine.StepAttempt replayed = stepEngine.attempt(tenant, sessionId,
+                StepType.PHONE_OTP, passed());
+
+        // THE REPLAY GUARD SAYS "THE STEP WAS ALREADY DONE" — and it says it by
+        // OVERWRITING the value rather than by refusing the attempt. A caller needs to
+        // know that the step is done, and it needs to be able to tell that from an
+        // out-of-order refusal, which carries neither of these.
+        assertThat(replayed.alreadyCompleted())
+                .as("the replay must be reported by the REPLAY GUARD, and be reported as such "
+                        + "— a caller needs to know that the step is done, not that it is in "
+                        + "the wrong order")
+                .isTrue();
+        assertThat(replayed.status())
+                .as("a repeat of a completed step is not a refusal")
+                .isEqualTo(StepStatus.SUCCESS);
     }
 
     @Test

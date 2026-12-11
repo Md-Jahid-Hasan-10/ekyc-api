@@ -169,6 +169,58 @@ public class SessionStepRepository {
             RETURNING attempts
             """;
 
+    /**
+     * The update that OVERWRITES an already-passed step's result.
+     *
+     * <p><strong>THIS IS NOT {@link #RECORD_ATTEMPT_SQL}, AND THE DIFFERENCE IS THE
+     * POINT.</strong> Two things are wrong with reusing the record-attempt statement for a
+     * correction:
+     *
+     * <ol>
+     *   <li><strong>IT SPENDS THE RETRY BUDGET.</strong> The statement increments
+     *       {@code attempts}, and the budget is a budget of ATTEMPTS. But {@code attempts}
+     *       counts the times a customer tried and FAILED — a correction a customer makes
+     *       before the final submit is not a retry of a failure, and spending the budget
+     *       on it would refuse the customer's next real correction.</li>
+     *   <li><strong>IT CARRIES THE BUDGET PREDICATE.</strong> {@code attempts < ?} is in
+     *       the WHERE clause, so a step whose budget is 1 — {@code BRANCH_DETAILS} — would
+     *       match NO row on the second submission. The correction would be silently
+     *       dropped, and the customer would be told nothing.</li>
+     * </ol>
+     *
+     * <p>So the overwrite is its own statement: it does not touch {@code attempts}, and it
+     * does not carry the budget predicate. It only updates a step that has ALREADY
+     * passed — {@code status = 'SUCCESS'} — because a correction of a completed step is
+     * the only thing this statement is for.
+     *
+     * <p><strong>AND THE EVIDENCE IS STILL APPENDED, NOT REPLACED.</strong> The step row
+     * carries the CURRENT value; the result rows carry the HISTORY. A step corrected
+     * twice has three result rows and the newest one is what the customer sees.
+     */
+    private static final String RECOMPLETE_STEP_SQL = """
+            UPDATE session.session_steps
+            SET status = 'SUCCESS',
+                completed_at = ?
+            WHERE session_id = ? AND step_type = ? AND enabled = true
+              AND status = 'SUCCESS'
+            RETURNING attempts
+            """;
+
+    /**
+     * The latest SUCCESSFUL result for a step — the customer's current value for it.
+     *
+     * <p><strong>THE NEWEST WINS, AND THAT IS WHAT "THE CURRENT VALUE" MEANS.</strong>
+     * A step corrected twice has two SUCCESS result rows; the newest is the value the
+     * customer gave last, and that is the one a prefill must show.
+     */
+    private static final String LATEST_SUCCESS_RESULT_SQL = """
+            SELECT step_type, result
+            FROM session.step_results
+            WHERE session_id = ? AND step_type = ? AND status = 'SUCCESS'
+            ORDER BY created_at DESC
+            LIMIT 1
+            """;
+
     private final JdbcTemplate sessionJdbcTemplate;
 
     public SessionStepRepository(
@@ -408,6 +460,82 @@ public class SessionStepRepository {
                 result, providerName, modelVersion, null, null);
 
         return attempts;
+    }
+
+    /**
+     * Overwrites an already-passed step's current value, without spending its budget.
+     *
+     * <p>MUST run inside the tenant scope.
+     *
+     * <p><strong>A CORRECTION IS NOT A RETRY, AND THIS IS WHERE THAT IS WRITTEN DOWN.</strong>
+     * The customer completed a step, went back, and changed an answer before the final
+     * submit. That is a correction, not a retry of a failure — so the attempt counter does
+     * not move. See {@link #RECOMPLETE_STEP_SQL} for why the record-attempt statement
+     * cannot be used here.
+     *
+     * @param clientId the tenant
+     * @param sessionId the session
+     * @param stepType which step
+     * @param status   the step's new status
+     * @param result   the new result payload, as JSON
+     * @param now      the moment of the correction
+     * @return the step's attempt count, or empty if the step has not passed, is disabled,
+     *         or is not part of this session
+     */
+    public Optional<Integer> recompleteStep(UUID clientId, UUID sessionId,
+            StepType stepType, StepStatus status, String result, Instant now) {
+
+        Timestamp timestamp = Timestamp.from(now);
+
+        Optional<Integer> attempts = sessionJdbcTemplate.query(RECOMPLETE_STEP_SQL,
+                (resultSet, rowNum) -> resultSet.getInt("attempts"),
+                timestamp, sessionId, stepType.name())
+                .stream().findFirst();
+
+        if (attempts.isEmpty()) {
+            // The step has not passed, is disabled, or is not part of this session. A
+            // result row is NOT appended either — evidence of a completion that did not
+            // happen.
+            return Optional.empty();
+        }
+
+        insertResult(clientId, sessionId, stepType, status,
+                result, StepOutcomeParser.PLATFORM_PROVIDER,
+                StepOutcomeParser.PLATFORM_MODEL_VERSION, null, null);
+
+        return attempts;
+    }
+
+    /**
+     * The latest SUCCESSFUL result for a step — the customer's current value for it.
+     *
+     * <p>MUST run inside the tenant scope.
+     *
+     * <p><strong>ONLY {@code SUCCESS} COUNTS.</strong> A step that was attempted three
+     * times and failed twice has three result rows, and the last of them is not
+     * necessarily the successful one. The value the customer gave is the newest one that
+     * succeeded.
+     *
+     * @param sessionId the session
+     * @param stepType  which step
+     * @return the saved result, or empty if the step has no successful result
+     */
+    public Optional<SavedResult> latestSuccessfulResult(UUID sessionId, StepType stepType) {
+        return sessionJdbcTemplate.query(LATEST_SUCCESS_RESULT_SQL,
+                (resultSet, rowNum) -> new SavedResult(
+                        StepType.valueOf(resultSet.getString("step_type")),
+                        resultSet.getString("result")),
+                sessionId, stepType.name())
+                .stream().findFirst();
+    }
+
+    /**
+     * A step's saved result.
+     *
+     * @param stepType which step
+     * @param result   the result payload, as JSON
+     */
+    public record SavedResult(StepType stepType, String result) {
     }
 
     /**
