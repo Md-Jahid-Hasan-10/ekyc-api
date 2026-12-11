@@ -103,6 +103,27 @@ public final class AuthRequests {
     }
 
     /**
+     * The bank administrator's sign-up request.
+     *
+     * <p><strong>THERE IS NO INVITATION TOKEN HERE, AND THAT IS THE POINT.</strong> The
+     * platform administrator typed this person's address when the bank was created, and that
+     * is the whole proof — so the address identifies the bank and the person proves they
+     * own it by choosing a password. A token field would put a second, unnecessary secret
+     * between a bank administrator and their own bank.
+     *
+     * <p><strong>THE PASSWORD IS ONE THE ADMINISTRATOR CHOSE.</strong> Not one the platform
+     * generated, and not one the platform had to write down and hand over — the same rule
+     * that governs the invitation flow, and for the same reason.
+     *
+     * @param email    the address the bank registered for its administrator
+     * @param password the password the administrator has chosen
+     */
+    public record TenantSignUp(
+            @NotBlank @Email String email,
+            @NotBlank String password) {
+    }
+
+    /**
      * The invitation request — invite a staff member to the calling tenant.
      *
      * <p><strong>THERE IS NO INVITER-SUPPLIED PASSWORD IN THIS REQUEST EITHER, AND THERE

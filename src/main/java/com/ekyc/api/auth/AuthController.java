@@ -227,6 +227,47 @@ public class AuthController {
         return ResponseEntity.ok(ApiResponse.success(response, CorrelationIdHolder.getOrCreate()));
     }
 
+    /**
+     * The bank administrator's sign-up.
+     *
+     * <p><strong>THERE IS NO INVITATION CODE HERE.</strong> The platform administrator typed
+     * this person's address when the bank was created, and that is the whole proof. So the
+     * address identifies the bank, and the person proves they own it by choosing a password —
+     * which nobody but them can do. A bank administrator is not handed a code and asked to
+     * carry it to a second screen; that is one more secret between them and their own bank,
+     * and one more thing to go wrong.
+     *
+     * <p><strong>IT IS A SEPARATE ROUTE, AND NOT A VARIANT OF THE LOGIN.</strong> The login
+     * proves an EXISTING account; this creates one. They look alike — an address, a
+     * password — but they are different operations with different rules, and a route that
+     * served both would have to decide which one it was from the state of the database.
+     *
+     * <p><strong>AND THE RESPONSE DOES NOT SAY WHETHER THE ADDRESS IS AN ADMINISTRATOR.</strong>
+     * An address that is not a pending administrator gets the same generic refusal the login
+     * gives for a wrong password, so this endpoint cannot be used to find out who
+     * administers which bank.
+     *
+     * @param request the sign-up
+     * @return the token pair
+     */
+    @PostMapping("/api/v1/auth/tenant-signup")
+    public ResponseEntity<ApiResponse<LoginResponse>> tenantSignUp(
+            @Valid @RequestBody AuthRequests.TenantSignUp request) {
+
+        InvitationService.AcceptedInvitation accepted =
+                invitationService.signUpTenantAdmin(request);
+
+        // THE ROLE COMES FROM THE PLATFORM ADMINISTRATOR'S DECISION, NOT FROM THE REQUEST.
+        // The request has no role field at all: a caller cannot name their own role here,
+        // because the role was written when the bank was created and that is the only thing
+        // that decides what this person becomes.
+        List<String> roles = List.of(accepted.role());
+
+        LoginResponse response = authService.issueSession(
+                accepted.clientId(), accepted.userId(), accepted.email(), roles);
+        return ResponseEntity.ok(ApiResponse.success(response, CorrelationIdHolder.getOrCreate()));
+    }
+
     // -------------------------------------------------------------------------
     //  The authenticated endpoint — /dashboard/v1/auth/**
     // -------------------------------------------------------------------------

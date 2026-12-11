@@ -120,9 +120,23 @@ public class ApiKeyAuthenticationFilter extends OncePerRequestFilter {
      *       sign in</li>
      *   <li>{@code /api/v1/auth/reset-password} — carries the reset token</li>
      *   <li>{@code /api/v1/auth/accept-invite} — carries the invitation token</li>
+     *   <li>{@code /api/v1/auth/tenant-signup} — the EMAIL ADDRESS IS THE CREDENTIAL on
+     *       this path (see below)</li>
      *   <li>{@code /api/v1/sessions/exchange} — exchanges a handoff code for a session
      *       token, so it carries its own credential</li>
      * </ul>
+     *
+     * <p><strong>THE TENANT-ADMINISTRATOR SIGN-UP IS THE ONE ENDPOINT WHERE THE CALLER'S
+     * IDENTITY IS AN ADDRESS RATHER THAN A TOKEN.</strong> The platform administrator typed
+     * this person's address when the bank was created, and that registration is the whole
+     * proof — so the address identifies the bank, and the person proves they own it by
+     * choosing a password. There is no code to carry, so demanding a key would deadlock the
+     * path exactly as it deadlocked the login endpoint. What makes this safe is not the
+     * exemption: it is that the address must ALREADY be a PENDING ADMINISTRATOR at exactly
+     * one bank, and an address that is pending at two is refused rather than resolved.
+     * The address alone therefore reveals nothing to a caller who is not the registered
+     * administrator — the refusal is the same generic invalid-credentials error a wrong
+     * password produces.
      *
      * <p><strong>NOTHING ELSE UNDER {@code /api/v1/} IS EXEMPT.</strong> Every other path
      * under the prefix still demands an API key, so the change-password endpoint on the
@@ -134,7 +148,7 @@ public class ApiKeyAuthenticationFilter extends OncePerRequestFilter {
      * key like any other. Only the EXCHANGE is exempt, because only the exchange is called
      * by the customer — who has no API key and must never have one.
      *
-     * <p>A test asserts both halves of this: that every exempted path is one of the seven
+     * <p>A test asserts both halves of this: that every exempted path is one of the eight
      * above, and that a path like {@code /api/v1/kyc-sessions} is still refused without a
      * key.
      */
@@ -145,6 +159,7 @@ public class ApiKeyAuthenticationFilter extends OncePerRequestFilter {
             "/api/v1/auth/forgot-password",
             "/api/v1/auth/reset-password",
             "/api/v1/auth/accept-invite",
+            "/api/v1/auth/tenant-signup",
             "/api/v1/sessions/exchange");
 
     private final ApiKeyResolver resolver;

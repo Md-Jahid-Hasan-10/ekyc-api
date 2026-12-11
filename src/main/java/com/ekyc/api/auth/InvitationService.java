@@ -441,6 +441,151 @@ public class InvitationService {
         return timestamp == null ? null : timestamp.toInstant();
     }
 
+    // -------------------------------------------------------------------------
+    //  The bank administrator's own sign-up
+    // -------------------------------------------------------------------------
+
+    /**
+     * The pending administrator lookup, by address.
+     *
+     * <p>A call to the SECURITY DEFINER function, for the same reason as every other lookup
+     * on a path where the caller has no tenant yet.
+     *
+     * <p><strong>THE EXPLICIT {@code ?::public.citext} CAST IS NOT OPTIONAL.</strong> The
+     * function's parameter is {@code citext}, and PostgreSQL will not implicitly narrow a
+     * {@code varchar} to it when resolving a function name — so an uncast parameter gives
+     * "function auth.resolve_pending_admin(character varying) does not exist". The cast is
+     * what makes the parameter's type match the signature. The login lookup does exactly
+     * the same thing, for the same reason.
+     */
+    private static final String PENDING_ADMIN_LOOKUP_SQL = """
+            SELECT client_id, email, role, invitation_id
+            FROM auth.resolve_pending_admin(?::public.citext)
+            """;
+
+    /**
+     * Creates the bank administrator's account, from their email address and a password of
+     * their own choosing.
+     *
+     * <p><strong>THERE IS NO INVITATION CODE, AND THAT IS THE POINT.</strong> The platform
+     * administrator typed this person's address when the bank was created, and that is the
+     * whole proof. So the address identifies the bank, and the person proves they own it by
+     * choosing a password — which nobody but them can do.
+     *
+     * <p><strong>WHY THE ADDRESS IS LOOKED UP RATHER THAN ASKED FOR.</strong> A bank
+     * administrator is not told which bank they administer; they are told their own address.
+     * Asking them for a bank code as well would be asking them to know something the
+     * platform already knows, and it would make the sign-up two-factor in the wrong sense —
+     * two things that are not credentials.
+     *
+     * <p><strong>AND AN AMBIGUOUS ADDRESS IS REFUSED, NOT RESOLVED.</strong> If the address is
+     * a pending administrator at two banks, the server cannot pick one — signing somebody
+     * into the wrong bank is exactly the cross-tenant failure the email resolution exists
+     * to prevent. So two rows means a refusal, and the refusal is the same generic one the
+     * login gives, so the response is not an oracle.
+     *
+     * <p><strong>THE INVITATION IS CONSUMED, SO THE ADDRESS CANNOT SIGN UP TWICE.</strong> The
+     * update carries the {@code accepted_at IS NULL} predicate, so a second attempt matches
+     * no rows — and the lookup only considers invitations that are still open, so the second
+     * attempt does not even reach the update.
+     *
+     * @param request the sign-up
+     * @return what the caller needs to issue the session
+     */
+    @Transactional
+    public AcceptedInvitation signUpTenantAdmin(AuthRequests.TenantSignUp request) {
+        Instant now = Instant.now();
+
+        List<PendingAdmin> rows = authJdbcTemplate.query(PENDING_ADMIN_LOOKUP_SQL,
+                (resultSet, rowNum) -> new PendingAdmin(
+                        resultSet.getObject("client_id", UUID.class),
+                        resultSet.getString("email"),
+                        resultSet.getString("role"),
+                        resultSet.getObject("invitation_id", UUID.class)),
+                request.email());
+
+        if (rows.isEmpty()) {
+            // No such pending administrator. The answer is the SAME one a wrong password
+            // gets, so the endpoint cannot be used to find out which addresses administer
+            // which banks.
+            log.info("Tenant administrator sign-up with an address that is not a pending admin");
+            throw new AuthExceptions.InvalidCredentials();
+        }
+
+        if (rows.size() > 1) {
+            // The address is a pending administrator at more than one bank. Refusing is the
+            // safe answer: picking one would sign somebody into a bank they do not
+            // administer. And the refusal is generic, so it does not say "ambiguous".
+            log.info("Tenant administrator sign-up with an address that is pending at several banks");
+            throw new AuthExceptions.InvalidCredentials();
+        }
+
+        PendingAdmin pending = rows.get(0);
+
+        String violation = passwordService.policyViolation(request.password());
+        if (violation != null) {
+            throw new AuthExceptions.WeakPassword(violation);
+        }
+
+        String newHash = passwordService.hash(request.password());
+
+        // THE TENANT SCOPE. The pending administrator's row carries the tenant, and it was
+        // read through the SECURITY DEFINER function — so the tenant is now known, and the
+        // writes below go through the policy like every other tenant-scoped write.
+        UUID userId = tenantScope.inScope(pending.clientId(), () -> {
+            // Consume the invitation FIRST, with the predicate that makes it single-use.
+            int consumed = authJdbcTemplate.update("""
+                    UPDATE auth.user_invitations
+                    SET accepted_at = ?
+                    WHERE id = ? AND accepted_at IS NULL
+                    """, Timestamp.from(now), pending.invitationId());
+
+            if (consumed == 0) {
+                // Another request consumed it between the read and this update.
+                log.info("The pending administrator invitation was consumed concurrently");
+                throw new AuthExceptions.InvalidCredentials();
+            }
+
+            UUID created = UUID.randomUUID();
+            authJdbcTemplate.update("""
+                    INSERT INTO auth.users
+                        (id, client_id, email, password_hash, must_change_password, status)
+                    VALUES (?, ?, ?, ?, false, 'ACTIVE')
+                    """, created, pending.clientId(), pending.email(), newHash);
+
+            authJdbcTemplate.update("""
+                    INSERT INTO auth.user_roles (client_id, user_id, role)
+                    VALUES (?, ?, ?)
+                    """, pending.clientId(), created, pending.role());
+
+            return created;
+        });
+
+        log.info("Tenant administrator signed up at a tenant with role {}", pending.role());
+
+        return new AcceptedInvitation(
+                userId,
+                pending.clientId(),
+                pending.email(),
+                pending.role());
+    }
+
+    /**
+     * A pending administrator, as the lookup found them.
+     *
+     * @param clientId     the tenant they will administer
+     * @param email        the address they signed up with
+     * @param role         the role they will hold
+     * @param invitationId the invitation being consumed
+     */
+    private record PendingAdmin(
+            UUID clientId,
+            String email,
+            String role,
+            UUID invitationId) {
+    }
+
+
     /**
      * What an accepted invitation produced.
      *
