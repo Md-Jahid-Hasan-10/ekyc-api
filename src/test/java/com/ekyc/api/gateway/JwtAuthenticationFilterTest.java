@@ -430,6 +430,135 @@ class JwtAuthenticationFilterTest {
         assertThat(response.getStatus()).isEqualTo(401);
     }
 
+    // -------------------------------------------------------------------------
+    //  The SUBMITTED session — it may READ its own outcome, and it may do NOTHING else.
+    // -------------------------------------------------------------------------
+
+    @Test
+    @DisplayName("a SUBMITTED session may read its own state — the customer must see how it ended")
+    void aSubmittedSessionMayReadItsOwnState() throws Exception {
+        // THE CUSTOMER HAS SUBMITTED, AND THE WEB READS THE SESSION BACK TO LEARN THE
+        // STATUS.
+        //
+        // That refetch is how the thank-you page learns the application's state. With the
+        // strict rule the refetch 401'd, the client concluded the session was gone, and
+        // it rendered the RESUME panel — so a customer who had just submitted was shown
+        // "Continue your verification" instead of the thank-you.
+        lenient().when(sessionTokenResolver.resolve(anyString()))
+                .thenReturn(Optional.of(new SessionTokenResolver.ResolvedSession(
+                        SESSION_ID, CLIENT_ID, "PENDING_MAKER", null)));
+
+        MockHttpServletRequest request = request("/verify/v1/session");
+        request.addHeader("X-Session-Token", "submitted-session-token");
+        MockHttpServletResponse response = new MockHttpServletResponse();
+
+        filter().doFilter(request, response, chain);
+
+        assertThat(response.getStatus()).isEqualTo(200);
+    }
+
+    @Test
+    @DisplayName("every DECIDED status may read its own state")
+    void everyDecidedStatusMayReadItsOwnState() throws Exception {
+        for (String status : new String[] {
+                "PENDING_MAKER", "PENDING_CHECKER", "ACCEPTED", "REJECTED" }) {
+
+            lenient().when(sessionTokenResolver.resolve(anyString()))
+                    .thenReturn(Optional.of(new SessionTokenResolver.ResolvedSession(
+                            SESSION_ID, CLIENT_ID, status, null)));
+
+            MockHttpServletRequest request = request("/verify/v1/session");
+            request.addHeader("X-Session-Token", "submitted-session-token");
+            MockHttpServletResponse response = new MockHttpServletResponse();
+
+            filter().doFilter(request, response, chain);
+
+            assertThat(response.getStatus())
+                    .as("a %s session must be able to read its own state", status)
+                    .isEqualTo(200);
+        }
+    }
+
+    @Test
+    @DisplayName("a SUBMITTED session may NOT act on its journey — the steps are still a 401")
+    void aSubmittedSessionMayNotActOnItsJourney() throws Exception {
+        // THE CONTROL CASE, AND IT IS THE ONE THAT MATTERS MOST.
+        //
+        // The relaxation above is a relaxation of the READ. If it had relaxed the WRITE
+        // as well, a submitted customer could go back and change the answers on an
+        // application the bank is already reviewing — which is the thing scenario #5
+        // exists to prevent.
+        //
+        // So the same submitted session, on a route that CHANGES something, is still
+        // refused. The path AND the method both have to be right for the relaxation to
+        // apply, and the step endpoint is neither the path nor the method.
+        lenient().when(sessionTokenResolver.resolve(anyString()))
+                .thenReturn(Optional.of(new SessionTokenResolver.ResolvedSession(
+                        SESSION_ID, CLIENT_ID, "PENDING_MAKER", null)));
+
+        MockHttpServletRequest request = new MockHttpServletRequest(
+                "POST", "/verify/v1/steps/CUSTOMER_INFORMATION");
+        request.addHeader("X-Session-Token", "submitted-session-token");
+        MockHttpServletResponse response = new MockHttpServletResponse();
+
+        filter().doFilter(request, response, chain);
+
+        assertThat(response.getStatus()).isEqualTo(401);
+    }
+
+    @Test
+    @DisplayName("a SUBMITTED session may not SUBMIT again — the submit is still a 401")
+    void aSubmittedSessionMayNotSubmitAgain() throws Exception {
+        lenient().when(sessionTokenResolver.resolve(anyString()))
+                .thenReturn(Optional.of(new SessionTokenResolver.ResolvedSession(
+                        SESSION_ID, CLIENT_ID, "ACCEPTED", null)));
+
+        MockHttpServletRequest request = new MockHttpServletRequest("POST", "/verify/v1/submit");
+        request.addHeader("X-Session-Token", "submitted-session-token");
+        MockHttpServletResponse response = new MockHttpServletResponse();
+
+        filter().doFilter(request, response, chain);
+
+        assertThat(response.getStatus()).isEqualTo(401);
+    }
+
+    @Test
+    @DisplayName("the read-only relaxation does NOT reach a GET on another route")
+    void theReadOnlyRelaxationDoesNotReachAnotherRoute() throws Exception {
+        // The relaxation is on ONE path. A GET on any other customer route is still
+        // refused for a submitted session.
+        lenient().when(sessionTokenResolver.resolve(anyString()))
+                .thenReturn(Optional.of(new SessionTokenResolver.ResolvedSession(
+                        SESSION_ID, CLIENT_ID, "PENDING_MAKER", null)));
+
+        MockHttpServletRequest request = request("/verify/v1/otp/verify");
+        request.addHeader("X-Session-Token", "submitted-session-token");
+        MockHttpServletResponse response = new MockHttpServletResponse();
+
+        filter().doFilter(request, response, chain);
+
+        assertThat(response.getStatus()).isEqualTo(401);
+    }
+
+    @Test
+    @DisplayName("an ABANDONED session still may NOT read its own state")
+    void anAbandonedSessionStillMayNotReadItsOwnState() throws Exception {
+        // THE OTHER HALF OF THE RULE. An abandoned session is a journey the customer
+        // walked away from. It has no application and no outcome to report, so there is
+        // nothing for a read to be FOR — and the relaxation must not reach it.
+        lenient().when(sessionTokenResolver.resolve(anyString()))
+                .thenReturn(Optional.of(new SessionTokenResolver.ResolvedSession(
+                        SESSION_ID, CLIENT_ID, "ABANDONED", null)));
+
+        MockHttpServletRequest request = request("/verify/v1/session");
+        request.addHeader("X-Session-Token", "abandoned-session-token");
+        MockHttpServletResponse response = new MockHttpServletResponse();
+
+        filter().doFilter(request, response, chain);
+
+        assertThat(response.getStatus()).isEqualTo(401);
+    }
+
     @Test
     @DisplayName("an EXPIRED session's token is a 401 — scenario #5's third case")
     void anExpiredSessionsTokenIsAFourOhOne() throws Exception {

@@ -241,7 +241,7 @@ public class JwtAuthenticationFilter extends OncePerRequestFilter {
                 authenticateResume(request, response, filterChain);
                 return;
             }
-            authenticateCustomer(request, response, filterChain);
+            authenticateCustomer(request, response, filterChain, path);
             return;
         }
 
@@ -492,7 +492,7 @@ public class JwtAuthenticationFilter extends OncePerRequestFilter {
      * Authenticates a customer session token.
      */
     private void authenticateCustomer(HttpServletRequest request, HttpServletResponse response,
-            FilterChain filterChain) throws ServletException, IOException {
+            FilterChain filterChain, String path) throws ServletException, IOException {
 
         String presented = request.getHeader(SESSION_TOKEN_HEADER);
 
@@ -516,7 +516,37 @@ public class JwtAuthenticationFilter extends OncePerRequestFilter {
         // THE SESSION STATUS IS THE AUTHORITY. A session that has completed, been
         // abandoned or expired has a dead token — immediately, not at the token's own
         // expiry. This is scenario #5.
+        //
+        // BUT A SUBMITTED SESSION IS NOT DEAD — IT IS FINISHED, AND THE CUSTOMER IS
+        // ENTITLED TO SEE HOW IT ENDED.
+        //
+        // The status check below refuses a token whose session has left IN_PROGRESS,
+        // because a customer must not be able to act on a journey the bank has taken
+        // over. That is right for EVERY endpoint that CHANGES something: the steps, and
+        // the submit. It is wrong for the ONE endpoint that only READS.
+        //
+        // The web reads the session back after the customer submits — that refetch is
+        // how the thank-you page learns the application's status. With the strict rule,
+        // the refetch 401s, the client concludes the session is gone, and it renders the
+        // RESUME panel — so a customer who had just submitted was shown "Continue your
+        // verification" instead of the thank-you. The application was fine; the customer
+        // was told otherwise.
+        //
+        // So the rule is split by what the request DOES. A session that has been
+        // SUBMITTED keeps its authority to READ its own final state, and loses its
+        // authority to ACT — the step and submit endpoints carry their own guards for
+        // that (a submitted application answers 422, and the gateway lets the request
+        // through to reach them). A session that has ABANDONED or FAILED keeps nothing:
+        // there is no state to read that would mean anything to the customer.
         if (!"IN_PROGRESS".equals(session.status())) {
+            if (isSubmittedStatus(session.status()) && isReadOnlySessionRead(request, path)) {
+                log.info("A session token for a {} session was presented to read the "
+                        + "session's own state — allowed, because a customer must be able "
+                        + "to see how their submitted application ended.", session.status());
+                authenticateSubmittedRead(request, response, filterChain, session);
+                return;
+            }
+
             log.info("Session token presented for a session whose status is {}",
                     session.status());
             writeUnauthorized(response);
@@ -556,6 +586,99 @@ public class JwtAuthenticationFilter extends OncePerRequestFilter {
 
         // THE AUTHORITY RECORDS WHICH CREDENTIAL THIS IS — the customer, on their own
         // session. Not a staff user and not a machine.
+        UsernamePasswordAuthenticationToken authentication =
+                new UsernamePasswordAuthenticationToken(identity, null,
+                        List.of(CredentialKind.SESSION_TOKEN.asAuthority()));
+        authentication.setDetails(session.sessionId());
+        SecurityContextHolder.getContext().setAuthentication(authentication);
+
+        try {
+            filterChain.doFilter(request, response);
+        } finally {
+            SecurityContextHolder.clearContext();
+        }
+    }
+
+    /**
+     * Whether a session's status means the bank is holding the customer's application.
+     *
+     * <p><strong>THESE ARE THE FOUR DECIDED STATES, AND THE LIST IS THE SAME ONE THE
+     * RESUME MODULE USES.</strong> {@code PENDING_MAKER} and {@code PENDING_CHECKER} are
+     * the bank's review queues; {@code ACCEPTED} and {@code REJECTED} are the verdicts.
+     * A session in any of them has been submitted, and the customer is entitled to read
+     * how it ended.
+     *
+     * <p>{@code ABANDONED} and {@code FAILED} are deliberately NOT here. An abandoned
+     * session is a journey the customer walked away from, and a failed one is a journey
+     * that broke — neither has an application, and neither has an outcome to report.
+     *
+     * @param status the session's status
+     * @return true if the session has been submitted
+     */
+    static boolean isSubmittedStatus(String status) {
+        return "PENDING_MAKER".equals(status)
+                || "PENDING_CHECKER".equals(status)
+                || "ACCEPTED".equals(status)
+                || "REJECTED".equals(status);
+    }
+
+    /**
+     * Whether a request is the read-only "what is my session's state" call.
+     *
+     * <p><strong>THE MATCH IS EXACT, AND IT IS THE ONE ENDPOINT THAT ONLY READS.</strong>
+     * {@code GET /verify/v1/session} returns the journey's progress and the session's
+     * status. It changes nothing. It is the call the web makes after the customer
+     * submits, and it is the call the customer makes when they come back to look at
+     * where they got to.
+     *
+     * <p><strong>THE METHOD MATTERS, AND IT IS NOT AN ACCIDENT.</strong> A prefix match
+     * would have exempted the step and submit endpoints as well, which is exactly the
+     * authority the submitted session must NOT keep. The path AND the method must both
+     * be right, so a submitted session can read its own state and can do nothing else.
+     *
+     * @param request the request
+     * @param path    the request path
+     * @return true if this is the read-only session read
+     */
+    static boolean isReadOnlySessionRead(HttpServletRequest request, String path) {
+        if (path == null || !"/verify/v1/session".equals(path)) {
+            return false;
+        }
+        return "GET".equalsIgnoreCase(request.getMethod());
+    }
+
+    /**
+     * Authenticates a submitted session's read of its own state.
+     *
+     * <p><strong>THE SAME AUTHORITY, SO THE DOWNSTREAM CODE SEES NO DIFFERENCE.</strong>
+     * The endpoint reads the session by the identity in the security context, exactly as
+     * it does for a live session. The only difference is that this session may not act —
+     * and that is enforced where it belongs, by the step and submit endpoints' own
+     * guards, which answer 422 for a submitted application.
+     *
+     * @param request  the request
+     * @param response the response
+     * @param filterChain the chain
+     * @param session  the resolved session
+     * @throws ServletException on a servlet error
+     * @throws IOException on an I/O error
+     */
+    private void authenticateSubmittedRead(HttpServletRequest request,
+            HttpServletResponse response, FilterChain filterChain,
+            SessionTokenResolver.ResolvedSession session)
+            throws ServletException, IOException {
+
+        Environment environment = gatewayProperties.getEnvironment();
+
+        if (session.environment() != null && session.environment() != environment) {
+            log.info("Session token was issued for {} but this service serves {}",
+                    session.environment(), environment);
+            writeUnauthorized(response);
+            return;
+        }
+
+        TenantIdentity identity = new TenantIdentity(session.clientId(), environment);
+
         UsernamePasswordAuthenticationToken authentication =
                 new UsernamePasswordAuthenticationToken(identity, null,
                         List.of(CredentialKind.SESSION_TOKEN.asAuthority()));
