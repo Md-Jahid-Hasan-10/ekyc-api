@@ -8,6 +8,7 @@ import com.ekyc.contracts.domain.ReasonCode;
 import com.ekyc.contracts.domain.StepType;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -27,8 +28,8 @@ import org.springframework.stereotype.Service;
  *       configuration? If not, refuse.</li>
  *   <li><strong>PREREQUISITES</strong> — have all the prerequisite steps PASSED? If not,
  *       refuse. A step cannot be SKIPPED.</li>
- *   <li><strong>REPLAY GUARD</strong> — has this step already passed? If so, refuse. A step
- *       cannot be REPLAYED.</li>
+ *   <li><strong>REPLAY GUARD</strong> — has this step already passed? If so, the
+ *       submission OVERWRITES the step's value. It does not refuse.</li>
  *   <li><strong>RETRYABILITY</strong> — if the step previously failed and is not
  *       retryable, refuse. Otherwise honour the retry limit.</li>
  * </ol>
@@ -37,9 +38,9 @@ import org.springframework.stereotype.Service;
  * TOLD.</strong> A customer who submits a step the bank has switched off should be told
  * "this step is not part of your journey", not "you have not finished the phone step yet".
  * A customer who submits a step out of order should be told which step they must do
- * first, because that is the thing that will unblock them. A customer who replays a passed
- * step should be told it has already been done — and that is a different message from
- * either of the others.
+ * first, because that is the thing that will unblock them. A customer who submits a step
+ * they have already completed should be told where they are now — and that is a different
+ * message from either of the others.
  *
  * <p>So the gates are checked in the order in which their messages are most useful to the
  * customer, and each one names what was EXPECTED.
@@ -55,6 +56,20 @@ import org.springframework.stereotype.Service;
  * itself already happened?". A step with no prerequisites can still be replayed, and a
  * step whose prerequisites are met can still be refused for replay. Two questions, two
  * gates.
+ *
+ * <p><strong>AND THE REPLAY GUARD NO LONGER REFUSES — IT OVERWRITES.</strong> It used to.
+ * The customer completed the phone step, closed the page, came back, and were told "The
+ * PHONE_OTP step has already been completed" — with no way forward, and no way back
+ * either. But a customer who has completed a step has done nothing wrong by completing
+ * it twice, and a customer who wants to CORRECT a branch before the final submit must be
+ * allowed to. So the step's value is overwritten, the response says {@code
+ * alreadyCompleted}, and the customer is sent to the next incomplete step. The evidence is
+ * still appended, so the history keeps every value the customer ever gave.
+ *
+ * <p><strong>WHAT IS STILL REFUSED, AND WHY.</strong> A step the tenant DISABLED, a step
+ * whose PREREQUISITES are unmet, a FAILED step whose retry budget is spent, and an
+ * application that has ALREADY BEEN SUBMITTED — those are refusals, and each of them has a
+ * real reason. See {@link #assertOpenForStep(UUID, UUID)}.
  */
 @Service
 public class StepEngine {
@@ -73,8 +88,26 @@ public class StepEngine {
 
     /**
      * The code for a step that has already passed.
+     *
+     * <p><strong>THIS CODE IS STILL IN THE PLATFORM, AND IT IS STILL WORTH SENDING — AS A
+     * RESUME SIGNAL.</strong> It says "this step is already done", which is true, and a
+     * client that does not know about the idempotent path can use it to re-read the
+     * session and go to the first incomplete step. It is no longer what the platform
+     * returns for a repeat of a completed step.
      */
     public static final String STEP_ALREADY_COMPLETED = "session.step_already_completed";
+
+    /**
+     * The code for a step attempted against an application that has been submitted.
+     *
+     * <p><strong>IT IS ITS OWN CODE, AND NOT A REUSE OF THE RESUME ONE.</strong> The
+     * resume path's code says "this application has already been submitted" — which is
+     * true — but it is raised by the resume module and it is about a resume attempt. This
+     * one is raised by the STEP path, and it names the application's status, because a
+     * customer who has submitted and then tries to change an answer needs to be told
+     * where their application is, not merely that it is closed.
+     */
+    public static final String STEP_APPLICATION_SUBMITTED = "session.step_application_submitted";
 
     /**
      * The code for a step that may not be attempted again.
@@ -102,6 +135,20 @@ public class StepEngine {
      * customer's vocabulary.
      */
     private static final String OCR_FIELDS_KEY = "ocrFields";
+
+    /**
+     * The status of a journey that is still running.
+     */
+    private static final String STATUS_IN_PROGRESS = "IN_PROGRESS";
+
+    /**
+     * The status of a journey the customer walked away from.
+     *
+     * <p><strong>AN ABANDONED JOURNEY IS STILL THE CUSTOMER'S.</strong> PRD §5.5 promises
+     * that a customer who abandons a journey can return later and resume it, so an
+     * abandoned session accepts step attempts like a running one.
+     */
+    private static final String STATUS_ABANDONED = "ABANDONED";
 
     private final StepRegistry registry;
 
@@ -363,17 +410,24 @@ public class StepEngine {
                                 "unmet", unmet.stream().map(Enum::name).toList()));
             }
 
-            // GATE 3 — REPLAY GUARD.
+            // GATE 3 — REPLAY GUARD, WHICH NOW OVERWRITES RATHER THAN REFUSING.
             //
-            // A step that has PASSED cannot be attempted again. A step that has FAILED
-            // can be — that is what the fourth gate is about.
-            if (step.status().isPassed()) {
-                throw new SessionExceptions.Unprocessable(
-                        STEP_ALREADY_COMPLETED,
-                        "The " + stepType + " step has already been completed.",
-                        Map.of("stepType", stepType.name(),
-                                "completedAt", String.valueOf(step.completedAt())));
-            }
+            // A step that has PASSED can be submitted again, and the submission OVERWRITES
+            // the step's value. It used to be refused with "The X step has already been
+            // completed", and that refusal was a dead end for the customer: they had
+            // completed the step, they were told they could not complete it, and the
+            // journey could not be finished.
+            //
+            // THE OVERWRITE DOES NOT SPEND THE RETRY BUDGET. `attempts` counts the times a
+            // customer tried and FAILED; a correction a customer makes before the final
+            // submit is not a retry of a failure. The repository's overwrite statement is
+            // therefore separate from the record-attempt statement — the latter increments
+            // `attempts` and carries the `attempts < maxAttempts` predicate, and both are
+            // wrong for a correction. See `SessionStepRepository.recompleteStep`.
+            //
+            // A step that has FAILED can also be attempted again — that is what the fourth
+            // gate is about.
+            boolean alreadyCompleted = step.status().isPassed();
 
             Instant now = Instant.now();
 
@@ -433,8 +487,44 @@ public class StepEngine {
             // this statement — a concurrent attempt took the last slot. The refusal is
             // the same one the check would have produced, because the two are the same
             // fact.
-            var recorded = repository.recordAttempt(sessionId, stepType, outcome.status(),
-                    definition.maxAttempts(), now);
+            //
+            // A CORRECTION OF A COMPLETED STEP TAKES A DIFFERENT PATH. It does not record
+            // an attempt and it does not enforce the budget — it overwrites the step's
+            // value, which is what the customer means by submitting a step they have
+            // already done.
+            Optional<SessionStepRepository.AttemptOutcome> recorded;
+
+            if (alreadyCompleted) {
+                Optional<Integer> overwritten = repository.recompleteStep(clientId, sessionId,
+                        stepType, outcome.status(), outcome.resultJson(), now);
+
+                if (overwritten.isEmpty()) {
+                    // The step stopped being a completed step between the read above and
+                    // this write — a concurrent attempt changed it. The step's state is
+                    // re-read, and the attempt is recorded the ordinary way if the step is
+                    // now merely pending.
+                    Optional<SessionStep> current = repository.step(sessionId, stepType);
+
+                    if (current.isPresent() && current.get().status().isPassed()) {
+                        return AttemptDecision.refused(new SessionExceptions.Unprocessable(
+                                STEP_RETRY_LIMIT_EXCEEDED,
+                                "The " + stepType + " step could not be updated. Try again.",
+                                Map.of("stepType", stepType.name(),
+                                        "maxAttempts", definition.maxAttempts(),
+                                        "reasonCode",
+                                        ReasonCode.STEP_RETRY_LIMIT_EXCEEDED.code())));
+                    }
+
+                    recorded = repository.recordAttempt(sessionId, stepType, outcome.status(),
+                            definition.maxAttempts(), now);
+                } else {
+                    recorded = Optional.of(new SessionStepRepository.AttemptOutcome(
+                            overwritten.get(), outcome.status()));
+                }
+            } else {
+                recorded = repository.recordAttempt(sessionId, stepType, outcome.status(),
+                        definition.maxAttempts(), now);
+            }
 
             if (recorded.isEmpty()) {
                 log.info("Attempt at step {} for session {} was refused — the attempt budget "
@@ -472,9 +562,15 @@ public class StepEngine {
             // `step_results` is one row per attempt. The step row carries the current
             // state; the results carry the history, and the history is what an operator
             // reads when deciding whether a customer is struggling or being attacked.
-            repository.insertResult(clientId, sessionId, stepType, outcome.status(),
-                    outcome.resultJson(), outcome.providerName(), outcome.modelVersion(),
-                    outcome.reasonCode(), outcome.reasonDetail());
+            //
+            // A CORRECTION IS APPENDED HERE TOO, AND NOT REPLACED. The repository's
+            // overwrite statement does not insert the result row — it is appended here, so
+            // a step corrected twice has three rows and the newest is the current value.
+            if (!alreadyCompleted) {
+                repository.insertResult(clientId, sessionId, stepType, outcome.status(),
+                        outcome.resultJson(), outcome.providerName(), outcome.modelVersion(),
+                        outcome.reasonCode(), outcome.reasonDetail());
+            }
 
             // THE SESSION IS MARKED FAILED — WHEN THE STEP FAILED DEFINITIVELY.
             //
@@ -511,17 +607,23 @@ public class StepEngine {
             // The session's own terminal failure is published separately, by the
             // terminal-status service.
             //
-            // `isPassed()` IS THE PLATFORM'S OWN PREDICATE — it is what the replay guard
-            // uses to decide a step may not be taken again — so the event and the guard
+            // `isPassed()` IS THE PLATFORM'S OWN PREDICATE — so the event and the guard
             // cannot disagree about what "passed" means.
-            if (outcome.status().isPassed()) {
+            //
+            // A CORRECTION OF AN ALREADY-COMPLETED STEP DOES NOT PUBLISH A SECOND EVENT.
+            // The completion is a fact that has not changed — the step was completed, and
+            // it still is. The event's id is derived from the session, the event type and
+            // the step, so even if it were written it would collide with the first one and
+            // be rejected. It is not written at all, because nothing new happened.
+            if (outcome.status().isPassed() && !alreadyCompleted) {
                 writeStepCompleted(clientId, sessionId, stepType, recorded.get().attempts(), now);
             }
 
             return AttemptDecision.attempted(new StepAttempt(stepType, outcome.status(),
                     recorded.get().attempts(), definition.maxAttempts(), outcome.reasonCode(),
                     outcome.providerName(), outcome.modelVersion(),
-                    outcome.status().isPassed(), null, List.of(), List.of(), ""),
+                    outcome.status().isPassed(), null, List.of(), List.of(), "",
+                    alreadyCompleted, Map.of()),
                     outcome.resultJson());
         });
 
@@ -584,7 +686,63 @@ public class StepEngine {
                 progress.nextStep(),
                 progress.completedSteps(),
                 ocrFields(attempt.resultJson()),
-                attempt.resultJson());
+                attempt.resultJson(),
+                attempt.alreadyCompleted(),
+                savedData(clientId, sessionId));
+    }
+
+    /**
+     * The saved answers a customer has already given, keyed by step type.
+     *
+     * <p><strong>THE RESPONSE CARRIES THE SAVED DATA SO ONE ROUND TRIP CAN SEED EVERY
+     * FORM.</strong> A customer who comes back to a journey is shown the steps they have
+     * already done, prefilled. If the saved data only came from the resume endpoint, the
+     * step endpoint would have to be paired with it — and the customer who is walking
+     * through the journey normally would never see their own answers.
+     *
+     * <p><strong>EVERY STEP WITH A SAVED RESULT IS INCLUDED.</strong> The old comment
+     * said only the branch and the questionnaire were read, because the other steps carry
+     * evidence the customer is never shown as a form field. That reasoning no longer
+     * holds: a completed step can now be revisited and edited, so every step's current
+     * value is something the customer may be shown.
+     *
+     * <p><strong>A MALFORMED PAYLOAD IS NO PAYLOAD, NOT AN ERROR.</strong> The payload was
+     * written by this platform, but a row that cannot be read must not take the whole
+     * response down — the customer would be shown a failure instead of their own answers.
+     *
+     * @param clientId  the tenant
+     * @param sessionId the session
+     * @return the saved answers, keyed by step type
+     */
+    private Map<String, Object> savedData(UUID clientId, UUID sessionId) {
+        Map<String, Object> saved = new LinkedHashMap<>();
+
+        for (StepType stepType : StepType.values()) {
+            Optional<SessionStepRepository.SavedResult> result =
+                    repository.latestSuccessfulResult(sessionId, stepType);
+
+            if (result.isEmpty() || result.get().result() == null
+                    || result.get().result().isBlank()) {
+                continue;
+            }
+
+            try {
+                com.fasterxml.jackson.databind.JsonNode node =
+                        new com.fasterxml.jackson.databind.ObjectMapper()
+                                .readTree(result.get().result());
+
+                if (node.isMissingNode() || node.isNull()) {
+                    continue;
+                }
+
+                saved.put(stepType.name(), node);
+            } catch (com.fasterxml.jackson.core.JsonProcessingException malformed) {
+                log.warn("A saved step result for {} could not be read, so the customer is "
+                        + "shown no saved answer for it.", stepType, malformed);
+            }
+        }
+
+        return saved;
     }
 
     /**
@@ -702,6 +860,94 @@ public class StepEngine {
             return;
         }
         terminalStatusService.markFailed(clientId, sessionId, stepType.name(), now);
+    }
+
+    /**
+     * Refuses a step attempt against an application the bank is already holding.
+     *
+     * <p><strong>AN APPLICATION THAT HAS BEEN SUBMITTED IS NOT THE CUSTOMER'S TO
+     * REOPEN.</strong> Once the customer submits, the session moves to
+     * {@code PENDING_MAKER} and the maker and checker decide it. A customer who then
+     * submits a step again would be changing an application the bank is already reviewing
+     * — and the bank's review would be of a different application than the one the
+     * customer thinks they are changing.
+     *
+     * <p><strong>THE REFUSAL NAMES THE STATUS, BECAUSE THAT IS WHAT THE CUSTOMER
+     * WANTS TO KNOW.</strong> "This has already been submitted" tells a customer nothing
+     * about where their application is. "Its status is PENDING_MAKER" tells them the bank
+     * is looking at it — which is the whole of what they were trying to find out.
+     *
+     * <p><strong>IT IS A SEPARATE CODE FROM THE RESUME ONE.</strong> The resume module
+     * has its own refusal for a submitted application, and it is about a resume attempt.
+     * This one is about a step attempt, and it is raised on the step path generally —
+     * not only for the OTP steps. A submitted application is closed whatever the customer
+     * tries to do to it.
+     *
+     * <p><strong>THE TWO STATUSES THAT ARE ALLOWED ARE THE TWO THAT MEAN THE JOURNEY IS
+     * STILL THE CUSTOMER'S.</strong> {@code IN_PROGRESS} — the journey is running — and
+     * {@code ABANDONED} — the customer walked away and PRD §5.5 promises they can return
+     * and resume. Everything else is the bank's.
+     *
+     * @param clientId  the tenant
+     * @param sessionId the session
+     */
+    public void assertOpenForStep(UUID clientId, UUID sessionId) {
+        Optional<SessionStepRepository.SessionFacts> facts = tenantScope.inScope(clientId,
+                () -> repository.sessionFacts(sessionId));
+
+        if (facts.isEmpty()) {
+            throw new SessionExceptions.Unprocessable(
+                    STEP_NOT_IN_SESSION,
+                    "This session does not exist.",
+                    Map.of("sessionId", sessionId.toString()));
+        }
+
+        String status = facts.get().status();
+
+        if (STATUS_IN_PROGRESS.equals(status) || STATUS_ABANDONED.equals(status)) {
+            return;
+        }
+
+        throw new SessionExceptions.Unprocessable(
+                STEP_APPLICATION_SUBMITTED,
+                "Your application has already been submitted, so it cannot be changed. "
+                        + "Its status is " + status + ".",
+                Map.of("status", status,
+                        "sessionId", sessionId.toString()));
+    }
+
+    /**
+     * A step's status, read in its own scope.
+     *
+     * <p><strong>THIS OPENS ITS OWN SCOPE, AND THAT IS WHY IT IS A SEPARATE METHOD.</strong>
+     * The OTP step path reads the step AFTER the verification's scope has closed, and
+     * nesting a scope inside a scope on the same pool is a second transaction on a second
+     * connection whose tenant setting does not reach. So the read is its own
+     * scope-holding call, made SEQUENTIALLY.
+     *
+     * @param clientId  the tenant
+     * @param sessionId the session
+     * @param stepType  which step
+     * @return the step's status, or empty if the session has no such step
+     */
+    public Optional<StepStatus> stepStatus(UUID clientId, UUID sessionId,
+            StepType stepType) {
+        return tenantScope.inScope(clientId, () -> repository.step(sessionId, stepType)
+                .map(SessionStep::status));
+    }
+
+    /**
+     * The saved answers a customer has already given, keyed by step type.
+     *
+     * <p><strong>THIS OPENS ITS OWN SCOPE, FOR THE SAME REASON AS
+     * {@link #stepStatus}.</strong>
+     *
+     * @param clientId  the tenant
+     * @param sessionId the session
+     * @return the saved answers, keyed by step type
+     */
+    public Map<String, Object> savedDataFor(UUID clientId, UUID sessionId) {
+        return tenantScope.inScope(clientId, () -> savedData(clientId, sessionId));
     }
 
     /**
@@ -974,6 +1220,9 @@ public class StepEngine {
      * @param nextStep      the next step the customer can attempt, or null
      * @param completedSteps the steps the customer has completed
      * @param ocrFields     the fields the OCR read, when the step was a document step
+     * @param alreadyCompleted whether the step had ALREADY been completed and this
+     *                          submission overwrote it — false for an ordinary attempt
+     * @param savedData     the saved answers, keyed by step type
      */
     public record StepAttempt(
             StepType stepType,
@@ -987,12 +1236,15 @@ public class StepEngine {
             StepView nextStep,
             List<StepView> completedSteps,
             List<OcrField> ocrFields,
-            @com.fasterxml.jackson.annotation.JsonIgnore String resultJson) {
+            @com.fasterxml.jackson.annotation.JsonIgnore String resultJson,
+            boolean alreadyCompleted,
+            Map<String, Object> savedData) {
 
         public StepAttempt {
             completedSteps = completedSteps == null ? List.of() : List.copyOf(completedSteps);
             ocrFields = ocrFields == null ? List.of() : List.copyOf(ocrFields);
             resultJson = resultJson == null ? "" : resultJson;
+            savedData = savedData == null ? Map.of() : Map.copyOf(savedData);
         }
 
         /**
@@ -1004,7 +1256,7 @@ public class StepEngine {
         public StepAttempt withResultJson(String resultJson) {
             return new StepAttempt(stepType, status, attempts, maxAttempts, reasonCode,
                     providerName, modelVersion, passed, nextStep, completedSteps, ocrFields,
-                    resultJson);
+                    resultJson, alreadyCompleted, savedData);
         }
     }
 

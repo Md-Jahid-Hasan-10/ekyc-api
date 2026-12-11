@@ -111,6 +111,39 @@ public class OtpRepository {
             """;
 
     /**
+     * The attempt that is consumed against an ALREADY-VERIFIED challenge.
+     *
+     * <p><strong>THIS EXISTS BECAUSE THE MAIN CONSUME STATEMENT CANNOT RUN ON A SPENT
+     * CHALLENGE.</strong> {@link #CONSUME_ATTEMPT_SQL} carries {@code verified_at IS NULL}
+     * in its WHERE clause — that is what makes a replay of a verified code find no live
+     * challenge to admit. But the consequence is that the counter NEVER MOVES for a
+     * challenge that has been verified, so a customer who submits wrong codes against an
+     * already-confirmed contact would be refused forever and never locked out.
+     *
+     * <p>That is a real hole: the budget exists to stop a script, and a script that
+     * verifies the code once and then guesses the rest is the MOST dangerous shape of
+     * the attack. So the counter moves here too.
+     *
+     * <p><strong>THE RIGHT CODE DOES NOT SPEND THE BUDGET ON THIS PATH EITHER.</strong>
+     * The service compares the submitted code with the stored hash BEFORE it calls this
+     * method, and only a WRONG code reaches it. A customer who re-verifies with the right
+     * code spends nothing.
+     *
+     * <p><strong>THE MUTEX IS THE ROW LOCK, EXACTLY AS IT IS ABOVE.</strong> The
+     * increment and the budget check are in ONE statement, so two concurrent wrong codes
+     * cannot both be admitted as the fifth.
+     */
+    private static final String CONSUME_ATTEMPT_ON_VERIFIED_SQL = """
+            UPDATE session.otp_challenges
+            SET attempts = attempts + 1
+            WHERE session_id = ?
+              AND channel = ?
+              AND verified_at IS NOT NULL
+              AND attempts < ?
+            RETURNING id, attempts, expires_at, code_hash
+            """;
+
+    /**
      * The mark of a verified challenge.
      *
      * <p><strong>THE {@code code_hash = ?} IS LOAD-BEARING.</strong> The mark is applied
@@ -384,6 +417,28 @@ public class OtpRepository {
                 channel.purpose(),
                 Timestamp.from(now),
                 maxAttempts);
+        return rows.stream().findFirst();
+    }
+
+    /**
+     * Consumes one attempt against an already-verified challenge.
+     *
+     * <p><strong>THIS IS THE BUDGET'S SECOND HALF.</strong> See
+     * {@link #CONSUME_ATTEMPT_ON_VERIFIED_SQL} for why it exists: a script that verifies
+     * a code once and then guesses the rest must be locked out too.
+     *
+     * <p>MUST run inside the tenant scope.
+     *
+     * @param sessionId   the session
+     * @param channel     which channel
+     * @param maxAttempts the attempt budget
+     * @return the new attempt count, or empty if the budget is already spent
+     */
+    public Optional<Integer> consumeAttemptOnVerified(UUID sessionId, OtpChannel channel,
+            int maxAttempts) {
+        List<Integer> rows = sessionJdbcTemplate.query(CONSUME_ATTEMPT_ON_VERIFIED_SQL,
+                (resultSet, rowNum) -> resultSet.getInt("attempts"),
+                sessionId, channel.purpose(), maxAttempts);
         return rows.stream().findFirst();
     }
 

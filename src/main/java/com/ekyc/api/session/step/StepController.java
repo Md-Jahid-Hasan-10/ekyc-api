@@ -50,13 +50,30 @@ public class StepController {
 
     private final StepOutcomeParser outcomeParser;
 
-    public StepController(StepEngine stepEngine, StepOutcomeParser outcomeParser) {
+    /**
+     * The OTP branch of this endpoint.
+     *
+     * <p><strong>THE OTP STEPS ARE NOT COMPLETED BY THE GENERIC STEP ENDPOINT.</strong>
+     * Proving ownership of a phone number is a two-request conversation (send, then
+     * verify), and the code is the proof — so the OTP module owns those steps. This
+     * controller routes them there. See {@link OtpStepSubmissionService}.
+     */
+    private final OtpStepSubmissionService otpStepSubmissionService;
+
+    public StepController(StepEngine stepEngine, StepOutcomeParser outcomeParser,
+            OtpStepSubmissionService otpStepSubmissionService) {
         this.stepEngine = stepEngine;
         this.outcomeParser = outcomeParser;
+        this.otpStepSubmissionService = otpStepSubmissionService;
     }
 
     /**
      * Attempts a step.
+     *
+     * <p><strong>A SUBMITTED APPLICATION IS REFUSED BEFORE ANYTHING ELSE HAPPENS.</strong>
+     * The check is first because it is the most important thing the customer can be told:
+     * their application is with the bank, and no amount of submitting steps will change
+     * that.
      *
      * @param stepType which step
      * @param request  the attempt's payload
@@ -70,6 +87,18 @@ public class StepController {
 
         StepType type = parseStepType(stepType);
         Caller caller = currentCaller();
+
+        // THE APPLICATION MUST STILL BE THE CUSTOMER'S TO CHANGE.
+        stepEngine.assertOpenForStep(caller.clientId(), caller.sessionId());
+
+        // THE OTP STEPS GO TO THE OTP MODULE, WHICH CHECKS THE CODE.
+        if (otpStepSubmissionService.isOtpStep(type)) {
+            StepEngine.StepAttempt attempt = otpStepSubmissionService.submit(
+                    caller.clientId(), caller.sessionId(), type, request);
+
+            return ResponseEntity.ok(ApiResponse.success(attempt,
+                    CorrelationIdHolder.getOrCreate()));
+        }
 
         StepEngine.StepOutcome outcome = outcomeParser.parse(request);
 

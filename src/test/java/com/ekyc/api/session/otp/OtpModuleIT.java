@@ -301,8 +301,10 @@ class OtpModuleIT {
     }
 
     @Test
-    @DisplayName("a REPLAYED verification is REFUSED, and publishes no second event")
-    void aReplayedVerificationIsRefusedAndPublishesNoSecondEvent() throws SQLException {
+    @DisplayName("a REPLAYED verification on the DIRECT endpoint is REFUSED, and "
+            + "publishes no second event")
+    void aReplayedVerificationOfTheDirectOtpEndpointIsRefusedAndPublishesNoSecondEvent()
+            throws SQLException {
         UUID tenant = seedTenant();
         UUID sessionId = createSession(tenant, "CUST-REPLAY");
 
@@ -323,11 +325,82 @@ class OtpModuleIT {
         // because either alone would be satisfiable by accident: a refusal that still
         // wrote an event would be a duplicate the bank would see twice, and a silent
         // success that wrote no event would be a missing fact.
+        //
+        // THE DIRECT ENDPOINT IS A CREDENTIAL CHECK, AND A SPENT CODE IS SPENT. That is
+        // the right behaviour for it, and it is unchanged.
         assertThatThrownBy(() -> otpService.verify(tenant, sessionId, OtpChannel.PHONE, code))
                 .isInstanceOf(SessionExceptions.Unprocessable.class);
 
         assertThat(outboxRowsFor(sessionId, "session.step_completed")).isEqualTo(1);
         assertThat(outboxRowsFor(sessionId, "audit.event")).isEqualTo(1);
+    }
+
+    @Test
+    @DisplayName("a replay of the RIGHT code is DISTINGUISHED from a WRONG code")
+    void aReplayOfTheRightCodeIsDistinguishedFromAWrongCode() throws SQLException {
+        UUID tenant = seedTenant();
+        UUID sessionId = createSession(tenant, "CUST-REPLAY-DISTINCT");
+
+        otpService.issueForPhone(tenant, sessionId, "01712345678");
+        String code = sender.lastCode();
+        otpService.verify(tenant, sessionId, OtpChannel.PHONE, code);
+
+        // THE RIGHT CODE, AGAIN.
+        //
+        // This is NOT a wrong code, and the platform must not say it is. The customer's
+        // code was correct and has been spent; the contact stands. So the outcome says
+        // "already confirmed" and carries NO refusal.
+        OtpService.OtpOutcome right = otpService.verifyOutcome(tenant, sessionId,
+                OtpChannel.PHONE, code);
+
+        assertThat(right.refusal()).isNull();
+        assertThat(right.alreadyConfirmed()).isTrue();
+        assertThat(right.masked()).isNotNull();
+
+        // A WRONG CODE, ON THE SAME ALREADY-VERIFIED CHANNEL.
+        //
+        // A wrong code is a wrong code, and it is refused — and the refusal says so
+        // truthfully. This is the pair that proves the platform is not lying: the right
+        // code is not refused, and the wrong one is.
+        OtpService.OtpOutcome wrong = otpService.verifyOutcome(tenant, sessionId,
+                OtpChannel.PHONE, "222222");
+
+        assertThat(wrong.refusal()).isNotNull();
+        assertThat(wrong.refusal().getCode()).isEqualTo(OtpService.OTP_INVALID);
+        assertThat(wrong.alreadyConfirmed()).isFalse();
+
+        // AND NOTHING WAS PUBLISHED A SECOND TIME. The completion is a fact that has not
+        // changed.
+        assertThat(outboxRowsFor(sessionId, "session.step_completed")).isEqualTo(1);
+        assertThat(outboxRowsFor(sessionId, "audit.event")).isEqualTo(1);
+    }
+
+    @Test
+    @DisplayName("a WRONG code on an ALREADY-VERIFIED channel is COUNTED against the budget")
+    void aWrongCodeOnAnAlreadyVerifiedChannelIsCountedAgainstTheBudget()
+            throws SQLException {
+        UUID tenant = seedTenant();
+        UUID sessionId = createSession(tenant, "CUST-REPLAY-BUDGET");
+
+        otpService.issueForPhone(tenant, sessionId, "01712345678");
+        String code = sender.lastCode();
+        otpService.verify(tenant, sessionId, OtpChannel.PHONE, code);
+
+        // THE BUDGET IS FIVE. Four wrong codes on the spent channel, and the fifth is
+        // refused as LOCKED rather than as a wrong code — because the budget is spent and
+        // that is the more useful thing to tell the customer.
+        for (int attempt = 0; attempt < 4; attempt++) {
+            OtpService.OtpOutcome wrong = otpService.verifyOutcome(tenant, sessionId,
+                    OtpChannel.PHONE, "222222");
+            assertThat(wrong.refusal()).isNotNull();
+            assertThat(wrong.refusal().getCode()).isEqualTo(OtpService.OTP_INVALID);
+        }
+
+        OtpService.OtpOutcome locked = otpService.verifyOutcome(tenant, sessionId,
+                OtpChannel.PHONE, "222222");
+
+        assertThat(locked.refusal()).isNotNull();
+        assertThat(locked.refusal().getCode()).isEqualTo(OtpService.OTP_LOCKED);
     }
 
     @Test

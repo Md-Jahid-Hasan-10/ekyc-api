@@ -1,6 +1,7 @@
 package com.ekyc.api.session.resume;
 
 import com.ekyc.api.common.CorrelationIdHolder;
+import com.ekyc.api.session.step.StepEngine;
 import com.ekyc.contracts.api.ApiResponse;
 import jakarta.validation.Valid;
 import java.time.Instant;
@@ -55,8 +56,12 @@ public class ResumeController {
 
     private final ResumeService resumeService;
 
-    public ResumeController(ResumeService resumeService) {
+    private final ResumeContinuationService continuationService;
+
+    public ResumeController(ResumeService resumeService,
+            ResumeContinuationService continuationService) {
         this.resumeService = resumeService;
+        this.continuationService = continuationService;
     }
 
     /**
@@ -129,6 +134,122 @@ public class ResumeController {
     }
 
     /**
+     * Asks for a continuation code.
+     *
+     * <p><strong>THE RESPONSE IS THE SAME FOR EVERY NUMBER, FOR THE SAME REASON THE
+     * RESUME ROUTE'S IS.</strong> The continuation's lookup reaches further than the
+     * resume's — it sees the sessions that are {@code ABANDONED} as well as the live
+     * ones — so a response that said anything about how many journeys a number could
+     * pick up would be a wider oracle than the one scenario #22 already forbids. So the
+     * response carries the expiry and the TTL, and both are constants of the
+     * configuration rather than of the phone number.
+     *
+     * @param request the number
+     * @return what the customer is told
+     */
+    @PostMapping("/resume/continue/code")
+    public ResponseEntity<ApiResponse<ResumeController.ResumeCodeIssuedResponse>> requestContinuationCode(
+            @Valid @RequestBody ResumeRequests.RequestResumeCode request) {
+
+        ResumeService.ResumeCodeIssued issued =
+                resumeService.issueContinuationOtp(request.phoneNumber());
+
+        return ResponseEntity.status(202).body(ApiResponse.success(
+                new ResumeCodeIssuedResponse(issued.expiresAt(), issued.ttl().toSeconds()),
+                CorrelationIdHolder.getOrCreate()));
+    }
+
+    /**
+     * Picks a journey back up, by a phone number the customer has proved they own.
+     *
+     * <p><strong>THIS IS THE ROUTE THE "COME BACK LATER" BUTTON USES.</strong> The
+     * customer types their phone number, receives a code, and comes back with the code.
+     * The platform finds the journey that number is bound to and hands it back, with the
+     * completed steps, the saved answers and the next step.
+     *
+     * <p><strong>THE ROUTE IS EXEMPT FROM THE SESSION TOKEN, FOR THE SAME REASON THE
+     * RESUME ROUTE IS.</strong> The customer who needs this route is the one who no longer
+     * has a token — they cleared it, or they closed the tab and it was never persisted.
+     * The exemption list is a prefix list, so {@code /verify/v1/resume/continue} is
+     * covered by the {@code /verify/v1/resume} entry in
+     * {@link com.ekyc.api.gateway.JwtAuthenticationFilter#VERIFY_EXEMPT_PATH_PREFIXES}.
+     *
+     * <p><strong>AND IT REFUSES, CLEARLY, WHEN THE JOURNEY CANNOT BE PICKED UP.</strong> A
+     * submitted application is not reopened; the customer is told the status. An expired
+     * session is not resurrected; the customer is told to start again.
+     *
+     * @param request the number, and the code that proves it is theirs
+     * @return the journey, and what the customer may do with it
+     */
+    @PostMapping("/resume/continue")
+    public ResponseEntity<ApiResponse<ResumeController.ContinuationResponse>> continueJourney(
+            @Valid @RequestBody ResumeRequests.VerifyResumeCode request) {
+
+        // THE CODE IS VERIFIED FIRST, AND IT IS VERIFIED AGAINST THE PHONE.
+        //
+        // The caller has to prove the number is theirs before the platform will say
+        // anything about the journey behind it — and the proof is a code that was sent to
+        // that number. The resume module owns that proof, so the continuation service is
+        // only reached once it has been given.
+        //
+        // IT IS THE CONTINUATION'S OWN VERIFICATION, not the resume's: the resume's
+        // verification looks up the LIVE sessions only, and the journey this route is
+        // for is by definition one the customer walked away from — an {@code ABANDONED}
+        // session, which the resume's lookup cannot see.
+        resumeService.verifyContinuationOtp(request.phoneNumber(), request.code());
+
+        ResumeContinuationService.Continuation continuation =
+                continuationService.findByPhone(request.phoneNumber());
+
+        if (continuation.submitted()) {
+            throw new com.ekyc.api.session.SessionExceptions.Unprocessable(
+                    ResumeContinuationService.RESUME_ALREADY_SUBMITTED,
+                    "This application has already been submitted, so it cannot be opened "
+                            + "again. Its status is " + continuation.status() + ".",
+                    java.util.Map.of("status", String.valueOf(continuation.status())));
+        }
+
+        if (!continuation.resumable()) {
+            throw new com.ekyc.api.session.SessionExceptions.Unprocessable(
+                    ResumeContinuationService.RESUME_NOT_RESUMABLE,
+                    "This journey cannot be opened again. Start a new one to continue.",
+                    java.util.Map.of());
+        }
+
+        return ResponseEntity.ok(ApiResponse.success(
+                toContinuationResponse(continuation), CorrelationIdHolder.getOrCreate()));
+    }
+
+    /**
+     * Builds the response to a continued journey.
+     *
+     * <p><strong>THE PROGRESS IS THE SAME SHAPE AS {@code GET /verify/v1/session}'S.</strong>
+     * The client reads one vocabulary for the journey's progress, and it must not have to
+     * learn a second one for the resumed case. So the progress object here is the SAME
+     * record the step engine produces — not a paraphrase of it.
+     */
+    private ContinuationResponse toContinuationResponse(
+            ResumeContinuationService.Continuation continuation) {
+
+        ResumeRepository.SessionIdentity session = continuation.session();
+        StepEngine.SessionProgress progress = continuation.progress();
+
+        return new ContinuationResponse(
+                continuation.sessionToken(),
+                new ContinuedSessionView(
+                        session.sessionId(),
+                        session.customerReference(),
+                        session.status(),
+                        session.currentStep(),
+                        session.currentStepIndex(),
+                        session.configVersionId(),
+                        session.expiresAt(),
+                        session.createdAt()),
+                progress,
+                continuation.savedData());
+    }
+
+    /**
      * Builds the response to a successful resume.
      *
      * <p><strong>THE SESSION'S VIEW CARRIES NO CREDENTIAL.</strong> The token is in the
@@ -190,6 +311,54 @@ public class ResumeController {
      * @param createdAt          when the session was created
      */
     public record ResumedSessionView(
+            UUID sessionId,
+            String customerReference,
+            String status,
+            String currentStep,
+            int currentStepIndex,
+            UUID configVersionId,
+            Instant expiresAt,
+            Instant createdAt) {
+    }
+
+    /**
+     * The response to a continued journey.
+     *
+     * <p><strong>THE TOKEN, THE SESSION, THE PROGRESS AND THE SAVED DATA.</strong> The
+     * token is the fresh credential — the one the customer had before they walked away
+     * stops working, so this is the only one. The progress says what is done and what is
+     * next. The saved data is what the customer already answered, so the form they are
+     * shown again is prefilled rather than blank.
+     *
+     * @param sessionToken the fresh session token, shown exactly once
+     * @param session      the session it belongs to
+     * @param progress     the session's progress — the same shape as the session endpoint's
+     * @param savedData    the answers the customer has already given, keyed by step type
+     */
+    public record ContinuationResponse(
+            String sessionToken,
+            ContinuedSessionView session,
+            StepEngine.SessionProgress progress,
+            java.util.Map<String, Object> savedData) {
+    }
+
+    /**
+     * The session, as the continuation response carries it.
+     *
+     * <p><strong>IT IS A SEPARATE TYPE FROM {@link ResumedSessionView} FOR THE SAME
+     * REASON THAT ONE IS A SEPARATE TYPE FROM THE SESSION RESPONSE.</strong> It carries
+     * no credential, so a token cannot be added to it by accident.
+     *
+     * @param sessionId          the session's identifier
+     * @param customerReference  the bank's identifier for the customer
+     * @param status             the session's status
+     * @param currentStep        the step the customer is on, or null
+     * @param currentStepIndex   the index of that step
+     * @param configVersionId    the PINNED configuration version
+     * @param expiresAt          when the session expires
+     * @param createdAt          when the session was created
+     */
+    public record ContinuedSessionView(
             UUID sessionId,
             String customerReference,
             String status,

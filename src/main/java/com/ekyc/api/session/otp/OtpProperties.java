@@ -72,6 +72,31 @@ public class OtpProperties {
      */
     private int codeDigits = 6;
 
+    /**
+     * Whether every code is the FIXED one.
+     *
+     * <p><strong>OFF BY DEFAULT, AND THE DEFAULT IS THE ONLY SAFE ONE.</strong> A fixed code
+     * is a credential that is published in the repository. A build that turns it on
+     * accidentally hands every customer of that build the same code, and the code proves
+     * nothing about a phone number.
+     *
+     * <p>It is OFF here, in the profile-agnostic file, and it is turned ON in the SANDBOX
+     * profile only — the profile that points at mock providers and a local database. The
+     * prod profile states it as false EXPLICITLY, so the dangerous value cannot be
+     * reached by accident: only by an edit that also has to edit the prod file.
+     */
+    private boolean fixedEnabled = false;
+
+    /**
+     * The code every code is, when {@link #fixedEnabled} is on.
+     *
+     * <p>Six digits, so it fits the shape the customer is told to expect. It is a
+     * configuration value and not a constant, because the sandbox that uses it may want
+     * a different one — and because a value that has to be changed in one place is
+     * changed in one place.
+     */
+    private String fixedValue = "111111";
+
     public Duration getTtl() {
         return ttl;
     }
@@ -110,5 +135,21 @@ public class OtpProperties {
 
     public void setCodeDigits(int codeDigits) {
         this.codeDigits = codeDigits;
+    }
+
+    public boolean isFixedEnabled() {
+        return fixedEnabled;
+    }
+
+    public void setFixedEnabled(boolean fixedEnabled) {
+        this.fixedEnabled = fixedEnabled;
+    }
+
+    public String getFixedValue() {
+        return fixedValue;
+    }
+
+    public void setFixedValue(String fixedValue) {
+        this.fixedValue = fixedValue;
     }
 }

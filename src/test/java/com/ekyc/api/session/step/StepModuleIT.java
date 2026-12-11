@@ -327,40 +327,148 @@ class StepModuleIT {
     }
 
     // -------------------------------------------------------------------------
-    //  GATE 3 — THE REPLAY GUARD
+    //  GATE 3 — THE REPLAY GUARD, WHICH NOW OVERWRITES
     // -------------------------------------------------------------------------
 
     @Test
-    @DisplayName("GATE 3 — a PASSED step cannot be attempted AGAIN")
-    void aPassedStepCannotBeAttemptedAgain() throws SQLException {
+    @DisplayName("GATE 3 — a PASSED step can be attempted AGAIN, and it OVERWRITES")
+    void aPassedStepCanBeAttemptedAgainAndOverwritesItsResult() throws SQLException {
         UUID tenant = seedTenantWithConfig(config("PHONE_OTP", 0, true, true, List.of()));
         UUID sessionId = createSession(tenant, "CUST-G3");
 
         stepEngine.attempt(tenant, sessionId, StepType.PHONE_OTP, success());
 
-        assertThatThrownBy(() -> stepEngine.attempt(tenant, sessionId, StepType.PHONE_OTP,
-                success()))
-                .isInstanceOf(SessionExceptions.Unprocessable.class)
-                .hasMessageContaining("already been completed")
-                .extracting(exception -> ((SessionExceptions.Unprocessable) exception).getCode())
-                .isEqualTo(StepEngine.STEP_ALREADY_COMPLETED);
+        // THE SECOND SUBMISSION IS NOT A REFUSAL. The customer completed the step, came
+        // back, and completed it again — the platform takes the new value and says so.
+        StepEngine.StepAttempt attempt = stepEngine.attempt(tenant, sessionId,
+                StepType.PHONE_OTP, success());
+
+        assertThat(attempt.status()).isEqualTo(StepStatus.SUCCESS);
+        assertThat(attempt.passed()).isTrue();
+        assertThat(attempt.alreadyCompleted()).isTrue();
     }
 
     @Test
-    @DisplayName("GATE 3 — the replay guard is SEPARATE from the prerequisite gate")
-    void theReplayGuardIsSeparateFromThePrerequisiteGate() throws SQLException {
+    @DisplayName("GATE 3 — an ORDINARY attempt is NOT alreadyCompleted")
+    void anOrdinaryAttemptIsNotAlreadyCompleted() throws SQLException {
         UUID tenant = seedTenantWithConfig(config("PHONE_OTP", 0, true, true, List.of()));
         UUID sessionId = createSession(tenant, "CUST-G3B");
 
+        StepEngine.StepAttempt attempt = stepEngine.attempt(tenant, sessionId,
+                StepType.PHONE_OTP, success());
+
+        assertThat(attempt.alreadyCompleted()).isFalse();
+    }
+
+    @Test
+    @DisplayName("GATE 3 — the OVERWRITE IGNORES the retry budget")
+    void theOverwriteIgnoresTheRetryBudget() throws SQLException {
+        // BRANCH_DETAILS' BUDGET IS ONE. It is not retryable, so a failed attempt spends
+        // it for good — but a CORRECTION of a completed step is not a retry, and it must
+        // not be refused by the budget. This is the control case: the budget is one, the
+        // step has passed, and the submission still goes through.
+        UUID tenant = seedTenantWithConfig(
+                config("PHONE_OTP", 0, true, true, List.of()),
+                config("BRANCH_DETAILS", 1, true, true, List.of()));
+        UUID sessionId = createSession(tenant, "CUST-G3C");
+
+        stepEngine.attempt(tenant, sessionId, StepType.BRANCH_DETAILS,
+                outcome("{\"branchId\":\"BRANCH-001\"}"));
+
+        StepEngine.StepAttempt attempt = stepEngine.attempt(tenant, sessionId,
+                StepType.BRANCH_DETAILS, outcome("{\"branchId\":\"BRANCH-002\"}"));
+
+        assertThat(attempt.status()).isEqualTo(StepStatus.SUCCESS);
+        assertThat(attempt.alreadyCompleted()).isTrue();
+
+        // AND THE ATTEMPT COUNTER DID NOT MOVE. `attempts` counts the times a customer
+        // tried and FAILED — a correction is not a retry of a failure.
+        String attempts = queryString(
+                "SELECT attempts FROM session.session_steps WHERE session_id = '" + sessionId
+                        + "' AND step_type = 'BRANCH_DETAILS'");
+
+        assertThat(attempts).isEqualTo("1");
+    }
+
+    @Test
+    @DisplayName("GATE 3 — the OVERWRITE keeps the HISTORY but changes the CURRENT value")
+    void theOverwriteKeepsTheHistoryButChangesTheCurrentValue() throws SQLException {
+        UUID tenant = seedTenantWithConfig(
+                config("PHONE_OTP", 0, true, true, List.of()),
+                config("BRANCH_DETAILS", 1, true, true, List.of()));
+        UUID sessionId = createSession(tenant, "CUST-G3D");
+
+        stepEngine.attempt(tenant, sessionId, StepType.BRANCH_DETAILS,
+                outcome("{\"branchId\":\"BRANCH-001\"}"));
+        stepEngine.attempt(tenant, sessionId, StepType.BRANCH_DETAILS,
+                outcome("{\"branchId\":\"BRANCH-002\"}"));
+
+        // THE HISTORY IS KEPT. One row per attempt — the evidence of what the customer
+        // gave, and when.
+        Integer rows = queryInt(
+                "SELECT count(*) FROM session.step_results WHERE session_id = '" + sessionId
+                        + "' AND step_type = 'BRANCH_DETAILS'");
+
+        assertThat(rows).isEqualTo(2);
+
+        // AND THE CURRENT VALUE IS THE SECOND ONE. The newest wins.
+        String current = queryString(
+                "SELECT result::text FROM session.step_results WHERE session_id = '" + sessionId
+                        + "' AND step_type = 'BRANCH_DETAILS' ORDER BY created_at DESC LIMIT 1");
+
+        assertThat(current).contains("BRANCH-002");
+    }
+
+    @Test
+    @DisplayName("GATE 2 is SEPARATE from GATE 3 — an out-of-order step is still refused")
+    void thePrerequisiteGateIsSeparateFromTheReplayGuard() throws SQLException {
+        UUID tenant = seedTenantWithConfig(
+                config("PHONE_OTP", 0, true, true, List.of()),
+                config("ID_VERIFICATION", 1, true, true, List.of("PHONE_OTP")));
+        UUID sessionId = createSession(tenant, "CUST-G3E");
+
+        // ID_VERIFICATION requires PHONE_OTP, and PHONE_OTP has not passed. The refusal
+        // comes from the PREREQUISITE gate, and the CODE says which gate refused — even
+        // though GATE 3 no longer refuses a repeat of a completed step.
+        assertThatThrownBy(() -> stepEngine.attempt(tenant, sessionId,
+                StepType.ID_VERIFICATION, success()))
+                .extracting(exception -> ((SessionExceptions.Unprocessable) exception).getCode())
+                .isEqualTo(StepEngine.STEP_OUT_OF_ORDER)
+                .isNotEqualTo(StepEngine.STEP_ALREADY_COMPLETED);
+
+        // Once the prerequisite passes, the step is allowed.
         stepEngine.attempt(tenant, sessionId, StepType.PHONE_OTP, success());
 
-        // PHONE_OTP has NO prerequisites, so the prerequisite gate has nothing to say. The
-        // refusal comes from the replay guard, and the CODE says which gate refused.
-        assertThatThrownBy(() -> stepEngine.attempt(tenant, sessionId, StepType.PHONE_OTP,
-                success()))
+        assertThat(stepEngine.attempt(tenant, sessionId, StepType.ID_VERIFICATION, success())
+                .status()).isEqualTo(StepStatus.SUCCESS);
+    }
+
+    @Test
+    @DisplayName("a SUBMITTED application cannot have its steps changed")
+    void aSubmittedApplicationCannotHaveItsStepsChanged() throws SQLException {
+        UUID tenant = seedTenantWithConfig(config("PHONE_OTP", 0, true, true, List.of()));
+        UUID sessionId = createSession(tenant, "CUST-SUB");
+
+        markSubmitted(tenant, sessionId, "PENDING_MAKER");
+
+        assertThatThrownBy(() -> stepEngine.assertOpenForStep(tenant, sessionId))
+                .isInstanceOf(SessionExceptions.Unprocessable.class)
+                .hasMessageContaining("already been submitted")
+                .hasMessageContaining("PENDING_MAKER")
                 .extracting(exception -> ((SessionExceptions.Unprocessable) exception).getCode())
-                .isEqualTo(StepEngine.STEP_ALREADY_COMPLETED)
-                .isNotEqualTo(StepEngine.STEP_OUT_OF_ORDER);
+                .isEqualTo(StepEngine.STEP_APPLICATION_SUBMITTED);
+    }
+
+    @Test
+    @DisplayName("an ABANDONED application can still have its steps changed")
+    void anAbandonedApplicationCanStillHaveItsStepsChanged() throws SQLException {
+        UUID tenant = seedTenantWithConfig(config("PHONE_OTP", 0, true, true, List.of()));
+        UUID sessionId = createSession(tenant, "CUST-ABD");
+
+        markSubmitted(tenant, sessionId, "ABANDONED");
+
+        // PRD §5.5: the customer may abandon at any point and return later to resume.
+        stepEngine.assertOpenForStep(tenant, sessionId);
     }
 
     // -------------------------------------------------------------------------
@@ -680,6 +788,32 @@ class StepModuleIT {
     private StepEngine.StepOutcome failure() {
         return new StepEngine.StepOutcome(StepStatus.FAILED, "{}", "PLATFORM", "platform-1",
                 "STEP_RETRY_LIMIT_EXCEEDED", "The customer did not complete the step.");
+    }
+
+    /**
+     * A successful attempt carrying a payload.
+     *
+     * @param resultJson the result payload, as JSON
+     * @return the outcome
+     */
+    private StepEngine.StepOutcome outcome(String resultJson) {
+        return new StepEngine.StepOutcome(StepStatus.SUCCESS, resultJson, "PLATFORM",
+                "platform-1", null, null);
+    }
+
+    /**
+     * Moves a session to a status, the way the platform does when an application is
+     * submitted.
+     */
+    private void markSubmitted(UUID tenant, UUID sessionId, String status)
+            throws SQLException {
+        try (Connection connection = ownerConnection();
+                Statement statement = connection.createStatement()) {
+            statement.execute("SELECT set_config('app.client_id', '" + tenant + "', false)");
+            statement.executeUpdate(
+                    "UPDATE session.kyc_sessions SET status = '" + status + "' WHERE id = '"
+                            + sessionId + "'");
+        }
     }
 
     private UUID createSession(UUID tenant, String reference) {

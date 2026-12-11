@@ -555,3 +555,23 @@ ekyc:
     max-resends: ${EKYC_OTP_MAX_RESENDS:3}
     resend-window: ${EKYC_OTP_RESEND_WINDOW:1h}
     code-digits: ${EKYC_OTP_CODE_DIGITS:6}
+    # ---------------------------------------------------------------------------
+    # THE FIXED OTP — OFF HERE, AND THE PROFILE-AGNOSTIC FILE IS THE WRONG PLACE
+    # TO TURN IT ON.
+    #
+    # A fixed code is a credential that is published in the repository. Every
+    # customer of every bank on a deployment with it on would accept the same six
+    # digits, and the code would prove nothing about a phone number.
+    #
+    # So the default is FALSE, and it is FALSE IN THE FILE THAT EVERY PROFILE
+    # READS. The SANDBOX profile turns it on explicitly, for the demonstration it
+    # exists to serve; the PROD profile states it as false explicitly, so the
+    # dangerous value cannot be reached by accident — only by an edit that also
+    # has to edit the prod file.
+    #
+    # THE SAME PROPERTY NAME SERVES EVERY PROFILE. A property that meant one
+    # thing in the sandbox and another in prod would be a question with two
+    # answers, and the answer would be whichever one a reader assumed.
+    # ---------------------------------------------------------------------------
+    fixed-enabled: ${EKYC_OTP_FIXED_ENABLED:false}
+    fixed-value: ${EKYC_OTP_FIXED_VALUE:111111}
