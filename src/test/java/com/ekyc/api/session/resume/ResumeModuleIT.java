@@ -821,6 +821,21 @@ class ResumeModuleIT {
      * the schema's: {@code IN_PROGRESS}, {@code FAILED}, {@code ABANDONED},
      * {@code PENDING_MAKER}, {@code PENDING_CHECKER}, {@code ACCEPTED}, {@code REJECTED}.
      * A finished journey is {@code ACCEPTED} — the customer's verification was accepted.
+     *
+     * <p><strong>AND THIS IS A FIXTURE, NOT A DESCRIPTION OF PRODUCTION.</strong> No
+     * production code writes {@code ACCEPTED} onto {@code session.kyc_sessions}. The
+     * session row is set to {@code PENDING_MAKER} at submission and nothing has written it
+     * since — the bank's decision moves {@code workflow.kyc_applications.status} and the
+     * session column stays where it was. So this UPDATE stands in for a transition that
+     * production does not make, and a test that needs a decided session must write the row
+     * itself.
+     *
+     * <p><strong>THE CUSTOMER-FACING ANSWER DOES NOT DEPEND ON THAT COLUMN ANYWAY.</strong>
+     * The resume reports the APPLICATION's status, read across the schema boundary — see
+     * {@code ApplicationStatusRepository}. The session column is the fallback for a session
+     * that has no application at all. So a fixture that writes {@code ACCEPTED} here is
+     * testing the fallback, and the scenario that proves the real behaviour is
+     * {@code ResumeStatusScenariosIT}.
      */
     private void completeSession(UUID sessionId) throws SQLException {
         try (Connection connection = ownerConnection();

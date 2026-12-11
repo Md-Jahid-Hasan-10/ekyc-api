@@ -1,5 +1,6 @@
 package com.ekyc.api.session.resume;
 
+import com.ekyc.api.record.RecordTenantScope;
 import com.ekyc.api.session.FieldEncryptionService;
 import com.ekyc.api.session.SessionExceptions;
 import com.ekyc.api.session.SessionTenantScope;
@@ -132,11 +133,30 @@ public class ResumeContinuationService {
 
     private final SessionTenantScope tenantScope;
 
+    /**
+     * The reader of the application's current status, across the schema boundary.
+     */
+    private final ApplicationStatusRepository applicationStatusRepository;
+
+    /**
+     * The tenant scope for the record pool.
+     *
+     * <p><strong>IT IS A SEPARATE SCOPE, AND THAT IS THE POINT.</strong> The tenant setting is
+     * transaction-scoped, and this scope's transaction is bound to the record pool — so a read
+     * of the merged view inside the session's own scope would carry no tenant, and row-level
+     * security would return zero rows without an error.
+     */
+    private final RecordTenantScope recordTenantScope;
+
     public ResumeContinuationService(ResumeRepository repository, StepEngine stepEngine,
-            SessionTenantScope tenantScope) {
+            SessionTenantScope tenantScope,
+            ApplicationStatusRepository applicationStatusRepository,
+            RecordTenantScope recordTenantScope) {
         this.repository = repository;
         this.stepEngine = stepEngine;
         this.tenantScope = tenantScope;
+        this.applicationStatusRepository = applicationStatusRepository;
+        this.recordTenantScope = recordTenantScope;
     }
 
     /**
@@ -192,11 +212,22 @@ public class ResumeContinuationService {
         //
         // So the DECIDED candidates are reported, and the message names the status.
         for (ResumeRepository.PhoneSession candidate : candidates) {
-            if (isDecided(candidate.status())) {
-                log.info("A continuation was refused — session {} is {}.",
-                        candidate.sessionId(), candidate.status());
-                return Continuation.alreadySubmitted(candidate.status());
+            if (!isDecided(candidate.status())) {
+                continue;
             }
+
+            // THE APPLICATION'S CURRENT STATUS, NOT THE SESSION'S FROZEN ONE.
+            //
+            // The session row's status was set to PENDING_MAKER at the moment of
+            // submission and NOTHING has written it since, so it cannot tell the
+            // customer whether their application was accepted or rejected. The
+            // application's status can, and it lives on the other side of the schema
+            // boundary — so it is read through the one sanctioned cross-schema reader.
+            String currentStatus = currentStatusFor(candidate);
+
+            log.info("A continuation was refused — session {} is {}.",
+                    candidate.sessionId(), currentStatus);
+            return Continuation.alreadySubmitted(currentStatus);
         }
 
         // The candidates exist but are all expired or failed. The customer is told the
@@ -387,6 +418,55 @@ public class ResumeContinuationService {
                 || STATUS_PENDING_CHECKER.equals(status)
                 || STATUS_ACCEPTED.equals(status)
                 || STATUS_REJECTED.equals(status);
+    }
+
+    /**
+     * The status the customer should be told about their application.
+     *
+     * <p><strong>THE APPLICATION'S STATUS WINS, AND THE SESSION'S STATUS IS THE FALLBACK.</strong>
+     * The session row's status was frozen at the moment of submission — it says "with the bank",
+     * and it will keep saying it long after the bank has decided. So it is the right answer only
+     * when there is no application to ask.
+     *
+     * <p><strong>AND AN APPLICATION THAT IS NOT IN REVIEW SAYS NOTHING ABOUT WHETHER THE BANK IS
+     * HOLDING IT.</strong> An application can carry {@code IN_PROGRESS}, {@code FAILED} or
+     * {@code ABANDONED} — those are the session's own vocabulary, and the session row is the
+     * authority for them. So a status that is not one of the four decided states falls back to
+     * the session's status, which is what this method's callers already decided on.
+     *
+     * <p><strong>AND A READ THAT FINDS NOTHING IS NOT AN ERROR.</strong> It may find nothing
+     * because the session was never submitted, or because the read could not be made. Both fall
+     * back to the session's status, which is the conservative answer: the customer is told their
+     * application is with the bank, which is true. The alternative — failing the resume because a
+     * status could not be read — would strand a customer who has done everything correctly.
+     *
+     * @param candidate the session
+     * @return the status to report
+     */
+    private String currentStatusFor(ResumeRepository.PhoneSession candidate) {
+        try {
+            Optional<String> applicationStatus = recordTenantScope.inScope(
+                    candidate.clientId(),
+                    () -> applicationStatusRepository.findStatus(
+                            candidate.clientId(), candidate.sessionId()));
+
+            if (applicationStatus.isEmpty()) {
+                return candidate.status();
+            }
+
+            String status = applicationStatus.get();
+
+            if (!isDecided(status)) {
+                return candidate.status();
+            }
+
+            return status;
+        } catch (RuntimeException exception) {
+            log.warn("The application's status could not be read for session {}, so the "
+                    + "session's own status is reported instead.", candidate.sessionId(),
+                    exception);
+            return candidate.status();
+        }
     }
 
     /**

@@ -7,6 +7,7 @@ import com.ekyc.api.common.FlywayFactory;
 import com.ekyc.api.common.SchemaDataSourceConfig;
 import com.ekyc.api.common.SchemaDataSourceProperties;
 import com.ekyc.api.gateway.GatewayProperties;
+import com.ekyc.api.record.RecordTenantScope;
 import com.ekyc.api.session.EncryptionProperties;
 import com.ekyc.api.session.FieldEncryptionService;
 import com.ekyc.api.session.SessionExceptions;
@@ -87,9 +88,18 @@ class FixedOtpAndResumeIT {
      */
     private static final String FIXED_CODE = "111111";
 
+    /**
+     * The role that may read the merged view — the one sanctioned cross-schema reader.
+     */
+    private static final String RECORD_ROLE = "ekyc_record_view";
+
+    private static final String RECORD_ROLE_PASSWORD = "ekyc_local_dev";
+
     private static DataSource sessionDataSource;
 
     private static DataSource clientDataSource;
+
+    private static DataSource recordDataSource;
 
     private SessionService sessionService;
 
@@ -122,23 +132,53 @@ class FixedOtpAndResumeIT {
         properties.setOwnerPassword(POSTGRES.getPassword());
         properties.setOwnerUsernames(Map.of(
                 "session", POSTGRES.getUsername(),
-                "client", POSTGRES.getUsername()));
+                "client", POSTGRES.getUsername(),
+                "workflow", POSTGRES.getUsername()));
         properties.setOwnerPasswords(Map.of(
                 "session", POSTGRES.getPassword(),
-                "client", POSTGRES.getPassword()));
+                "client", POSTGRES.getPassword(),
+                "workflow", POSTGRES.getPassword()));
 
         Map<String, DataSource> ownerDataSources =
                 new SchemaDataSourceConfig().schemaOwnerDataSources(properties);
 
         FlywayFactory factory = new FlywayFactory();
         Map<String, Flyway> flyways = factory.schemaFlyways(ownerDataSources, properties);
-        flyways.get("client").migrate();
-        flyways.get("session").migrate();
+
+        // EVERY SCHEMA, IN THE DECLARED ORDER, AND THE RECORD LOCATION LAST.
+        //
+        // The merged view joins `session.kyc_sessions` with `workflow.kyc_applications`,
+        // and Postgres resolves a view's references WHEN THE VIEW IS CREATED — so the
+        // record location cannot migrate until both of them exist. `TerminalStatusScenariosIT`
+        // documents this at the same place and follows the same ordering.
+        for (String schema : properties.resolvedMigratedSchemas()) {
+            flyways.get(schema).migrate();
+        }
+
+        flyways.get(SchemaDataSourceProperties.RECORD_MIGRATION_LOCATION).migrate();
 
         Map<String, DataSource> appDataSources =
                 new SchemaDataSourceConfig().schemaDataSources(properties);
         sessionDataSource = appDataSources.get("session");
         clientDataSource = appDataSources.get("client");
+
+        // THE RECORD POOL — the one role that may read across the schema boundary.
+        //
+        // `ekyc_record_view` is NOSUPERUSER and NOBYPASSRLS, so the view's
+        // security_invoker setting and the two tables' forced policies are all real here.
+        // Reading the view as the superuser would prove nothing.
+        SchemaDataSourceProperties recordProperties = new SchemaDataSourceProperties();
+        recordProperties.setUrl(POSTGRES.getJdbcUrl());
+        recordProperties.setPassword(RECORD_ROLE_PASSWORD);
+        recordProperties.setUsernames(Map.of(
+                "record", RECORD_ROLE,
+                "workflow", RECORD_ROLE,
+                "session", RECORD_ROLE));
+
+        Map<String, DataSource> recordDataSources =
+                new SchemaDataSourceConfig().schemaDataSources(recordProperties);
+
+        recordDataSource = recordDataSources.get("record");
     }
 
     @BeforeEach
@@ -184,7 +224,9 @@ class FixedOtpAndResumeIT {
                 tenantScope);
 
         continuationService = new ResumeContinuationService(
-                new ResumeRepository(sessionTemplate), stepEngine, tenantScope);
+                new ResumeRepository(sessionTemplate), stepEngine, tenantScope,
+                new ApplicationStatusRepository(new JdbcTemplate(recordDataSource)),
+                new RecordTenantScope(new JdbcTemplate(recordDataSource), gatewayProperties));
 
         otpService = new OtpServiceUnderTest(sessionTemplate, tenantScope, sender,
                 otpProperties);
