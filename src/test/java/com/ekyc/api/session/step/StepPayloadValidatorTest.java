@@ -650,6 +650,91 @@ class StepPayloadValidatorTest {
     }
 
     // ---------------------------------------------------------------------
+    //  BRANCH_DETAILS
+    // ---------------------------------------------------------------------
+
+    @Nested
+    @DisplayName("the branch the customer chose")
+    class BranchDetails {
+
+        /**
+         * A step configuration that offers two open branches.
+         *
+         * @return the configuration
+         */
+        private Map<String, Object> offeringTwoBranches() {
+            return Map.of("branches", List.of(
+                    Map.of("id", "BRANCH-001", "name", "ঢাকা বিভাগীয় শাখা"),
+                    Map.of("id", "BRANCH-002", "name", "চট্টগ্রাম বিভাগীয় শাখা")));
+        }
+
+        @Test
+        @DisplayName("accepts a branch the bank currently takes applications at")
+        void acceptsAnOfferedBranch() {
+            assertThatCode(() -> validator.validate(StepType.BRANCH_DETAILS,
+                    "{\"branchId\": \"BRANCH-001\"}", offeringTwoBranches()))
+                    .doesNotThrowAnyException();
+        }
+
+        @Test
+        @DisplayName("BREAK: refuses a branch the bank does NOT take applications at")
+        void refusesABranchThatIsNotOffered() {
+            // A CLOSED BRANCH, OR A BRANCH OF ANOTHER BANK. WITHOUT THIS THE CUSTOMER
+            // COULD SUBMIT ANY STRING AND IT WOULD LAND IN branch_code.
+            assertThatThrownBy(() -> validator.validate(StepType.BRANCH_DETAILS,
+                    "{\"branchId\": \"BRANCH-999\"}", offeringTwoBranches()))
+                    .isInstanceOf(Unprocessable.class);
+        }
+
+        @Test
+        @DisplayName("BREAK: refuses a payload with NO branch at all")
+        void refusesAMissingBranch() {
+            Map<String, String> errors = errorsFor(StepType.BRANCH_DETAILS, "{}",
+                    offeringTwoBranches());
+
+            assertThat(errors).containsKey("branchId");
+        }
+
+        @Test
+        @DisplayName("BREAK: refuses a BLANK branch")
+        void refusesABlankBranch() {
+            Map<String, String> errors = errorsFor(StepType.BRANCH_DETAILS,
+                    "{\"branchId\": \"   \"}", offeringTwoBranches());
+
+            assertThat(errors).containsKey("branchId");
+        }
+
+        @Test
+        @DisplayName("BREAK: accepts the branch under EITHER of the two names it may arrive as")
+        void acceptsEitherName() {
+            // THE CLIENT SENDS branchId; AN EARLIER DRAFT SENT branchCode. BOTH ARE THE
+            // SAME FIELD, AND REFUSING ONE OF THEM WOULD BREAK A WORKING CLIENT.
+            assertThatCode(() -> validator.validate(StepType.BRANCH_DETAILS,
+                    "{\"branchCode\": \"BRANCH-002\"}", offeringTwoBranches()))
+                    .doesNotThrowAnyException();
+        }
+
+        @Test
+        @DisplayName("BREAK: a server that could not read the list does NOT refuse the customer")
+        void aMissingListDoesNotRefuseTheCustomer() {
+            // NO LIST, NO CHECK. IF THE LIST COULD NOT BE READ THE CUSTOMER MUST STILL BE
+            // ABLE TO FINISH — A SERVER-SIDE READ FAILURE MUST NOT STRAND THEM.
+            assertThatCode(() -> validator.validate(StepType.BRANCH_DETAILS,
+                    "{\"branchId\": \"BRANCH-001\"}", Map.of()))
+                    .doesNotThrowAnyException();
+        }
+
+        @Test
+        @DisplayName("BREAK: a malformed list does not refuse the customer either")
+        void aMalformedListDoesNotRefuseTheCustomer() {
+            assertThatCode(() -> validator.validate(StepType.BRANCH_DETAILS,
+                    "{\"branchId\": \"BRANCH-001\"}",
+                    Map.of("branches", "not-a-list")))
+                    .doesNotThrowAnyException();
+        }
+    }
+
+    // ---------------------------------------------------------------------
     //  THE STEPS THIS CLASS DOES NOT KNOW
     // ---------------------------------------------------------------------
 

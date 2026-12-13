@@ -233,9 +233,26 @@ public class StepEngine {
      */
     private final StepPayloadValidator payloadValidator;
 
+    /**
+     * The tenant's branches, for the customer to choose from.
+     *
+     * <p><strong>OPTIONAL, AND A STEP WITHOUT A BRANCH LIST IS STILL A STEP.</strong> The
+     * same rule as the configuration repository: a journey whose branch list cannot be
+     * read still has steps, and the customer can still take them — they are simply not
+     * offered a branch to choose, and the bank finds out from the server's log rather
+     * than from a customer who gave up.
+     *
+     * <p><strong>AND IT IS READ LIVE, NOT FROM THE PINNED CONFIGURATION.</strong> The
+     * branch list used to be part of the pinned payload, which meant a branch the bank
+     * closed today was still offered to every customer whose journey had already started.
+     * The list is now a table, read at the moment the customer is shown it — so a closed
+     * branch stops being offered immediately.
+     */
+    private final com.ekyc.api.client.BranchCatalog branchCatalog;
+
     public StepEngine(StepRegistry registry, SessionStepRepository repository,
             SessionTenantScope tenantScope) {
-        this(registry, repository, tenantScope, null, null, null, null, null);
+        this(registry, repository, tenantScope, null, null, null, null, null, null);
     }
 
     /**
@@ -252,7 +269,7 @@ public class StepEngine {
      */
     public StepEngine(StepRegistry registry, SessionStepRepository repository,
             SessionTenantScope tenantScope, ApiMetrics metrics) {
-        this(registry, repository, tenantScope, metrics, null, null, null, null);
+        this(registry, repository, tenantScope, metrics, null, null, null, null, null);
     }
 
     /**
@@ -271,7 +288,7 @@ public class StepEngine {
     public StepEngine(StepRegistry registry, SessionStepRepository repository,
             SessionTenantScope tenantScope, ApiMetrics metrics,
             SessionTerminalStatusService terminalStatusService) {
-        this(registry, repository, tenantScope, metrics, terminalStatusService, null, null, null);
+        this(registry, repository, tenantScope, metrics, terminalStatusService, null, null, null, null);
     }
 
     /**
@@ -292,7 +309,31 @@ public class StepEngine {
             com.ekyc.api.client.ClientTenantScope clientTenantScope,
             StepConfigRepository stepConfigRepository) {
         this(registry, repository, tenantScope, metrics, terminalStatusService, outboxWriter,
-                clientTenantScope, stepConfigRepository, null);
+                clientTenantScope, stepConfigRepository, null, null);
+    }
+
+    /**
+     * Creates a step engine that also validates the steps that have rules of their own.
+     *
+     * <p><strong>THE SAME SHAPE AS THE PRODUCTION CONSTRUCTOR, WITHOUT THE BRANCH
+     * CATALOG.</strong> A test that exercises the payload validator does not need a
+     * branch list, and building one would mean building a database behind it. The
+     * validator's own behaviour is the same either way.
+     *
+     * @param outboxWriter the outbox writer
+     * @param clientTenantScope the scope for the CLIENT tables
+     * @param stepConfigRepository the per-step configuration of a pinned config version
+     * @param payloadValidator the validator for the steps that have rules
+     */
+    public StepEngine(StepRegistry registry, SessionStepRepository repository,
+            SessionTenantScope tenantScope, ApiMetrics metrics,
+            SessionTerminalStatusService terminalStatusService,
+            com.ekyc.api.session.SessionOutboxWriter outboxWriter,
+            com.ekyc.api.client.ClientTenantScope clientTenantScope,
+            StepConfigRepository stepConfigRepository,
+            StepPayloadValidator payloadValidator) {
+        this(registry, repository, tenantScope, metrics, terminalStatusService, outboxWriter,
+                clientTenantScope, stepConfigRepository, payloadValidator, null);
     }
 
     /**
@@ -327,7 +368,8 @@ public class StepEngine {
             com.ekyc.api.session.SessionOutboxWriter outboxWriter,
             com.ekyc.api.client.ClientTenantScope clientTenantScope,
             StepConfigRepository stepConfigRepository,
-            StepPayloadValidator payloadValidator) {
+            StepPayloadValidator payloadValidator,
+            com.ekyc.api.client.BranchCatalog branchCatalog) {
         this.registry = registry;
         this.repository = repository;
         this.tenantScope = tenantScope;
@@ -337,6 +379,7 @@ public class StepEngine {
         this.clientTenantScope = clientTenantScope;
         this.stepConfigRepository = stepConfigRepository;
         this.payloadValidator = payloadValidator;
+        this.branchCatalog = branchCatalog;
     }
 
     /**
@@ -1199,14 +1242,74 @@ public class StepEngine {
             return Map.of();
         }
         try {
-            return clientTenantScope.inScope(clientId,
+            Map<StepType, Map<String, Object>> config = clientTenantScope.inScope(clientId,
                     () -> stepConfigRepository.stepConfig(clientId, configVersionId));
+
+            return withBranchList(clientId, config);
         } catch (RuntimeException exception) {
             log.warn("The pinned config version {} could not be read for tenant {}, so the "
                     + "steps will render without their configuration",
                     configVersionId, clientId, exception);
             return Map.of();
         }
+    }
+
+    /**
+     * Puts the tenant's OPEN branches into the branch step's configuration.
+     *
+     * <p><strong>THE LIST IS ADDED HERE, AND NOT STORED IN THE PAYLOAD.</strong> The
+     * branch list used to be part of the tenant's published configuration version, which
+     * made it PINNED — so a branch the bank closed today was still offered to every
+     * customer whose journey had already started, because their session reads the version
+     * it pinned. A closed branch that keeps taking customers is a compliance problem.
+     *
+     * <p>So the list is read live, at the moment the customer is shown it, and the
+     * pinned payload keeps only the MODE — whether the customer chooses or the bank
+     * assigns, which really is part of the journey they agreed to.
+     *
+     * <p><strong>AND THE INJECTION IS HERE RATHER THAN IN THE RENDERER, SO THE VALIDATOR
+     * SEES THE SAME LIST.</strong> The step's payload is validated against the step's
+     * configuration — and the branch step's configuration is where the list of choosable
+     * branches is. If the renderer and the validator read different lists, then a branch
+     * the customer was offered could be refused, or a branch that was never offered could
+     * be accepted. One list, read in one place, for both.
+     *
+     * <p><strong>AND A BRANCH LIST THAT CANNOT BE READ IS AN EMPTY LIST, NOT A FAILURE.</strong>
+     * The same rule as the configuration itself: a customer who cannot see the branch list
+     * is better served by a step that renders its fallback than by a 500 that ends their
+     * journey. The bank learns about it from the server's log.
+     *
+     * @param clientId the tenant
+     * @param config   the configuration read from the pinned version
+     * @return the configuration, with the branch list added
+     */
+    private Map<StepType, Map<String, Object>> withBranchList(UUID clientId,
+            Map<StepType, Map<String, Object>> config) {
+
+        if (branchCatalog == null || config.isEmpty()) {
+            return config;
+        }
+
+        Map<String, Object> branchStep = config.get(StepType.BRANCH_DETAILS);
+        if (branchStep == null) {
+            return config;
+        }
+
+        List<Map<String, Object>> branches;
+        try {
+            branches = branchCatalog.branchOptions(clientId);
+        } catch (RuntimeException exception) {
+            log.warn("The branches of tenant {} could not be read, so the branch step will "
+                    + "render without them", clientId, exception);
+            return config;
+        }
+
+        Map<String, Object> enriched = new java.util.LinkedHashMap<>(branchStep);
+        enriched.put(com.ekyc.api.client.BranchCatalog.BRANCHES_KEY, branches);
+
+        Map<StepType, Map<String, Object>> result = new java.util.LinkedHashMap<>(config);
+        result.put(StepType.BRANCH_DETAILS, enriched);
+        return result;
     }
 
     /**

@@ -115,6 +115,7 @@ public class StepPayloadValidator {
         Map<String, String> errors = new LinkedHashMap<>();
 
         switch (stepType) {
+            case BRANCH_DETAILS -> validateBranchDetails(resultJson, config, errors);
             case CUSTOMER_INFORMATION -> validateCustomerInformation(resultJson, errors);
             case ACCOUNT_TYPE -> validateAccountType(resultJson, config, errors);
             case ACCOUNT_INFORMATION -> validateAccountInformation(resultJson, config, errors);
@@ -129,6 +130,103 @@ public class StepPayloadValidator {
         if (!errors.isEmpty()) {
             throw refusal(errors);
         }
+    }
+
+    // ---------------------------------------------------------------------
+    //  BRANCH_DETAILS
+    // ---------------------------------------------------------------------
+
+    /**
+     * Validates the branch the customer chose.
+     *
+     * <p><strong>THE BRANCH MUST BE ONE OF THE TENANT'S OPEN BRANCHES, AND THE LIST IS
+     * THE ONE THE CUSTOMER WAS SHOWN.</strong> The step's configuration carries the
+     * tenant's open branches — read live, not from the pinned configuration version, so a
+     * branch the bank closed today is refused today.
+     *
+     * <p>This is the rule that makes the branch list MEANINGFUL. Without it, a customer
+     * could submit any string and the case would carry it — a case whose branch is a
+     * branch that does not exist, or one that stopped taking customers last week. And
+     * because the case's branch is what routes it to a maker, a case with an invented
+     * branch is a case nobody can be routed to.
+     *
+     * <p><strong>AND THE THREE KEYS ARE ALL READ, BECAUSE WHICH ONE A PAYLOAD USES IS A
+     * PROPERTY OF THE TENANT'S CLIENT AND NOT OF THE PLATFORM.</strong> The branch may
+     * arrive under {@code branchId}, {@code branchCode} or {@code branch} — the same three
+     * the case's own writer reads.
+     *
+     * <p><strong>AND A LIST THAT IS NOT THERE MEANS THE CHOICE IS NOT CHECKED.</strong>
+     * If the configuration carries no branches — a journey whose branch list could not be
+     * read — then the platform has nothing to check the choice against, and refusing
+     * every submission would end a customer's journey over a server-side read failure. So
+     * the branch is required, and its membership is not checked.
+     */
+    private void validateBranchDetails(String resultJson, Map<String, Object> config,
+            Map<String, String> errors) {
+
+        JsonNode node = readObject(resultJson, errors);
+        if (node == null) {
+            return;
+        }
+
+        String branch = null;
+        for (String key : new String[] {"branchId", "branchCode", "branch"}) {
+            String value = optionalText(node, key);
+            if (value != null) {
+                branch = value;
+                break;
+            }
+        }
+
+        if (branch == null) {
+            errors.put("branchId", "is required");
+            return;
+        }
+
+        Set<String> offered = branchCodesFrom(config);
+
+        // NO LIST, NO CHECK.
+        //
+        // The list is the tenant's open branches, read live. If it could not be read,
+        // then there is nothing to check against, and refusing every submission would
+        // take down a journey because of a server-side read failure. The branch is still
+        // required — the customer did have to choose one.
+        if (offered.isEmpty()) {
+            return;
+        }
+
+        if (!offered.contains(branch)) {
+            errors.put("branchId", "is not a branch this bank currently takes applications at");
+        }
+    }
+
+    /**
+     * The branch codes the step's configuration offers.
+     *
+     * @param config the step's configuration
+     * @return the offered codes, or an empty set when there is no list
+     */
+    private Set<String> branchCodesFrom(Map<String, Object> config) {
+        if (config == null) {
+            return Set.of();
+        }
+        Object offered = config.get(com.ekyc.api.client.BranchCatalog.BRANCHES_KEY);
+        if (!(offered instanceof List<?> list) || list.isEmpty()) {
+            return Set.of();
+        }
+
+        Set<String> codes = new LinkedHashSet<>();
+        for (Object entry : list) {
+            if (entry instanceof Map<?, ?> map) {
+                Object id = map.get("id");
+                if (id != null) {
+                    codes.add(String.valueOf(id));
+                }
+            } else if (entry != null) {
+                codes.add(String.valueOf(entry));
+            }
+        }
+        return codes;
     }
 
     // ---------------------------------------------------------------------

@@ -114,7 +114,22 @@ public class ClientAuditService {
          * bank's risk rules ever changed, and what were they before?" needs to find that
          * ONE change — not every configuration change and then read each one.
          */
-        RISK_MATRIX_CHANGED
+        RISK_MATRIX_CHANGED,
+
+        /**
+         * One of the tenant's branches was created, changed, opened or closed.
+         *
+         * <p><strong>IT HAS ITS OWN TYPE, AND NOT A SHARE OF A GENERIC ONE.</strong> The old
+         * and new values are the branch's rendered STATE — its status, name, English name
+         * and district — and a caller asking "when did the Dhaka branch close, and who
+         * closed it?" needs to find that ONE change, not every configuration change and
+         * then read each one.
+         *
+         * <p>A branch change is a change to which customers the bank can take applications
+         * at, so it belongs in the same trail as the KYC steps and the risk matrix: those
+         * are the three things a bank's compliance reviewer asks about.
+         */
+        BRANCH_CHANGED
     }
 
     /**
