@@ -144,13 +144,12 @@ class PlatformStaffBoundaryIT {
             insertClient(connection, BANK);
             insertClient(connection, PLATFORM_TENANT);
 
-            clearInvitations(connection);
-
-            // THE BANK'S BRANCH. A maker cannot be hired without one, because a queue
-            // with no branch can never be routed to — so the fixture grows the branch the
-            // invitation names. Without it this file's invitation test asserts a 200 for a
-            // request the platform correctly refuses with 422 client.branch_required.
+            // THE BANK'S BRANCH. A maker or a checker is HIRED AT a branch, and the
+            // branch has to exist and be open before the invitation can name it — so
+            // the bank's branch is part of the fixture, not a detail of one test.
             insertBranch(connection, BANK, "MAIN", "ACTIVE");
+
+            clearInvitations(connection);
 
             // THE PLATFORM ADMINISTRATOR, at their own anchor tenant.
             insertUser(connection, PLATFORM_TENANT, PLATFORM_ADMIN, "PLATFORM_ADMIN");

@@ -131,31 +131,39 @@ class RiskModuleIT {
     void aKnownCustomerScoresWhatTheArithmeticSays() throws SQLException {
         UUID tenant = seedTenant();
 
-        // A BUSINESS owner earning 50,000 - 200,000 a year, funding the account from a
+        // A BUSINESS owner earning 100,000 - 200,000 a month, funding the account from a
         // remittance, with a current account, at the main branch, and a verified NID.
+        //
+        // THE CUSTOMER ANSWERS FROM THE BANK'S DROPDOWN, SO WHAT THEY SUBMIT IS THE
+        // OPTION'S CODE — not a phrase, and not a number.
         //
         // THE ARITHMETIC, WRITTEN OUT BY HAND FROM THE DEFAULT MATRIX:
         //
-        //   PROFESSION       BUSINESS            25 × 0.30 = 7.5
-        //   INCOME           BETWEEN_50K_200K   20 × 0.20 = 4.0
-        //   SOURCE_OF_FUNDS  REMITTANCE         50 × 0.20 = 10.0
-        //   ACCOUNT_TYPE     CURRENT             10 × 0.15 = 1.5
-        //   BRANCH           MAIN                 0 × 0.10 = 0.0
-        //   NID_STATUS       VERIFIED             0 × 0.05 = 0.0
-        //                                    ---------------
-        //                                    the weighted sum = 23.0
+        // The three customer-answered factors are on the product's 1..5 scale, so their
+        // points are NORMALISED into the common 0..100 scale before they are averaged:
         //
-        // The weights add up to 1.00, so the score is 23.0 ÷ 1.0 = 23.0, which is LOW.
+        //   PROFESSION       BUSINESS_OWNER        3 →  60 × 0.30 = 18.0
+        //   INCOME           BETWEEN_100K_200K    3 →  60 × 0.20 = 12.0
+        //   SOURCE_OF_FUNDS  REMITTANCE            4 →  80 × 0.20 = 16.0
+        //   ACCOUNT_TYPE     CURRENT               10 × 0.15 =  1.5
+        //   BRANCH           MAIN                   0 × 0.10 =  0.0
+        //   NID_STATUS       VERIFIED               0 × 0.05 =  0.0
+        //                                     ---------------
+        //                                     the weighted sum = 47.5
+        //
+        // The weights add up to 1.00, so the score is 47.5 ÷ 1.0 = 47.5, which is
+        // MEDIUM — a business owner funding the account from a remittance is worth a
+        // second look, and the score says so.
         RiskEvaluation evaluation = scoringService.evaluate(tenant, facts(
-                "{\"profession\":\"Business owner\",\"monthlyIncome\":120000,"
-                        + "\"sourceOfFunds\":\"Remittance\"}",
+                "{\"profession\":\"BUSINESS_OWNER\",\"monthlyIncome\":\"BETWEEN_100K_200K\","
+                        + "\"sourceOfFunds\":\"REMITTANCE\"}",
                 "{\"accountType\":\"Current account\"}",
                 "{\"verified\":true}",
                 "MAIN-001"));
 
         assertThat(evaluation).isNotNull();
-        assertThat(evaluation.score()).isEqualTo(23.0);
-        assertThat(evaluation.grade()).isEqualTo("LOW");
+        assertThat(evaluation.score()).isEqualTo(47.5);
+        assertThat(evaluation.grade()).isEqualTo("MEDIUM");
         assertThat(evaluation.breakdown()).hasSize(6);
     }
 
@@ -168,28 +176,27 @@ class RiskModuleIT {
         // remittance, with a current account, at a remote branch, and a BYPASSED identity
         // check.
         //
-        // PROFESSION BUSINESS: 25 × 0.30 = 7.5
-        // INCOME ABOVE_200K: 30 × 0.20 = 6.0
-        // SOURCE_OF_FUNDS REMITTANCE: 50 × 0.20 = 10.0
-        // ACCOUNT_TYPE CURRENT: 10 × 0.15 = 1.5
-        // BRANCH REMOTE: 20 × 0.10 = 2.0
-        // NID_STATUS NOT_VERIFIED: 60 × 0.05 = 3.0
-        //                       the weighted sum = 30.0
+        // PROFESSION BUSINESS_OWNER:  3 → 60 × 0.30 = 18.0
+        // INCOME ABOVE_200K:           4 → 80 × 0.20 = 16.0
+        // SOURCE_OF_FUNDS REMITTANCE:  4 → 80 × 0.20 = 16.0
+        // ACCOUNT_TYPE CURRENT:       10 × 0.15 =  1.5
+        // BRANCH REMOTE:               20 × 0.10 =  2.0
+        // NID_STATUS NOT_VERIFIED:     60 × 0.05 =  3.0
+        //                             the weighted sum = 56.5
         //
-        // The weights add up to 1.00, so the score is 30.0 — which is still LOW, because
-        // the LOW band runs to 35. That is the point of the WEIGHTS: a remittance source
-        // and an unverified identity together are worth a third of the scale, not the
-        // whole of it.
+        // The weights add up to 1.00, so the score is 56.5 — MEDIUM. It is not HIGH,
+        // because a remittance source and an unverified identity together are worth half
+        // the scale, not the whole of it. That is the point of the WEIGHTS.
         RiskEvaluation evaluation = scoringService.evaluate(tenant, facts(
-                "{\"profession\":\"Business owner\",\"monthlyIncome\":250000,"
-                        + "\"sourceOfFunds\":\"Remittance\"}",
+                "{\"profession\":\"BUSINESS_OWNER\",\"monthlyIncome\":\"ABOVE_200K\","
+                        + "\"sourceOfFunds\":\"REMITTANCE\"}",
                 "{\"accountType\":\"Current account\"}",
                 "{\"bypassed\":true}",
                 "REMOTE-ONLINE"));
 
         assertThat(evaluation).isNotNull();
-        assertThat(evaluation.score()).isEqualTo(30.0);
-        assertThat(evaluation.grade()).isEqualTo("LOW");
+        assertThat(evaluation.score()).isEqualTo(56.5);
+        assertThat(evaluation.grade()).isEqualTo("MEDIUM");
     }
 
     // -------------------------------------------------------------------------
@@ -297,14 +304,14 @@ class RiskModuleIT {
     void anUnrecognisedAnswerIsTheFactorsOtherAnswer() throws SQLException {
         UUID tenant = seedTenant();
 
-        // "Freelance Designer" is not in the matrix's closed set of professions.
+        // "Freelance Designer" is not one of the bank's option codes.
         //
         // THE CUSTOMER ANSWERED. So the answer is "Other" — which the tenant has given
         // its own points — and NOT "not collected", which would say the bank never
         // asked and would score the customer as risk-free for giving an answer.
         RiskEvaluation evaluation = scoringService.evaluate(tenant, facts(
-                "{\"profession\":\"Freelance Designer\",\"monthlyIncome\":30000,"
-                        + "\"sourceOfFunds\":\"Remittance\"}",
+                "{\"profession\":\"Freelance Designer\",\"monthlyIncome\":\"BETWEEN_25K_50K\","
+                        + "\"sourceOfFunds\":\"REMITTANCE\"}",
                 "{\"accountType\":\"Savings\"}",
                 "{\"verified\":true}",
                 "MAIN-001"));
@@ -315,7 +322,7 @@ class RiskModuleIT {
 
         assertThat(profession.missing()).isFalse();
         assertThat(profession.valueCode()).isEqualTo("OTHER");
-        assertThat(profession.points()).isEqualTo(20.0);
+        assertThat(profession.points()).isEqualTo(3.0);
     }
 
     @Test
@@ -366,8 +373,8 @@ class RiskModuleIT {
         UUID applicationId = UUID.randomUUID();
 
         RiskEvaluation evaluation = scoringService.evaluate(tenant, facts(
-                "{\"profession\":\"Business owner\",\"monthlyIncome\":120000,"
-                        + "\"sourceOfFunds\":\"Remittance\"}",
+                "{\"profession\":\"BUSINESS_OWNER\",\"monthlyIncome\":\"BETWEEN_100K_200K\","
+                        + "\"sourceOfFunds\":\"REMITTANCE\"}",
                 "{\"accountType\":\"Current account\"}",
                 "{\"verified\":true}",
                 "MAIN-001"));
@@ -377,20 +384,24 @@ class RiskModuleIT {
         RiskScoreView stored = scoringService.read(tenant, applicationId);
 
         assertThat(stored).isNotNull();
-        assertThat(stored.score().doubleValue()).isEqualTo(23.0);
-        assertThat(stored.grade()).isEqualTo("LOW");
+        assertThat(stored.score().doubleValue()).isEqualTo(47.5);
+        assertThat(stored.grade()).isEqualTo("MEDIUM");
         assertThat(stored.matrixVersion()).isEqualTo(1);
         assertThat(stored.source()).isEqualTo("AUTOMATIC");
         assertThat(stored.breakdown()).hasSize(6);
 
         // The breakdown says WHICH factor, WHAT the customer answered, and what it was
         // worth — that is the reviewer's explanation.
+        //
+        // THE POINTS ARE THE BANK'S OWN, NOT THE NORMALISED ONES. The administrator
+        // picked "Remittance" and gave it 4 points out of 5; the reviewer reads 4. The
+        // SUBTOTAL is the normalised contribution that actually went into the score.
         RiskBreakdownRow remittance = row(stored.breakdown(),
                 RiskFactorCatalogue.SOURCE_OF_FUNDS);
         assertThat(remittance.customerValue()).isEqualTo("Remittance");
-        assertThat(remittance.points()).isEqualTo(50.0);
+        assertThat(remittance.points()).isEqualTo(4.0);
         assertThat(remittance.weight()).isEqualTo(0.20);
-        assertThat(remittance.subtotal()).isEqualTo(10.0);
+        assertThat(remittance.subtotal()).isEqualTo(16.0);
     }
 
     @Test
@@ -402,37 +413,39 @@ class RiskModuleIT {
 
         // The case is scored under the DEFAULT matrix.
         RiskEvaluation evaluation = scoringService.evaluate(tenant, facts(
-                "{\"profession\":\"Business owner\",\"monthlyIncome\":120000,"
-                        + "\"sourceOfFunds\":\"Remittance\"}",
+                "{\"profession\":\"BUSINESS_OWNER\",\"monthlyIncome\":\"BETWEEN_100K_200K\","
+                        + "\"sourceOfFunds\":\"REMITTANCE\"}",
                 "{\"accountType\":\"Current account\"}",
                 "{\"verified\":true}",
                 "MAIN-001"));
         scoringService.storeSnapshot(tenant, applicationId, evaluation);
 
-        assertThat(evaluation.score()).isEqualTo(23.0);
+        assertThat(evaluation.score()).isEqualTo(47.5);
 
-        // NOW THE TENANT CHANGES THE RULES — remittance is worth 90 points instead of 50.
-        RiskMatrixRequest changed = defaultMatrixWith("SOURCE_OF_FUNDS", "REMITTANCE", 90.0);
+        // NOW THE TENANT CHANGES THE RULES — remittance is worth 5 points instead of 4.
+        // The option's scale is still 1..5, so 5 normalises to 100.
+        RiskMatrixRequest changed = defaultMatrixWith("SOURCE_OF_FUNDS", "REMITTANCE", 5.0);
         matrixService.update(tenant, changed, actorId());
 
         // The OLD case is UNCHANGED.
         RiskScoreView stored = scoringService.read(tenant, applicationId);
-        assertThat(stored.score().doubleValue()).isEqualTo(23.0);
-        assertThat(stored.grade()).isEqualTo("LOW");
+        assertThat(stored.score().doubleValue()).isEqualTo(47.5);
+        assertThat(stored.grade()).isEqualTo("MEDIUM");
         assertThat(stored.matrixVersion()).isEqualTo(1);
         assertThat(row(stored.breakdown(), RiskFactorCatalogue.SOURCE_OF_FUNDS).points())
-                .isEqualTo(50.0);
+                .isEqualTo(4.0);
 
         // And a NEW case under the new matrix scores differently.
         RiskEvaluation newEvaluation = scoringService.evaluate(tenant, facts(
-                "{\"profession\":\"Business owner\",\"monthlyIncome\":120000,"
-                        + "\"sourceOfFunds\":\"Remittance\"}",
+                "{\"profession\":\"BUSINESS_OWNER\",\"monthlyIncome\":\"BETWEEN_100K_200K\","
+                        + "\"sourceOfFunds\":\"REMITTANCE\"}",
                 "{\"accountType\":\"Current account\"}",
                 "{\"verified\":true}",
                 "MAIN-001"));
 
-        // 25 × 0.30 + 20 × 0.20 + 90 × 0.20 + 10 × 0.15 = 7.5 + 4 + 18 + 1.5 = 31.0
-        assertThat(newEvaluation.score()).isEqualTo(31.0);
+        // 60 × 0.30 + 60 × 0.20 + 100 × 0.20 + 10 × 0.15 = 18 + 12 + 20 + 1.5
+        // = 51.5
+        assertThat(newEvaluation.score()).isEqualTo(51.5);
         assertThat(newEvaluation.matrixVersion()).isEqualTo(2);
     }
 
@@ -468,9 +481,13 @@ class RiskModuleIT {
         UUID tenant = seedTenant();
         UUID applicationId = UUID.randomUUID();
 
+        // The customer answers from the bank's dropdown, so what they submit is the
+        // OPTION'S CODE — a business owner who also happens to type a national ID
+        // into the same payload is the case this test is about.
         RiskEvaluation evaluation = scoringService.evaluate(tenant, facts(
-                "{\"profession\":\"Business owner\",\"monthlyIncome\":120000,"
-                        + "\"sourceOfFunds\":\"Remittance\",\"nationalId\":\"1234567890\"}",
+                "{\"profession\":\"BUSINESS_OWNER\",\"monthlyIncome\":\"BETWEEN_100K_200K\","
+                        + "\"sourceOfFunds\":\"REMITTANCE\",\"nationalId\":\"1234567890\","
+                        + "\"phoneNumber\":\"+8801700000000\",\"monthlyIncomeFigure\":120000}",
                 "{\"accountType\":\"Current account\"}",
                 "{\"verified\":true,\"nationalId\":\"1234567890\"}",
                 "MAIN-001"));
@@ -481,10 +498,12 @@ class RiskModuleIT {
                         + "WHERE client_id = '" + tenant + "' AND application_id = '"
                         + applicationId + "'");
 
-        // The income FIGURE is never written — only the platform's own band label.
+        // The income FIGURE is never written — only the bank's own option label.
         assertThat(stored).doesNotContain("120000");
         assertThat(stored).doesNotContain("1234567890");
-        assertThat(stored).contains("50,000 - 200,000");
+        assertThat(stored).doesNotContain("+8801700000000");
+        assertThat(stored).doesNotContain("1700000000");
+        assertThat(stored).contains("100,001 to 200,000");
         assertThat(stored).contains("Remittance");
     }
 
@@ -550,7 +569,7 @@ class RiskModuleIT {
     void resetPutsTheTenantBackOnTheDefault() throws SQLException {
         UUID tenant = seedTenant();
 
-        matrixService.update(tenant, defaultMatrixWith("SOURCE_OF_FUNDS", "REMITTANCE", 90.0),
+        matrixService.update(tenant, defaultMatrixWith("SOURCE_OF_FUNDS", "REMITTANCE", 5.0),
                 actorId());
         assertThat(matrixService.read(tenant).version()).isEqualTo(2);
 
@@ -559,14 +578,14 @@ class RiskModuleIT {
         assertThat(reset.version()).isEqualTo(3);
         assertThat(reset.factors()).hasSize(6);
 
-        // The remittance answer is worth 50 points again, not 90.
+        // The remittance answer is worth 4 points again, not 5.
         assertThat(reset.factors().stream()
                 .filter(f -> f.code().equals("SOURCE_OF_FUNDS"))
                 .flatMap(f -> f.values().stream())
                 .filter(v -> v.code().equals("REMITTANCE"))
                 .findFirst().orElseThrow()
                 .points())
-                .isEqualTo(50.0);
+                .isEqualTo(4.0);
     }
 
     @Test
@@ -902,15 +921,27 @@ class RiskModuleIT {
     }
 
     /**
-     * The answers of one factor, from the platform's own catalogue, plus the "not
-     * collected" answer every factor must have.
+     * The answers of one factor, plus the "not collected" answer every factor must have.
+     *
+     * <p><strong>THE THREE CUSTOMER-ANSWERED FACTORS GET THE PLATFORM'S DEFAULT
+     * OPTIONS, AND THE THREE DERIVED FACTORS GET THEIR FIXED VOCABULARY.</strong> That is
+     * the split the catalogue now makes: a customer answers the first three from a
+     * dropdown the bank manages, and the platform observes the last three.
      */
     private List<RiskMatrixRequest.ValueRequest> valuesOf(String factorCode) {
         java.util.List<RiskMatrixRequest.ValueRequest> values = new java.util.ArrayList<>();
 
-        for (String code : RiskFactorCatalogue.valueCodes(factorCode)) {
-            values.add(new RiskMatrixRequest.ValueRequest(
-                    code, code, defaultPoints(factorCode, code)));
+        if (RiskFactorCatalogue.isCustomerAnswered(factorCode)) {
+            for (RiskFactorCatalogue.DefaultOption option
+                    : RiskFactorCatalogue.defaultOptions(factorCode)) {
+                values.add(new RiskMatrixRequest.ValueRequest(
+                        option.code(), option.label(), option.points()));
+            }
+        } else {
+            for (String code : RiskFactorCatalogue.fixedValueCodes(factorCode)) {
+                values.add(new RiskMatrixRequest.ValueRequest(
+                        code, code, defaultPoints(factorCode, code)));
+            }
         }
 
         values.add(new RiskMatrixRequest.ValueRequest(
@@ -920,34 +951,10 @@ class RiskModuleIT {
     }
 
     /**
-     * The default points of one answer — the same numbers the default matrix has.
+     * The default points of one DERIVED answer — the same numbers the default matrix has.
      */
     private double defaultPoints(String factorCode, String valueCode) {
         return switch (factorCode) {
-            case "PROFESSION" -> switch (valueCode) {
-                case "SALARIED" -> 10.0;
-                case "BUSINESS" -> 25.0;
-                case "STUDENT" -> 0.0;
-                case "RETIRED" -> 15.0;
-                case "OTHER" -> 20.0;
-                default -> 0.0;
-            };
-            case "INCOME" -> switch (valueCode) {
-                case "BELOW_10K" -> 0.0;
-                case "BETWEEN_10K_50K" -> 10.0;
-                case "BETWEEN_50K_200K" -> 20.0;
-                case "ABOVE_200K" -> 30.0;
-                default -> 0.0;
-            };
-            case "SOURCE_OF_FUNDS" -> switch (valueCode) {
-                case "SALARY" -> 0.0;
-                case "BUSINESS" -> 15.0;
-                case "REMITTANCE" -> 50.0;
-                case "INHERITANCE" -> 25.0;
-                case "SELF_EMPLOYED" -> 10.0;
-                case "OTHER" -> 30.0;
-                default -> 0.0;
-            };
             case "ACCOUNT_TYPE" -> switch (valueCode) {
                 case "SAVINGS" -> 0.0;
                 case "CURRENT" -> 10.0;

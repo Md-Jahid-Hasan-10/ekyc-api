@@ -125,6 +125,12 @@ public final class RiskAnswerExtractor {
     /**
      * The customer's occupation, in the platform's vocabulary.
      *
+     * <p><strong>A DROPDOWN ANSWER IS ALREADY A CODE, AND IT IS TAKEN AS IT STANDS.</strong>
+     * The customer picks from the bank's own list, so what they submit is one of the
+     * bank's option codes. The free-text matching below is the FALLBACK, for the tenants
+     * whose own step configuration still asks the question as a plain text box — and it
+     * only runs when the submitted value does not look like a code.
+     *
      * <p><strong>THE CUSTOMER TYPES THEIR OWN WORDS, AND THE WORDS ARE NOT A CLOSED SET.</strong>
      * The profession question is a plain text field — the customer writes "Business owner",
      * "Business Owner", "Self employed", "Salaried job". So the matching has to be
@@ -145,6 +151,13 @@ public final class RiskAnswerExtractor {
         if (raw == null) {
             return null;
         }
+
+        // A DROPDOWN ANSWER IS A CODE. It is passed through untouched, because the
+        // matrix — not this class — decides whether the tenant has such an option.
+        if (looksLikeCode(raw)) {
+            return raw;
+        }
+
         String normalised = normalise(raw);
         return switch (normalised) {
             case "student", "pupil", "undergraduate", "schoolstudent", "collegeStudent",
@@ -161,6 +174,11 @@ public final class RiskAnswerExtractor {
 
     /**
      * The customer's monthly income, as one of the matrix's bands.
+     *
+     * <p><strong>A DROPDOWN ANSWER IS ALREADY A CODE, AND IT IS TAKEN AS IT STANDS.</strong>
+     * The customer picks a band from the bank's own list, so what they submit is one of
+     * the bank's option codes. The arithmetic below is the FALLBACK, for the tenants whose
+     * own step configuration still asks for a number.
      *
      * <p><strong>THE BANDS ARE THE MATRIX'S, AND THE NUMBERS ARE THE PLATFORM'S.</strong>
      * The bands are a property of the platform's vocabulary, so that a bank's matrix and
@@ -180,14 +198,22 @@ public final class RiskAnswerExtractor {
             return null;
         }
 
+        // A DROPDOWN ANSWER IS A CODE, NOT A NUMBER.
+        if (!income.isNumber()) {
+            String raw = income.asText().trim();
+            if (raw.isEmpty()) {
+                return null;
+            }
+            if (looksLikeCode(raw)) {
+                return raw;
+            }
+        }
+
         double amount;
         if (income.isNumber()) {
             amount = income.asDouble();
         } else {
             String raw = income.asText().trim();
-            if (raw.isEmpty()) {
-                return null;
-            }
             try {
                 amount = Double.parseDouble(raw);
             } catch (NumberFormatException e) {
@@ -210,6 +236,10 @@ public final class RiskAnswerExtractor {
     /**
      * The source of the money, in the platform's vocabulary.
      *
+     * <p><strong>A DROPDOWN ANSWER IS ALREADY A CODE, AND IT IS TAKEN AS IT STANDS.</strong>
+     * The customer picks from the bank's own list, so what they submit is one of the
+     * bank's option codes. The free-text matching below is the FALLBACK.
+     *
      * <p><strong>A SOURCE THE PLATFORM CANNOT PLACE IS "OTHER", NOT "NOT COLLECTED".</strong>
      * The customer answered — they typed something — and the platform does not know which
      * of the bank's categories it falls into. That is exactly what the {@code OTHER}
@@ -224,6 +254,11 @@ public final class RiskAnswerExtractor {
         if (raw == null) {
             return null;
         }
+
+        if (looksLikeCode(raw)) {
+            return raw;
+        }
+
         return switch (normalise(raw)) {
             case "salary", "salaries", "wages", "employment", "employmentsalary" -> "SALARY";
             case "business", "businessincome", "profit", "trading" -> "BUSINESS";
@@ -232,6 +267,51 @@ public final class RiskAnswerExtractor {
             case "selfemployed", "freelance", "contract", "consultancy" -> "SELF_EMPLOYED";
             default -> "OTHER";
         };
+    }
+
+    /**
+     * Whether a submitted value looks like an OPTION CODE rather than a word the customer
+     * typed.
+     *
+     * <p><strong>A CODE IS UPPER CASE, HAS NO SPACES, AND HAS NO DIGITS.</strong> The
+     * platform's own option codes are like {@code SALARIED_PRIVATE} and
+     * {@code BETWEEN_25K_50K}. A customer's own words are like "Business owner" or
+     * "Freelance designer" — they have spaces, they have lower case, and they are words.
+     *
+     * <p><strong>WHY THE DIGITS ARE ALLOWED AFTER A LETTER.</strong> The default income
+     * bands are named after the numbers they cover, so a code may contain them. But a
+     * value that is ONLY digits is a NUMBER the customer typed, not a code — that is the
+     * free-text income, and it goes through the arithmetic instead.
+     *
+     * @param raw the submitted value
+     * @return true when the value is an option code
+     */
+    private boolean looksLikeCode(String raw) {
+        if (raw.isEmpty() || raw.length() > 80) {
+            return false;
+        }
+
+        boolean hasLetter = false;
+
+        for (int i = 0; i < raw.length(); i++) {
+            char c = raw.charAt(i);
+            if (Character.isUpperCase(c)) {
+                hasLetter = true;
+                continue;
+            }
+            if (c == '_' || Character.isDigit(c) || Character.isLowerCase(c)) {
+                // Lower case is allowed only AFTER an upper-case letter has been seen —
+                // otherwise "business" would look like a code.
+                if (Character.isLowerCase(c) && !hasLetter) {
+                    return false;
+                }
+                continue;
+            }
+            // A SPACE, A DASH, A COMMA — anything else is a word the customer wrote.
+            return false;
+        }
+
+        return hasLetter;
     }
 
     /**
@@ -332,6 +412,18 @@ public final class RiskAnswerExtractor {
     /**
      * Puts an answer in, if the matrix would recognise it.
      *
+     * <p><strong>THE TENANT'S OWN OPTIONS ARE ACCEPTED, AND THE MATRIX IS THE
+     * AUTHORITY.</strong> The extractor does not know the tenant's matrix, so it cannot
+     * rule a code out — the matrix can. A bank may add "Freelance Designer" to its
+     * professions, and the extractor must not throw that answer away before the matrix
+     * has had a chance to score it. The calculation looks the answer up in the matrix,
+     * and an answer the matrix does not hold becomes an unanswered factor there.
+     *
+     * <p><strong>THE DERIVED FACTORS KEEP THEIR FIXED VOCABULARY.</strong> The account
+     * type, the branch and the NID status are observed by the platform rather than chosen
+     * by the customer, so their codes are the platform's own and an unknown one is not an
+     * answer at all.
+     *
      * @param answers   the answers so far
      * @param factor    the factor's code
      * @param candidate the candidate answer, or null
@@ -342,9 +434,13 @@ public final class RiskAnswerExtractor {
         if (candidate == null) {
             return;
         }
-        if (!RiskFactorCatalogue.valueCodes(factorFor).contains(candidate)) {
-            return;
+
+        if (!RiskFactorCatalogue.isCustomerAnswered(factorFor)) {
+            if (!RiskFactorCatalogue.fixedValueCodes(factorFor).contains(candidate)) {
+                return;
+            }
         }
+
         answers.put(factor, candidate);
     }
 

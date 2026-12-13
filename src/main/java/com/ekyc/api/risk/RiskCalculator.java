@@ -161,9 +161,33 @@ public final class RiskCalculator {
             String resolvedLabel = unanswered ? "Not collected" : value.label();
             boolean missing = unanswered || value.missing();
 
-            double subtotal = points * weight;
+            // THE FACTOR'S OWN POINTS ARE NORMALISED INTO THE COMMON 0..100 SCALE
+            // BEFORE THEY ARE AVERAGED.
+            //
+            // The score is a weighted AVERAGE of the factors' points, so a factor worth
+            // 0..100 averaged with one worth 0..5 is not a risk score. The three factors
+            // the customer answers are the bank's own dropdowns, and the product ships
+            // them on a 1..5 scale; the three the platform observes have always been on
+            // 0..100. So each factor's points are scaled by 100 / its own scale before
+            // they are averaged, and a factor on the 0..100 scale is unchanged by it.
+            //
+            // A factor on a scale of 100 divides by 100 and multiplies by 100, which is
+            // the arithmetic it did before this normalisation existed — so a score
+            // computed under the old rules and a score computed under the new ones are
+            // the same number.
+            double normalised = points * (100.0 / factor.pointsScale());
+
+            double subtotal = normalised * weight;
             weightedSum += subtotal;
 
+            // THE BREAKDOWN SHOWS THE BANK'S OWN POINTS, NOT THE NORMALISED ONES.
+            //
+            // The reviewer reads "this answer was worth 3 points, and this factor is
+            // worth 30% of the score". If the breakdown showed the normalised 60, the
+            // reviewer would be looking at a number the administrator never typed and
+            // could not find in the console. So the row shows what the bank set, and the
+            // subtotal is the normalised contribution — which is the number that
+            // actually went into the score.
             breakdown.add(new RiskBreakdownRow(
                     factor.code(),
                     factor.label(),

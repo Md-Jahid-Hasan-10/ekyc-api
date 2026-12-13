@@ -60,11 +60,24 @@ public class StepController {
      */
     private final OtpStepSubmissionService otpStepSubmissionService;
 
+    /**
+     * The server's own verdict on the steps that carry a photograph.
+     *
+     * <p><strong>WHY THE VERDICT IS MADE HERE AND NOT IN THE ENGINE.</strong> The engine
+     * records what the caller said. For a step that carries a photograph, what the caller
+     * said is not evidence — the client's own "verified" flag was the whole of the old
+     * check. So the verdict is made here, against the images the platform actually holds,
+     * and the engine records the SERVER's result.
+     */
+    private final StepVerificationService verificationService;
+
     public StepController(StepEngine stepEngine, StepOutcomeParser outcomeParser,
-            OtpStepSubmissionService otpStepSubmissionService) {
+            OtpStepSubmissionService otpStepSubmissionService,
+            StepVerificationService verificationService) {
         this.stepEngine = stepEngine;
         this.outcomeParser = outcomeParser;
         this.otpStepSubmissionService = otpStepSubmissionService;
+        this.verificationService = verificationService;
     }
 
     /**
@@ -101,6 +114,21 @@ public class StepController {
         }
 
         StepEngine.StepOutcome outcome = outcomeParser.parse(request);
+
+        // THE SERVER'S OWN VERDICT, FOR THE STEPS THAT CARRY A PHOTOGRAPH.
+        //
+        // The client's result is not what gets recorded. The platform decides what the
+        // photographs are, and the decision is what is stored — so a client cannot post a
+        // "verified" flag and have it believed. A step with no photograph passes through
+        // untouched, and `decide` returns null for it.
+        String decided = verificationService.decide(caller.clientId(), caller.sessionId(), type,
+                outcome.resultJson());
+
+        if (decided != null) {
+            outcome = new StepEngine.StepOutcome(outcome.status(), decided,
+                    outcome.providerName(), outcome.modelVersion(),
+                    outcome.reasonCode(), outcome.reasonDetail());
+        }
 
         StepEngine.StepAttempt attempt = stepEngine.attempt(
                 caller.clientId(), caller.sessionId(), type, outcome);

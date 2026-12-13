@@ -147,6 +147,25 @@ ekyc:
   otp:
     fixed-enabled: false
 
+  # ---------------------------------------------------------------------------
+  # THE PHOTOGRAPHIC BYPASSES — FALSE HERE, AND ONLY HERE.
+  #
+  # A bypass accepts the identity card photographs and the selfie WITHOUT a
+  # check. It is a development convenience: the sandbox turns it on so a
+  # developer with no webcam can still walk the journey.
+  #
+  # In production it is FALSE, AND IT IS STATED AS FALSE RATHER THAN LEFT OUT.
+  # A value that is only false by default is one environment variable away from
+  # being true, and the variable that sets it would be added to a deployment
+  # checklist that nobody reads.
+  # ---------------------------------------------------------------------------
+  document:
+    verification:
+      bypass-enabled: false
+  face:
+    verification:
+      bypass-enabled: false
+
   # Restrictive CORS. The origins are the bank's dashboard and the customer flow, and nothing
   # else. "*" is a sandbox value and must never reach production.
   cors:

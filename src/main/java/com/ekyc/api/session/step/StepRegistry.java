@@ -35,11 +35,12 @@ import org.springframework.stereotype.Component;
  *   1  PHONE_OTP
  *   2  BRANCH_DETAILS
  *   3  NID_VERIFICATION
- *   4  CUSTOMER_INFORMATION     requires NID_VERIFICATION
- *   5  ACCOUNT_TYPE             requires CUSTOMER_INFORMATION
- *   6  ACCOUNT_INFORMATION      requires ACCOUNT_TYPE
- *   7  NOMINEE_INFORMATION      requires ACCOUNT_INFORMATION
- *   8  SERVICE_ENROLLMENT       requires NOMINEE_INFORMATION
+ *   4  FACE_VERIFICATION        requires NID_VERIFICATION
+ *   5  CUSTOMER_INFORMATION     requires NID_VERIFICATION
+ *   6  ACCOUNT_TYPE             requires CUSTOMER_INFORMATION
+ *   7  ACCOUNT_INFORMATION      requires ACCOUNT_TYPE
+ *   8  NOMINEE_INFORMATION      requires ACCOUNT_INFORMATION
+ *   9  SERVICE_ENROLLMENT       requires NOMINEE_INFORMATION
  * </pre>
  *
  * <p><strong>THE CHAIN IS WHY THE RESUME LANDS IN THE RIGHT PLACE.</strong> The resume
@@ -223,6 +224,20 @@ public class StepRegistry {
                 // the wrong angle tries again, and that is not an exception.
                 new StepDefinition(StepType.NID_VERIFICATION, List.of(StepType.PHONE_OTP),
                         true, 3, true, false, "nidImage", "nidResult"),
+
+                // FACE_VERIFICATION — requires the identity card.
+                //
+                // The selfie is a comparison against the card, so the card has to have
+                // been photographed first. It requires NID_VERIFICATION rather than the
+                // phone: a tenant that switches the identity card OFF is a tenant with
+                // nothing to compare a selfie against, and the prerequisite is what stops
+                // that combination from being asked for.
+                //
+                // Retryable, like the card: a customer who took a blurry selfie takes
+                // another one, and that is not an exception.
+                new StepDefinition(StepType.FACE_VERIFICATION,
+                        List.of(StepType.NID_VERIFICATION),
+                        true, 3, true, false, "selfie", "faceResult"),
 
                 // PROOF_OF_ADDRESS — a stub in V1.
                 new StepDefinition(StepType.PROOF_OF_ADDRESS, List.of(),

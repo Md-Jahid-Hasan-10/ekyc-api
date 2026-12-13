@@ -507,7 +507,7 @@ class ReviewRecordControllerIT {
                         "branchCode", "completedSteps", "failedAtStep", "phoneMasked",
                         "customerEmailMasked", "questionnaireAnswers", "nidResult",
                         "customerInformation", "accountType", "accountInformation",
-                        "nomineeInformation", "serviceEnrollment",
+                        "nomineeInformation", "serviceEnrollment", "faceResult",
                         "decision", "trail", "submittedAt", "decidedAt");
 
         assertThat(data.get("recordId").asText()).isEqualTo(sessionId.toString());

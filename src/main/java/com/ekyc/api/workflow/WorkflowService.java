@@ -78,6 +78,7 @@ public class WorkflowService {
      * @param accountInformation   the account's money side, as JSON, or null
      * @param nomineeInformation   the nominations, as JSON, or null
      * @param serviceEnrollment    the service choices, as JSON, or null
+     * @param faceResult           the selfie step's result, as JSON, or null
      */
     public record Submission(
             String customerReference,
@@ -92,7 +93,8 @@ public class WorkflowService {
             String accountType,
             String accountInformation,
             String nomineeInformation,
-            String serviceEnrollment) {
+            String serviceEnrollment,
+            String faceResult) {
 
         /**
          * A submission with no step facts beyond the branch.
@@ -110,7 +112,7 @@ public class WorkflowService {
                 RiskGrade riskGrade,
                 String branchCode) {
             this(customerReference, completedSteps, reviewModel, riskScore, riskGrade,
-                    branchCode, null, null, null, null, null, null, null);
+                    branchCode, null, null, null, null, null, null, null, null);
         }
 
         /**
@@ -131,7 +133,8 @@ public class WorkflowService {
                 String questionnaireAnswers,
                 String nidResult) {
             this(customerReference, completedSteps, reviewModel, riskScore, riskGrade,
-                    branchCode, questionnaireAnswers, nidResult, null, null, null, null, null);
+                    branchCode, questionnaireAnswers, nidResult, null, null, null, null, null,
+                    null);
         }
     }
 
@@ -198,6 +201,7 @@ public class WorkflowService {
                     submission.accountInformation(),
                     submission.nomineeInformation(),
                     submission.serviceEnrollment(),
+                    submission.faceResult(),
                     now);
 
             if (applicationId.isEmpty()) {

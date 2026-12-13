@@ -4,7 +4,7 @@ import java.util.List;
 import java.util.Optional;
 
 /**
- * The eight KYC steps a tenant may ask its customers for, in the order they run.
+ * The nine KYC steps a tenant may ask its customers for, in the order they run.
  *
  * <p><strong>THE ORDER IS FIXED, AND IT IS FIXED HERE.</strong> The tenant chooses WHICH
  * steps run; the platform decides the order they run in. So the order is a property of the
@@ -12,10 +12,10 @@ import java.util.Optional;
  * that switches off {@code NID_VERIFICATION} does not move {@code CUSTOMER_INFORMATION} up
  * into its place; the customer goes straight from the branch to their particulars.
  *
- * <p><strong>AND THE SET IS CLOSED.</strong> These eight are the steps the tenant console
+ * <p><strong>AND THE SET IS CLOSED.</strong> These nine are the steps the tenant console
  * offers. The platform has other step types — the camera steps, the optional modules — and
  * a tenant configures those through its own configuration version, which carries their
- * content and their per-step configuration. This setting is about the eight steps of the
+ * content and their per-step configuration. This setting is about the nine steps of the
  * account-opening journey, and a step type outside them cannot be expressed here.
  *
  * <p><strong>WHY THIS IS AN ENUM AND NOT A LIST READ FROM THE DATABASE.</strong> The
@@ -41,20 +41,23 @@ public enum KycStepSetting {
     /** The customer photographs their national identity document. */
     NID_VERIFICATION(2, false),
 
+    /** The customer takes a selfie, and it is compared with the face on their card. */
+    FACE_VERIFICATION(3, false),
+
     /** The customer's own particulars — name, parents, date of birth, address. */
-    CUSTOMER_INFORMATION(3, false),
+    CUSTOMER_INFORMATION(4, false),
 
     /** Which kind of account the customer is opening. */
-    ACCOUNT_TYPE(4, false),
+    ACCOUNT_TYPE(5, false),
 
     /** The money side of the account — currency, opening deposit, operation, statements. */
-    ACCOUNT_INFORMATION(5, false),
+    ACCOUNT_INFORMATION(6, false),
 
     /** The people the customer nominates to inherit the balance. */
-    NOMINEE_INFORMATION(6, false),
+    NOMINEE_INFORMATION(7, false),
 
     /** The services the customer wants on the account, and their acceptance of the terms. */
-    SERVICE_ENROLLMENT(7, false);
+    SERVICE_ENROLLMENT(8, false);
 
     private final int position;
 
@@ -86,7 +89,7 @@ public enum KycStepSetting {
     /**
      * Every step, in the fixed order.
      *
-     * @return the eight steps
+     * @return the nine steps
      */
     public static List<KycStepSetting> ordered() {
         return List.of(values());

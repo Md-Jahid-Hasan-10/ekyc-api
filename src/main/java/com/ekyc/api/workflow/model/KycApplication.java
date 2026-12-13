@@ -87,6 +87,7 @@ public record KycApplication(
         String accountInformation,
         String nomineeInformation,
         String serviceEnrollment,
+        String faceResult,
         Instant submittedAt,
         Instant createdAt,
         Instant updatedAt,

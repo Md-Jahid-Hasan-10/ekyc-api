@@ -16,12 +16,20 @@ import java.util.List;
  * answers, because the calculation must treat it as one more answer rather than as a
  * special case, and because the breakdown the reviewer reads has to say "Not collected" in
  * the same column as everything else.
+ *
+ * <p><strong>AND EVERY FACTOR SAYS WHICH SCALE ITS ANSWERS ARE ON.</strong> The three
+ * factors the customer answers are dropdowns the bank owns, and the product ships them on
+ * a 1..5 scale; the three the platform observes have always been on 0..100. The
+ * calculation is a weighted AVERAGE, so a factor's points only mean something next to
+ * another factor's if the two are on the same scale — and {@code pointsScale} is how the
+ * factor says which of the two it is on.
  */
 public record RiskFactorDefinition(
         String code,
         String label,
         double weight,
         double missingPoints,
+        double pointsScale,
         List<RiskFactorValue> values) {
 
     /**
@@ -40,6 +48,33 @@ public record RiskFactorDefinition(
      */
     public RiskFactorDefinition {
         values = values == null ? List.of() : List.copyOf(values);
+        if (pointsScale <= 0) {
+            throw new IllegalArgumentException(
+                    "a risk factor's points scale must be a positive number, and " + code
+                            + " was given " + pointsScale);
+        }
+    }
+
+    /**
+     * Creates a factor whose answers are on the platform's own 0..100 scale.
+     *
+     * <p><strong>THE SHORTER FORM IS FOR THE FACTORS THAT HAVE ALWAYS BEEN ON 0..100.</strong>
+     * The derived factors — account type, branch, NID status — were on that scale before
+     * the customer-answered factors existed, and their scores must not move.
+     *
+     * @param code          the factor's code
+     * @param label         the factor's label
+     * @param weight        the factor's weight, 0..1
+     * @param missingPoints the points an unanswered factor is worth
+     * @param values        the answers this factor accepts
+     */
+    public RiskFactorDefinition(
+            String code,
+            String label,
+            double weight,
+            double missingPoints,
+            List<RiskFactorValue> values) {
+        this(code, label, weight, missingPoints, 100.0, values);
     }
 
     /**

@@ -42,7 +42,7 @@ public class RecordRepository {
             completed_steps, phone_masked, customer_email_masked,
             questionnaire_answers, nid_result,
             customer_information, account_type, account_information,
-            nominee_information, service_enrollment,
+            nominee_information, service_enrollment, face_result,
             created_at, updated_at, submitted_at
             """;
 
@@ -120,6 +120,7 @@ public class RecordRepository {
                 resultSet.getString("account_information"),
                 resultSet.getString("nominee_information"),
                 resultSet.getString("service_enrollment"),
+                resultSet.getString("face_result"),
                 submittedAt == null ? null : submittedAt.toInstant(),
                 createdAt == null ? null : createdAt.toInstant(),
                 updatedAt == null ? null : updatedAt.toInstant());

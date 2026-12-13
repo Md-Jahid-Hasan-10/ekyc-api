@@ -12,12 +12,20 @@ package com.ekyc.api.risk;
  * case, and it must say so in the breakdown rather than quietly dropping the factor. So
  * there is an answer that means "not collected", and it carries the tenant's configured
  * points for an unanswered question.
+ *
+ * <p><strong>AND AN ANSWER HAS A PLACE IN THE LIST AND A STATE.</strong> The
+ * {@code position} is where the bank's administrator put the answer — the order the
+ * customer's dropdown shows, and the order the console shows. The {@code active} flag says
+ * whether the answer is still offered: an answer that has been used by an application is
+ * never deleted, because a case scored under it must still say what it was scored under.
  */
 public record RiskFactorValue(
         String code,
         String label,
         double points,
-        boolean missing) {
+        boolean missing,
+        int position,
+        boolean active) {
 
     /**
      * Creates an answer.
@@ -39,5 +47,22 @@ public record RiskFactorValue(
                     "a risk factor value is worth between 0 and 100 points, and "
                             + code + " is worth " + points);
         }
+    }
+
+    /**
+     * Creates an answer that is offered, and sits at the end of its factor's list.
+     *
+     * <p><strong>THE SHORTER FORM IS FOR THE CALCULATION'S OWN TESTS.</strong> The
+     * calculation does not care about an answer's place in a list or whether it is still
+     * offered — it looks the answer up by code and reads its points. So a test that
+     * exercises the arithmetic does not have to invent a position for every answer.
+     *
+     * @param code    the answer's code
+     * @param label   the answer's label
+     * @param points  what the answer is worth, 0..100
+     * @param missing whether this answer means "not collected"
+     */
+    public RiskFactorValue(String code, String label, double points, boolean missing) {
+        this(code, label, points, missing, 0, true);
     }
 }

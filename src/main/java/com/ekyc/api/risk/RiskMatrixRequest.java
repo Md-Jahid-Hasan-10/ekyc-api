@@ -3,6 +3,7 @@ package com.ekyc.api.risk;
 import jakarta.validation.Valid;
 import jakarta.validation.constraints.DecimalMax;
 import jakarta.validation.constraints.DecimalMin;
+import jakarta.validation.constraints.Min;
 import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.NotEmpty;
 import jakarta.validation.constraints.NotNull;
@@ -87,9 +88,18 @@ public record RiskMatrixRequest(
     /**
      * ONE ANSWER — what a customer can say, and what it is worth.
      *
-     * @param code   the answer's code
-     * @param label  the answer's label
-     * @param points what the answer is worth, 0..100
+     * <p><strong>THE POSITION AND THE ACTIVE FLAG ARE OPTIONAL IN THE BODY, AND BOTH
+     * HAVE A MEANINGFUL DEFAULT.</strong> A console that has not been touched yet sends no
+     * position, and the service numbers the answers in the order it received them — which
+     * is the order the console was showing. A console that sends no active flag is
+     * describing answers that are still offered, because that is what an answer is until
+     * somebody deactivates it.
+     *
+     * @param code     the answer's code
+     * @param label    the answer's label
+     * @param points   what the answer is worth, 0..100
+     * @param position where the answer sits in the list; null means "the order I sent"
+     * @param active   whether the answer is still offered; null means yes
      */
     public record ValueRequest(
             @NotBlank(message = "An answer must have a code.")
@@ -101,7 +111,12 @@ public record RiskMatrixRequest(
             @NotNull(message = "An answer must have a value.")
             @DecimalMin(value = "0.0", message = "Points cannot be below 0.")
             @DecimalMax(value = "100.0", message = "Points cannot be above 100.")
-            Double points) {
+            Double points,
+
+            @Min(value = 0, message = "An answer's position cannot be below 0.")
+            Integer position,
+
+            Boolean active) {
 
         /**
          * The points, as a primitive.
@@ -110,6 +125,30 @@ public record RiskMatrixRequest(
          */
         public double pointsAsDouble() {
             return points == null ? 0.0 : points;
+        }
+
+        /**
+         * Whether the answer is still offered.
+         *
+         * @return true unless the body said otherwise
+         */
+        public boolean activeOrDefault() {
+            return active == null || active;
+        }
+
+        /**
+         * Creates an answer that is offered, and sits at the end of its factor's list.
+         *
+         * <p><strong>THE SHORTER FORM IS FOR A CONSOLE THAT HAS NOT BEEN TOUCHED YET.</strong>
+         * A body that names only the code, the label and the points is a complete
+         * description of an answer: it is offered, and it is at the end of the list.
+         *
+         * @param code   the answer's code
+         * @param label  the answer's label
+         * @param points what the answer is worth, 0..100
+         */
+        public ValueRequest(String code, String label, Double points) {
+            this(code, label, points, null, null);
         }
     }
 
