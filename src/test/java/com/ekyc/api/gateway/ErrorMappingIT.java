@@ -3,14 +3,19 @@ package com.ekyc.api.gateway;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import com.ekyc.api.common.IntegrationTestSecrets;
+import com.ekyc.api.client.ClientExceptionHandler;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.PreparedStatement;
 import java.sql.SQLException;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.stream.Stream;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.extension.ExtendWith;
@@ -202,6 +207,99 @@ class ErrorMappingIT {
                 : AnnotatedElementUtils.findMergedAnnotation(bean.getClass(), Order.class).value();
 
         return declared == null ? Ordered.LOWEST_PRECEDENCE : declared;
+    }
+
+    /**
+     * THE SCOPE LIST NAMES EVERY CONTROLLER THAT THROWS ONE OF THE CLIENT EXCEPTIONS.
+     *
+     * <p><strong>WHY THIS TEST EXISTS, GIVEN THAT THE HTTP TESTS ABOVE ALREADY COVER
+     * THE BEHAVIOUR.</strong> The HTTP tests prove the <em>behaviour</em> — a missing
+     * record is a 404, not a 500. They do not prove the <em>cause</em>, and one of them
+     * cannot.
+     *
+     * <p><strong>THE GAP THIS TEST SEES, MEASURED ON THE RUNNING SERVICE.</strong> The
+     * branch controller throws {@code ClientExceptions.NotFound} and
+     * {@code ClientExceptions.Unprocessable} by name — it had done so all along, and the
+     * client advice had handlers for both. But the advice's {@code assignableTypes} list
+     * did not name {@link com.ekyc.api.client.BranchController}, and
+     * {@code assignableTypes} is not a filter: it is the advice's <strong>applicability</strong>.
+     * A controller that is not named there gets <strong>no advice at all</strong>, so its
+     * designed refusal fell through to the global catch-all:
+     *
+     * <pre>
+     *   POST /dashboard/v1/client/branches/RB4/close   (a branch that does not exist)
+     *       -&gt;  HTTP 500  request.failed   (designed: 404 client.not_found)
+     * </pre>
+     *
+     * <p><strong>WHY A BEHAVIOUR TEST ALONE COULD NOT CATCH THE REGRESSION.</strong> The
+     * exception was correct and the handler was correct. What was wrong was a list of
+     * class names — and a list can lose an entry with nothing else changing. So this test
+     * asserts the <em>invariant</em>: every controller that throws a client exception is
+     * named in the advice that handles it. That way the next controller added to the
+     * module cannot be forgotten, and the check does not depend on somebody remembering
+     * to write a behavioural test for every route.
+     *
+     * <p><strong>AND IT WORKS BY SEARCHING THE SOURCE, NOT BY A HARD-CODED LIST.</strong> A
+     * hard-coded list of controllers would be the same list, spelled in a second place,
+     * with the same forgetting problem — so this test finds the controllers itself and
+     * fails with the NAME of the one that is missing.
+     */
+    @Test
+    @DisplayName("every controller that throws a client exception is in the advice's scope list")
+    void everyControllerThatThrowsAClientExceptionIsInTheScopeList() throws Exception {
+        Path sourceRoot = Path.of("src/main/java/com/ekyc/api/client");
+        assertThat(Files.isDirectory(sourceRoot))
+                .as("the source root must be reachable for this check to mean anything")
+                .isTrue();
+
+        List<String> throwingControllers = new ArrayList<>();
+        try (Stream<Path> files = Files.list(sourceRoot)) {
+            for (Path file : files.filter(p -> p.getFileName().toString().endsWith("Controller.java"))
+                    .toList()) {
+                String source = Files.readString(file);
+                if (!source.contains("ClientExceptions.")) {
+                    continue;
+                }
+                String controllerName = file.getFileName().toString()
+                        .replace(".java", "");
+                // The advice names the class, so the file name is the class name.
+                if (!scopeListNames(controllerName)) {
+                    throwingControllers.add(controllerName);
+                }
+            }
+        }
+
+        assertThat(throwingControllers)
+                .as("a controller that throws a client exception but is NOT in the advice's "
+                        + "assignableTypes list gets NO advice at all, so its designed "
+                        + "refusal falls through to the global catch-all and answers "
+                        + "500 internal.error instead of the 404 or 422 it was designed to be")
+                .isEmpty();
+    }
+
+    /**
+     * Whether the client advice's scope list names this controller.
+     *
+     * <p><strong>WHY IT IS READ FROM THE ANNOTATION AND NOT FROM THE SOURCE TEXT.</strong>
+     * The list lives in the annotation, and the annotation is what the container reads.
+     * A grep for the class name in the file would also match a mention in a comment or
+     * in a javadoc {@code {@link}} — and a javadoc mention is not applicability. Reading
+     * the annotation through Spring's own {@code AnnotatedElementUtils} makes the check
+     * agree with the container by construction.
+     */
+    private boolean scopeListNames(String controllerName) {
+        RestControllerAdvice advice =
+                AnnotatedElementUtils.findMergedAnnotation(ClientExceptionHandler.class,
+                        RestControllerAdvice.class);
+
+        assertThat(advice)
+                .as("the client advice must carry a scope list to be checked against")
+                .isNotNull();
+
+        Class<?>[] types = advice.assignableTypes();
+
+        return Arrays.stream(types)
+                .anyMatch(type -> type.getSimpleName().equals(controllerName));
     }
 
     @BeforeEach

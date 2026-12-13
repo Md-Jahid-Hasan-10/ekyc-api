@@ -92,9 +92,18 @@ import org.springframework.web.bind.annotation.RestControllerAdvice;
  * refuses a caller who is not a MAKER or a CHECKER. A tenant administrator who asked for
  * a case's risk would be told "only a reviewer may read a case's risk" — a rule, and a
  * 403 — rather than {@code 500 internal.error}, which says the platform is broken.
+ *
+ * <p><strong>AND SO IS THE BRANCH CONTROLLER.</strong> It refuses a close or a re-open of
+ * a branch that does not exist by name ({@code client.not_found}), and it refuses a write
+ * that breaks a branch rule by name ({@code client.branch_*} — a branch code that is
+ * already taken, a branch that still has staff assigned to it). Those are rules and
+ * missing resources, not platform faults: a tenant administrator who closed a branch
+ * twice was told the platform had an internal error, and the console could not tell a
+ * rule from a fault.
  */
 @RestControllerAdvice(assignableTypes = {ClientController.class, PlatformClientController.class,
-        KycStepsController.class, com.ekyc.api.risk.RiskMatrixController.class,
+        KycStepsController.class, BranchController.class,
+        com.ekyc.api.risk.RiskMatrixController.class,
         com.ekyc.api.risk.RiskScoreController.class})
 @Order(Ordered.HIGHEST_PRECEDENCE + 100)
 public class ClientExceptionHandler {

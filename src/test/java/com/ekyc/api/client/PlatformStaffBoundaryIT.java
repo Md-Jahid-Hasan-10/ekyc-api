@@ -146,12 +146,48 @@ class PlatformStaffBoundaryIT {
 
             clearInvitations(connection);
 
+            // THE BANK'S BRANCH. A maker cannot be hired without one, because a queue
+            // with no branch can never be routed to — so the fixture grows the branch the
+            // invitation names. Without it this file's invitation test asserts a 200 for a
+            // request the platform correctly refuses with 422 client.branch_required.
+            insertBranch(connection, BANK, "MAIN", "ACTIVE");
+
             // THE PLATFORM ADMINISTRATOR, at their own anchor tenant.
             insertUser(connection, PLATFORM_TENANT, PLATFORM_ADMIN, "PLATFORM_ADMIN");
 
             // THE BANK'S OWN PEOPLE, at the bank.
             insertUser(connection, BANK, TENANT_ADMIN, "TENANT_ADMIN");
             insertUser(connection, BANK, MAKER, "MAKER");
+        }
+    }
+
+    /**
+     * A branch of the tenant, open.
+     *
+     * <p><strong>THE OWNER, WITH THE TENANT STATED.</strong> {@code client.tenant_branches}
+     * has FORCE ROW LEVEL SECURITY, so the owner cannot insert either without naming the
+     * tenant it is writing.
+     *
+     * @param connection the connection
+     * @param clientId   the tenant the branch belongs to
+     * @param code       the bank's own identifier for the branch
+     * @param status     ACTIVE or INACTIVE
+     * @throws SQLException if the insert fails
+     */
+    private void insertBranch(Connection connection, UUID clientId, String code, String status)
+            throws SQLException {
+        try (PreparedStatement statement = connection.prepareStatement(
+                """
+                INSERT INTO client.tenant_branches (client_id, code, name, name_en, status)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT (client_id, code) DO UPDATE SET status = EXCLUDED.status
+                """)) {
+            statement.setObject(1, clientId);
+            statement.setString(2, code);
+            statement.setString(3, "Branch " + code);
+            statement.setString(4, "Branch " + code);
+            statement.setString(5, status);
+            statement.executeUpdate();
         }
     }
 
@@ -369,8 +405,13 @@ class PlatformStaffBoundaryIT {
     void aTenantAdministratorMayStillInviteTheirOwnBanksStaff() throws Exception {
         String token = loginAs(TENANT_ADMIN, BANK);
 
+        // THE BRANCH IS NAMED, BECAUSE A MAKER MUST BE HIRED AT ONE. The rule — a maker
+        // or a checker with no branch is refused with 422 client.branch_required, because
+        // a queue with no branch can never be routed to — is the rule this file's subject
+        // is about, so the fixture obeys it rather than working around it.
         ResponseEntity<String> response = post("/dashboard/v1/client/staff/invitations",
-                "{\"email\":\"" + INVITED + "\",\"role\":\"MAKER\"}", token);
+                "{\"email\":\"" + INVITED + "\",\"role\":\"MAKER\",\"branchCode\":\"MAIN\"}",
+                token);
 
         assertThat(response.getStatusCode()).isEqualTo(HttpStatus.OK);
         assertThat(invitationCount(BANK, INVITED))
