@@ -215,6 +215,17 @@ class ReviewControllerIT {
     private static final UUID OTHER_TENANT =
             UUID.fromString("22222222-2222-2222-2222-222222222222");
 
+    /**
+     * The branch the fixture's reviewers work at, and the branch its cases are raised
+     * at.
+     *
+     * <p><strong>THE TWO MUST MATCH, OR EVERY TEST HERE IS MEASURING AN EMPTY QUEUE.</strong>
+     * Under strict isolation a reviewer sees only their own branch — so a case raised at
+     * no branch is invisible to a reviewer at BRANCH-001, and the 404s would look like
+     * refusals rather than like an empty fixture.
+     */
+    private static final String FIXTURE_BRANCH = "BRANCH-001";
+
     // -------------------------------------------------------------------------
     //  THE FIXTURE
     // -------------------------------------------------------------------------
@@ -241,8 +252,8 @@ class ReviewControllerIT {
             // checker role, and it is that person.
             insertUser(connection, TENANT, "checker2@bank.test", "CHECKER", false);
 
-            // A TENANT ADMIN — holds no maker or checker role, but the transition table
-            // lets an admin act in either queue.
+            // A TENANT ADMIN — may see every branch, and may decide NOTHING. The
+            // platform's rule is that administration is not review.
             insertUser(connection, TENANT, "admin@bank.test", "TENANT_ADMIN", false);
 
             // A USER WITH NO ROLE ROW AT ALL.
@@ -253,6 +264,62 @@ class ReviewControllerIT {
 
             // A REVIEWER AT ANOTHER TENANT — the cross-tenant case.
             insertUser(connection, OTHER_TENANT, "checker@bank.test", "CHECKER", false);
+
+            // THE REVIEWERS WHOSE BRANCH REACH IS UNDER TEST.
+            //
+            // A maker at BRANCH-001, a maker at BRANCH-002, a maker with NO assignment
+            // at all, and a checker at BRANCH-002. The cases they act on are raised at
+            // BRANCH-001, so the BRANCH-002 pair is the cross-branch case.
+            insertUser(connection, TENANT, "maker1@bank.test", "MAKER", false);
+            insertUser(connection, TENANT, "makerAtTwo@bank.test", "MAKER", false);
+            insertUser(connection, TENANT, "maker0@bank.test", "MAKER", false);
+            insertUser(connection, TENANT, "checker2branch@bank.test", "CHECKER", false);
+
+            assignBranch(connection, TENANT, "maker1@bank.test", "BRANCH-001");
+            assignBranch(connection, TENANT, "checker@bank.test", "BRANCH-001");
+            assignBranch(connection, TENANT, "checker2@bank.test", "BRANCH-001");
+            assignBranch(connection, TENANT, "makerAtTwo@bank.test", "BRANCH-002");
+            assignBranch(connection, TENANT, "checker2branch@bank.test", "BRANCH-002");
+            // "maker0@bank.test" is DELIBERATELY NOT ASSIGNED.
+
+            // THE FIXTURE'S ORIGINAL REVIEWERS WORK AT THE FIXTURE'S BRANCH.
+            //
+            // Their cases are raised at FIXTURE_BRANCH, so their reach has to include it —
+            // otherwise every test in this file would be measuring a 404 from an empty
+            // queue rather than the rule it names.
+            assignBranch(connection, TENANT, "maker@bank.test", FIXTURE_BRANCH);
+            assignBranch(connection, TENANT, "maker2@bank.test", FIXTURE_BRANCH);
+        }
+    }
+
+    /**
+     * Assigns a staff member to a branch.
+     *
+     * <p><strong>THE ASSIGNMENT IS WRITTEN AS THE OWNER, NOT THROUGH THE API.</strong> The
+     * fixture must not use the mechanism the assertion tests — the assignment path is
+     * Task 3's, and this file is about what the platform does with the assignment
+     * afterwards. A failure here is a failure of the ISOLATION, not of the assignment
+     * machinery.
+     *
+     * @param connection the owner connection
+     * @param clientId   the tenant
+     * @param email      the staff member
+     * @param branchCode the branch they work at
+     */
+    private void assignBranch(Connection connection, UUID clientId, String email,
+            String branchCode) throws SQLException {
+        try (PreparedStatement statement = connection.prepareStatement(
+                """
+                INSERT INTO auth.user_branches (client_id, user_id, branch_code)
+                VALUES (?, (SELECT id FROM auth.users WHERE client_id = ? AND email = ?), ?)
+                ON CONFLICT (user_id, client_id) DO UPDATE
+                    SET branch_code = EXCLUDED.branch_code
+                """)) {
+            statement.setObject(1, clientId);
+            statement.setObject(2, clientId);
+            statement.setString(3, email);
+            statement.setString(4, branchCode);
+            statement.executeUpdate();
         }
     }
 
@@ -346,19 +413,51 @@ class ReviewControllerIT {
 
     /**
      * A case awaiting the maker queue.
+     *
+     * <p><strong>AT THE FIXTURE'S BRANCH.</strong> Under strict isolation a reviewer sees
+     * only their own branch, so the fixture's cases and the fixture's reviewers have to
+     * be at the same branch — otherwise every test here would be measuring an empty
+     * queue and the 404s would look like refusals.
      */
     private UUID caseInMakerQueue(UUID clientId) {
+        return caseInMakerQueue(clientId, FIXTURE_BRANCH);
+    }
+
+    /**
+     * A case awaiting the maker queue, raised at a branch.
+     *
+     * <p><strong>THE BRANCH IS CARRIED ON THE SUBMISSION.</strong> The branch lives on
+     * {@code workflow.kyc_applications.branch_code}, and it is written from the customer's
+     * branch choice — so a case that is to be "at BRANCH-001" must be submitted with that
+     * branch, and a case submitted without one is the admin-only unbranched case.
+     *
+     * @param clientId   the tenant
+     * @param branchCode the branch, or null
+     * @return the application id
+     */
+    private UUID caseInMakerQueue(UUID clientId, String branchCode) {
         return workflowService.submit(clientId, UUID.randomUUID(),
                 new WorkflowService.Submission("CUST-IT", List.of("PHONE_OTP"),
                         com.ekyc.contracts.domain.ReviewModel.MAKER_CHECKER_BANK,
-                        null, null, null)).application().id();
+                        null, null, branchCode)).application().id();
     }
 
     /**
      * A case awaiting the checker queue — the maker has approved.
      */
     private UUID caseInCheckerQueue(UUID clientId) {
-        UUID applicationId = caseInMakerQueue(clientId);
+        return caseInCheckerQueue(clientId, FIXTURE_BRANCH);
+    }
+
+    /**
+     * A case awaiting the checker queue, raised at a branch.
+     *
+     * @param clientId   the tenant
+     * @param branchCode the branch, or null
+     * @return the application id
+     */
+    private UUID caseInCheckerQueue(UUID clientId, String branchCode) {
+        UUID applicationId = caseInMakerQueue(clientId, branchCode);
 
         reviewService.review(clientId, applicationId, UUID.randomUUID(),
                 new ReviewService.ReviewRequest(KycApplication.ReviewerRole.MAKER,
@@ -780,8 +879,8 @@ class ReviewControllerIT {
     }
 
     @Test
-    @DisplayName("a TENANT ADMIN may act in EITHER queue — the carve-out is deliberate")
-    void aTenantAdminMayActInEitherQueue() throws Exception {
+    @DisplayName("a TENANT ADMIN may NOT act in either queue — administration is not review")
+    void aTenantAdminMayNotActInEitherQueue() throws Exception {
         UUID inMakerQueue = caseInMakerQueue(TENANT);
 
         ResponseEntity<String> inMaker = post(
@@ -789,10 +888,16 @@ class ReviewControllerIT {
                 decisionBody("APPROVE", null, null), tokenFor(TENANT, "admin@bank.test"));
 
         assertThat(inMaker.getStatusCode())
-                .as("an admin may act on behalf of a deactivated reviewer (PRD §9.2 rule 9), "
-                        + "so the admin works the maker queue too. The body was: %s",
-                        inMaker.getBody())
-                .isEqualTo(HttpStatus.OK);
+                .as("an administrator may CREATE branches, CREATE staff, ASSIGN branches and "
+                        + "VIEW every request — and may not accept, reject, approve, or "
+                        + "change a request's status, 'including through direct API calls'. "
+                        + "The body was: %s", inMaker.getBody())
+                .isEqualTo(HttpStatus.FORBIDDEN);
+
+        assertThat(reviewRoles(inMakerQueue))
+                .as("the refused act must leave NO review row — an administrator who cannot "
+                        + "decide must not leave a decision behind either")
+                .isEmpty();
 
         UUID inCheckerQueue = caseInCheckerQueue(TENANT);
 
@@ -801,9 +906,13 @@ class ReviewControllerIT {
                 decisionBody("APPROVE", null, null), tokenFor(TENANT, "admin@bank.test"));
 
         assertThat(inChecker.getStatusCode())
-                .as("and the admin works the checker queue. The body was: %s",
+                .as("and the checker queue is refused too. The body was: %s",
                         inChecker.getBody())
-                .isEqualTo(HttpStatus.OK);
+                .isEqualTo(HttpStatus.FORBIDDEN);
+
+        assertThat(verdictCount(inCheckerQueue))
+                .as("an administrator's refused approval must write NO verdict")
+                .isZero();
     }
 
     @Test
@@ -1050,8 +1159,8 @@ class ReviewControllerIT {
     // -------------------------------------------------------------------------
 
     @Test
-    @DisplayName("CONTROL: a TENANT ADMIN may decide — the table lets an admin act in either queue")
-    void aTenantAdminMayDecide() throws Exception {
+    @DisplayName("CONTROL: a TENANT ADMIN is refused for the ROLE, and says so")
+    void aTenantAdminIsRefusedForTheRole() throws Exception {
         UUID applicationId = caseInMakerQueue(TENANT);
         String token = tokenFor(TENANT, "admin@bank.test");
 
@@ -1063,15 +1172,25 @@ class ReviewControllerIT {
         //
         // T13 proves the route refuses a user with no role. This proves the refusal is
         // about the ROLE and not about something else — because the admin holds a role
-        // that is neither MAKER nor CHECKER, and must still be allowed.
+        // that is neither MAKER nor CHECKER, and is refused for exactly that.
         //
-        // The break to run: allow only MAKER and CHECKER in the standing check. THIS
-        // test must go RED while T13 stays GREEN.
+        // AND THE MESSAGE MUST NAME THE ROLE, NOT A BRANCH. An administrator may see
+        // every branch, so "not your branch" would be false of them — and a refusal that
+        // names the wrong reason sends the caller looking for a branch assignment they do
+        // not need.
+        //
+        // The break to run: put TENANT_ADMIN back into REVIEWER_ROLES. THIS test must go
+        // RED while T13 stays GREEN.
         assertThat(response.getStatusCode())
-                .as("the transition table's TENANT_ADMIN row is the union of the maker's and "
-                        + "the checker's, so an admin may act. The body was: %s",
+                .as("an administrator holds no role that may act on a case. The body was: %s",
                         response.getBody())
-                .isEqualTo(HttpStatus.OK);
+                .isEqualTo(HttpStatus.FORBIDDEN);
+
+        assertThat(response.getBody())
+                .as("the refusal must name the ROLE — an administrator may see every "
+                        + "branch, so a branch-flavoured message would be false of them")
+                .contains("administrator")
+                .doesNotContain("branch");
     }
 
     // -------------------------------------------------------------------------
@@ -1364,5 +1483,269 @@ class ReviewControllerIT {
         assertThat(verdictCount(applicationId))
                 .as("a checker's rejection must write exactly one verdict row")
                 .isEqualTo(1);
+    }
+
+    // -------------------------------------------------------------------------
+    //  T19 — THE BRANCH ISOLATION ON THE DECISION ENDPOINT
+    //
+    //  The list route's restriction is a WHERE clause, and a WHERE clause on a list does
+    //  nothing for a decision on a case named by id. So the decision endpoint carries its
+    //  OWN check — and these tests call it with no filter, so what they measure is the
+    //  server's own answer to "may this person act on this case".
+    // -------------------------------------------------------------------------
+
+    @Test
+    @DisplayName("a maker may decide a case in THEIR OWN branch")
+    void aMakerMayDecideACaseInTheirOwnBranch() throws Exception {
+        UUID applicationId = caseInMakerQueue(TENANT, "BRANCH-001");
+
+        ResponseEntity<String> response = post(
+                "/dashboard/v1/reviews/" + applicationId + "/decision",
+                decisionBody("APPROVE", null, null),
+                tokenFor(TENANT, "maker1@bank.test"));
+
+        assertThat(response.getStatusCode())
+                .as("a maker at BRANCH-001 must be able to decide a case at BRANCH-001 — a "
+                        + "check that refuses everything would pass the refusal tests "
+                        + "below. The body was: %s", response.getBody())
+                .isEqualTo(HttpStatus.OK);
+
+        assertThat(reviewRoles(applicationId))
+                .as("the review row records the QUEUE the reviewer acted in")
+                .containsExactly("MAKER");
+    }
+
+    @Test
+    @DisplayName("a maker may NOT decide a case in ANOTHER branch")
+    void aMakerMayNotDecideACaseInAnotherBranch() throws Exception {
+        UUID applicationId = caseInMakerQueue(TENANT, "BRANCH-001");
+
+        ResponseEntity<String> response = post(
+                "/dashboard/v1/reviews/" + applicationId + "/decision",
+                decisionBody("APPROVE", null, null),
+                tokenFor(TENANT, "makerAtTwo@bank.test"));
+
+        assertThat(response.getStatusCode())
+                .as("THE BREAK TO RUN: remove the requireBranchStanding call from "
+                        + "ReviewController.decide. THIS test must go RED.")
+                .isEqualTo(HttpStatus.NOT_FOUND);
+
+        assertThat(reviewRoles(applicationId))
+                .as("THE BREAK TO RUN: move the branch check BELOW reviewService.review(...). "
+                        + "THIS test must go RED — a refused decision must leave NO trail, "
+                        + "or the case the reviewer had no business touching shows up in the "
+                        + "audit history.")
+                .isEmpty();
+
+        assertThat(verdictCount(applicationId))
+                .as("a refused decision writes no verdict")
+                .isZero();
+    }
+
+    @Test
+    @DisplayName("a case in another branch is INDISTINGUISHABLE from a case that does not exist")
+    void aCaseInAnotherBranchIsIndistinguishableFromACaseThatDoesNotExist() throws Exception {
+        UUID applicationId = caseInMakerQueue(TENANT, "BRANCH-001");
+
+        ResponseEntity<String> otherBranch = post(
+                "/dashboard/v1/reviews/" + applicationId + "/decision",
+                decisionBody("APPROVE", null, null),
+                tokenFor(TENANT, "makerAtTwo@bank.test"));
+
+        ResponseEntity<String> missing = post(
+                "/dashboard/v1/reviews/" + UUID.randomUUID() + "/decision",
+                decisionBody("APPROVE", null, null),
+                tokenFor(TENANT, "makerAtTwo@bank.test"));
+
+        assertThat(otherBranch.getStatusCode()).isEqualTo(HttpStatus.NOT_FOUND);
+        assertThat(missing.getStatusCode()).isEqualTo(HttpStatus.NOT_FOUND);
+
+        assertThat(errorCodeOf(otherBranch))
+                .as("a caller that could tell 'not your branch' from 'does not exist' could "
+                        + "probe for another branch's cases — and a 403 would tell them the "
+                        + "case EXISTS")
+                .isEqualTo(errorCodeOf(missing));
+
+        // AND THE TWO BODIES ARE BYTE-EQUAL, NOT JUST THE SAME CODE.
+        //
+        // The error code is the part a client branches on. The message is what a human
+        // reads, and a message that says "that case belongs to another branch" tells the
+        // caller the case exists and whose it is.
+        //
+        // THE REQUEST ID IS MASKED OUT, BECAUSE IT IS DIFFERENT ON EVERY RESPONSE. It is
+        // the platform's correlation id and it is not part of the disclosure — so
+        // comparing the bodies without masking it would compare two random UUIDs and
+        // fail for a reason that has nothing to do with the rule.
+        assertThat(withoutRequestId(otherBranch.getBody()))
+                .as("the two refusals must be byte-equal — a message that names the branch "
+                        + "would be a disclosure about another branch's workload")
+                .isEqualTo(withoutRequestId(missing.getBody()));
+    }
+
+    /**
+     * A response body with its request id removed.
+     *
+     * <p><strong>THE CORRELATION ID IS NOT PART OF THE ANSWER.</strong> It differs on
+     * every response by design, so a comparison that kept it would be comparing two
+     * random UUIDs — and would fail for a reason that has nothing to do with the rule
+     * under test.
+     *
+     * @param body the raw body
+     * @return the body without the request id
+     */
+    private String withoutRequestId(String body) {
+        return body == null ? null : body.replaceAll("\"requestId\":\"[^\"]*\"", "\"requestId\":\"\"");
+    }
+
+    @Test
+    @DisplayName("a CHECKER may not decide a case in another branch")
+    void aCheckerMayNotDecideACaseInAnotherBranch() throws Exception {
+        // THE CHECKER HALF, WHICH IS THE DANGEROUS ONE.
+        //
+        // A checker's approval writes the VERDICT — it is the final call on the case. So
+        // a checker who can decide another branch's case can end it, and the verdict
+        // names a checker who never worked that branch.
+        UUID applicationId = caseInCheckerQueue(TENANT, "BRANCH-001");
+
+        ResponseEntity<String> response = post(
+                "/dashboard/v1/reviews/" + applicationId + "/decision",
+                decisionBody("APPROVE", null, null),
+                tokenFor(TENANT, "checker2branch@bank.test"));
+
+        assertThat(response.getStatusCode())
+                .as("THE BREAK TO RUN: remove the requireBranchStanding call. THIS test "
+                        + "must go RED.")
+                .isEqualTo(HttpStatus.NOT_FOUND);
+
+        assertThat(verdictCount(applicationId))
+                .as("the refused checker's approval must write NO verdict — a case at "
+                        + "BRANCH-001 must not be ended by a checker at BRANCH-002")
+                .isZero();
+
+        assertThat(reviewRoles(applicationId))
+                .as("the refused act must leave NO review row")
+                .containsExactly("MAKER");
+    }
+
+    @Test
+    @DisplayName("a reviewer with NO branch assignment may decide NOTHING")
+    void aReviewerWithNoBranchAssignmentMayDecideAnything() throws Exception {
+        UUID applicationId = caseInMakerQueue(TENANT, "BRANCH-001");
+
+        ResponseEntity<String> response = post(
+                "/dashboard/v1/reviews/" + applicationId + "/decision",
+                decisionBody("APPROVE", null, null),
+                tokenFor(TENANT, "maker0@bank.test"));
+
+        assertThat(response.getStatusCode())
+                .as("THE BREAK TO RUN: treat a missing assignment as tenant-wide in "
+                        + "StaffBranchResolver.resolve. THIS test must go RED — a reviewer "
+                        + "with no assignment has no queue at all.")
+                .isEqualTo(HttpStatus.NOT_FOUND);
+
+        assertThat(reviewRoles(applicationId))
+                .as("the refused act must leave NO review row")
+                .isEmpty();
+    }
+
+    @Test
+    @DisplayName("the branch check happens BEFORE any write — the case's version is untouched")
+    void theBranchCheckHappensBeforeAnyWrite() throws Exception {
+        UUID applicationId = caseInMakerQueue(TENANT, "BRANCH-001");
+
+        // THE CASE'S STATE BEFORE THE REFUSAL.
+        //
+        // The SUBMISSION itself writes a status-history row — the case's first transition
+        // has no from_status — so the baseline is 1, not 0. The assertion is therefore a
+        // COMPARISON, not an absolute: the refusal must not ADD a row. Asserting zero
+        // would have failed for the submission's row, and the fix — asserting the count
+        // is unchanged — is the assertion that actually names the rule.
+        int historyBefore = statusHistoryCount(applicationId);
+        int versionBefore = caseVersion(applicationId);
+
+        assertThat(historyBefore)
+                .as("the submission itself writes the case's first transition")
+                .isEqualTo(1);
+
+        ResponseEntity<String> response = post(
+                "/dashboard/v1/reviews/" + applicationId + "/decision",
+                decisionBody("APPROVE", null, null),
+                tokenFor(TENANT, "makerAtTwo@bank.test"));
+
+        assertThat(response.getStatusCode()).isEqualTo(HttpStatus.NOT_FOUND);
+
+        // THE CASE'S OWN STATE, READ BACK AFTER THE REFUSAL.
+        //
+        // A check that ran AFTER the write would have moved the case, bumped its
+        // version, and written a status-history row — and then refused. The refusal
+        // would look right and the damage would already be done.
+        assertThat(caseStatus(applicationId))
+                .as("the case must still be in the maker queue — a refused decision must "
+                        + "not have moved it")
+                .isEqualTo("PENDING_MAKER");
+
+        assertThat(caseVersion(applicationId))
+                .as("the case's version must be untouched — a refused decision must not "
+                        + "have bumped it")
+                .isEqualTo(versionBefore);
+
+        assertThat(statusHistoryCount(applicationId))
+                .as("no status-history row may have been written for a refused decision")
+                .isEqualTo(historyBefore);
+
+        assertThat(reviewRoles(applicationId))
+                .as("and no review row either")
+                .isEmpty();
+    }
+
+    /**
+     * The case's version.
+     */
+    private int caseVersion(UUID applicationId) {
+        try (Connection connection = ownerConnection();
+                PreparedStatement statement = connection.prepareStatement(
+                        "SELECT version FROM workflow.kyc_applications WHERE id = ?")) {
+            statement.setObject(1, applicationId);
+            try (ResultSet results = statement.executeQuery()) {
+                return results.next() ? results.getInt(1) : -1;
+            }
+        } catch (SQLException exception) {
+            throw new IllegalStateException("could not read the case version", exception);
+        }
+    }
+
+    /**
+     * The case's status.
+     */
+    private String caseStatus(UUID applicationId) {
+        try (Connection connection = ownerConnection();
+                PreparedStatement statement = connection.prepareStatement(
+                        "SELECT status FROM workflow.kyc_applications WHERE id = ?")) {
+            statement.setObject(1, applicationId);
+            try (ResultSet results = statement.executeQuery()) {
+                return results.next() ? results.getString(1) : null;
+            }
+        } catch (SQLException exception) {
+            throw new IllegalStateException("could not read the case status", exception);
+        }
+    }
+
+    /**
+     * How many status-history rows a case has.
+     */
+    private int statusHistoryCount(UUID applicationId) {
+        try (Connection connection = ownerConnection();
+                PreparedStatement statement = connection.prepareStatement(
+                        "SELECT count(*) FROM workflow.case_status_history "
+                                + "WHERE application_id = ?")) {
+            statement.setObject(1, applicationId);
+            try (ResultSet results = statement.executeQuery()) {
+                results.next();
+                return results.getInt(1);
+            }
+        } catch (SQLException exception) {
+            throw new IllegalStateException("could not count the status history rows",
+                    exception);
+        }
     }
 }

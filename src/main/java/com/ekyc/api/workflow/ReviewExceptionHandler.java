@@ -236,6 +236,13 @@ public class ReviewExceptionHandler {
      * and the pilot operator needs to be able to tell that apart from a permission
      * problem. This advice is ordered ahead of the gateway's, so this handler is the one
      * that runs.
+     *
+     * <p><strong>AND THE EXCEPTION'S OWN MESSAGE IS SERVED, BECAUSE THE REASON IS NOT THE
+     * SAME FOR EVERY REFUSAL.</strong> An administrator who is refused here may see every
+     * branch, so a message that said "not your branch" would be false of them — and a
+     * caller who is told the wrong reason goes looking for the wrong thing. So the
+     * controller raises the refusal with the reason that is actually true of the caller,
+     * and this handler serves it.
      */
     @ExceptionHandler(org.springframework.security.access.AccessDeniedException.class)
     public ResponseEntity<ApiResponse<Void>> handleAccessDenied(
@@ -245,8 +252,12 @@ public class ReviewExceptionHandler {
         log.info("Forbidden on {} {}: {}", request.getMethod(),
                 request.getRequestURI(), exception.getMessage());
 
+        String message = exception.getMessage();
+
         return error(HttpStatus.FORBIDDEN, FORBIDDEN_ROLE_CODE,
-                "This user holds no role that may act on a case.");
+                message == null || message.isBlank()
+                        ? "This user holds no role that may act on a case."
+                        : message);
     }
 
     /**

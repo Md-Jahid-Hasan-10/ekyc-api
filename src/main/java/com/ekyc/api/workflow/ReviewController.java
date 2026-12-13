@@ -1,6 +1,7 @@
 package com.ekyc.api.workflow;
 
 import com.ekyc.api.auth.AuthService;
+import com.ekyc.api.auth.StaffBranchResolver;
 import com.ekyc.api.common.CorrelationIdHolder;
 import com.ekyc.api.common.TenantContextInterceptor.TenantIdentity;
 import com.ekyc.api.workflow.model.CaseReview;
@@ -70,6 +71,16 @@ public class ReviewController {
     /**
      * The roles that may act on a case.
      *
+     * <p><strong>AN ADMINISTRATOR IS NOT IN THIS LIST, AND THAT IS A DELIBERATE CHANGE.</strong>
+     * The platform's own requirement is that an administrator may CREATE branches, CREATE
+     * maker and checker staff, ASSIGN branches, and VIEW every request — and may not
+     * accept, reject, approve, or change a request's status, "including through direct
+     * API calls". The administration roles were here once, and the live probe found the
+     * consequence: an administrator's POST to this route returned 200 and wrote a review
+     * row. The list route's read is unaffected — an administrator still sees every
+     * branch's cases, because the branch check below is about the CASE, not about the
+     * person.
+     *
      * <p><strong>THE CHECK IS "HOLDS A REVIEWER ROLE", NOT "HOLDS THE QUEUE ROLE".</strong>
      * The transition table's TENANT_ADMIN and PLATFORM_ADMIN rows are the union of the
      * maker's and the checker's, so a controller-level "must hold the queue role" would be
@@ -77,8 +88,18 @@ public class ReviewController {
      * because {@code case_reviews.role} records the QUEUE a person acted in, not the staff
      * role they hold.
      */
-    private static final List<String> REVIEWER_ROLES =
-            List.of("MAKER", "CHECKER", "TENANT_ADMIN", "PLATFORM_ADMIN");
+    private static final List<String> REVIEWER_ROLES = List.of("MAKER", "CHECKER");
+
+    /**
+     * The roles that may not act on a case, and whose refusal says so.
+     *
+     * <p><strong>THE ADMINISTRATOR'S REFUSAL MUST NOT BE MISREPORTED AS A BRANCH
+     * PROBLEM.</strong> An administrator may see every branch, so "not your branch" would
+     * be false of them — and a refusal that names the wrong reason sends the caller
+     * looking for a branch assignment they already do not need. So the administrator is
+     * refused for what is actually true of them: they hold no role that may act.
+     */
+    private static final List<String> ADMIN_ROLES = List.of("TENANT_ADMIN", "PLATFORM_ADMIN");
 
     private final ReviewService reviewService;
 
@@ -88,20 +109,25 @@ public class ReviewController {
 
     private final AuthService authService;
 
+    private final StaffBranchResolver branchResolver;
+
     /**
      * @param reviewService   the service that records a review
      * @param verdictService  the service that writes a verdict
      * @param workflowService the service that reads a case
      * @param authService     the service that reads a user's stored roles
+     * @param branchResolver  the resolver for the caller's branch assignment
      */
     public ReviewController(ReviewService reviewService,
             VerdictService verdictService,
             WorkflowService workflowService,
-            AuthService authService) {
+            AuthService authService,
+            StaffBranchResolver branchResolver) {
         this.reviewService = reviewService;
         this.verdictService = verdictService;
         this.workflowService = workflowService;
         this.authService = authService;
+        this.branchResolver = branchResolver;
     }
 
     /**
@@ -169,6 +195,17 @@ public class ReviewController {
 
         // THE CASE, AND THE QUEUE IT IS IN.
         KycApplication application = workflowService.require(clientId, applicationId);
+
+        // AND THE CASE MUST BE INSIDE THE REVIEWER'S REACH.
+        //
+        // The list route's restriction is a WHERE clause, and a WHERE clause on a list
+        // does nothing for a decision on a case named by id — so the boundary is checked
+        // here, independently. The check runs BEFORE the queue is derived and BEFORE the
+        // review is written, so a refused decision leaves no trail: no review row, no
+        // status change, no version bump. A case the reviewer had no business touching
+        // must not appear in the audit history at all.
+        requireBranchStanding(clientId, reviewerId, staffRoles, application);
+
         KycApplication.ReviewerRole queueRole = queueRoleFor(application.status());
 
         // THE REVIEWER MUST BE ABLE TO WORK THE QUEUE THE CASE IS IN.
@@ -371,13 +408,84 @@ public class ReviewController {
         boolean isReviewer = roles.stream().anyMatch(REVIEWER_ROLES::contains);
 
         if (!isReviewer) {
-            log.warn("User {} of tenant {} attempted a review without a reviewer role",
-                    reviewerId, clientId);
-            throw new AccessDeniedException(
-                    "This user holds no role that may act on a case.");
+            // AN ADMINISTRATOR IS REFUSED FOR WHAT IS TRUE OF THEM, NOT FOR A BRANCH.
+            //
+            // The administrator may see every branch, so "not your branch" would be
+            // false of them — and a refusal that names the wrong reason sends the caller
+            // looking for a branch assignment they do not need. The reason is the role:
+            // administration is not review.
+            boolean isAdmin = roles.stream().anyMatch(ADMIN_ROLES::contains);
+
+            log.warn("User {} of tenant {} attempted a review without a reviewer role"
+                    + " (administrator: {})", reviewerId, clientId, isAdmin);
+
+            throw new AccessDeniedException(isAdmin
+                    ? "An administrator may view requests but may not decide them. "
+                            + "Acting on a case requires a maker or a checker role."
+                    : "This user holds no role that may act on a case.");
         }
 
         return roles;
+    }
+
+    /**
+     * Refuses a case that is outside the reviewer's branch.
+     *
+     * <p><strong>THE CASE'S BRANCH IS WHERE THE CUSTOMER APPLIED, AND THE REVIEWER'S IS
+     * WHERE THEY WORK.</strong> A case raised at BRANCH-001 belongs to the maker and the
+     * checker assigned to BRANCH-001. A maker at BRANCH-002 has no business deciding it,
+     * however senior they are, because the branch is the routing rule and not a
+     * preference.
+     *
+     * <p><strong>AND THE REFUSAL IS "NOT FOUND", NOT "FORBIDDEN".</strong> A 403 tells the
+     * caller the case EXISTS, which is itself a disclosure — and it is a disclosure about
+     * another branch's workload. {@link WorkflowExceptions.CaseNotFound} says only that
+     * the case does not exist for this caller, so asking for another branch's case and
+     * asking for a case that never existed produce byte-equal answers. The list route
+     * refuses the same way, with {@code RecordExceptions.RecordNotFound}.
+     *
+     * <p><strong>AND A REVIEWER WITH NO ASSIGNMENT MAY DECIDE NOTHING.</strong> Not every
+     * branch, and not the cases that belong to no branch — those are the administrator's.
+     * This is the case that would be ambiguous if the check compared only branch codes,
+     * and it is why the resolver answers with a scope rather than a branch string.
+     *
+     * @param clientId   the tenant
+     * @param reviewerId the reviewer
+     * @param staffRoles the reviewer's stored staff roles
+     * @param application the case
+     */
+    private void requireBranchStanding(UUID clientId, UUID reviewerId,
+            List<String> staffRoles, KycApplication application) {
+        StaffBranchResolver.BranchScope scope =
+                branchResolver.resolve(clientId, reviewerId, staffRoles);
+
+        // SOMEONE WHO SEES EVERY BRANCH MAY ACT IN EVERY BRANCH.
+        //
+        // This is the branch rule, not the role rule. The role rule — an administrator
+        // may not decide at all — was applied above, and it is a separate question.
+        if (scope.coversEveryBranch()) {
+            return;
+        }
+
+        String callerBranch = scope.branchCode();
+
+        // NO ASSIGNMENT, NO CASES.
+        if (callerBranch == null) {
+            log.warn("Reviewer {} of tenant {} has no branch assignment and attempted to "
+                    + "decide case {}", reviewerId, clientId, application.id());
+            throw new WorkflowExceptions.CaseNotFound();
+        }
+
+        // AND A CASE WITH NO BRANCH BELONGS TO NO REVIEWER.
+        //
+        // The cases that belong to no branch are the administrator's to read; no maker
+        // works them, because there is no branch to work them in.
+        if (!callerBranch.equals(application.branchCode())) {
+            log.warn("Reviewer {} of tenant {} at branch {} attempted to decide case {} in "
+                    + "branch {}", reviewerId, clientId, callerBranch, application.id(),
+                    application.branchCode());
+            throw new WorkflowExceptions.CaseNotFound();
+        }
     }
 
     /**

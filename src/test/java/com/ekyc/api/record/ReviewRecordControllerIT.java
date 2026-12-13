@@ -4,6 +4,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 import com.ekyc.api.common.IntegrationTestSecrets;
 import com.ekyc.api.common.RedisTestContainer;
+import com.ekyc.api.gateway.ApiKeyResolver;
 import com.ekyc.api.workflow.WorkflowService;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -111,6 +112,16 @@ class ReviewRecordControllerIT {
     private static final UUID OTHER_TENANT =
             UUID.fromString("22222222-2222-2222-2222-222222222222");
 
+    /**
+     * The branch the fixture's ordinary reviewer works at.
+     *
+     * <p><strong>THE FIXTURE'S CASES ARE RAISED HERE, AND ITS MAKER WORKS HERE.</strong>
+     * Under strict isolation a maker sees only their own branch, so the fixture has to
+     * put the two together — a case at BRANCH-001 and a maker at BRANCH-001. A fixture
+     * that put them in different places would be testing an empty queue.
+     */
+    private static final String FIXTURE_BRANCH = "BRANCH-001";
+
     // -------------------------------------------------------------------------
     //  THE FIXTURE
     // -------------------------------------------------------------------------
@@ -122,6 +133,62 @@ class ReviewRecordControllerIT {
             insertClient(connection, OTHER_TENANT);
             insertUser(connection, TENANT, "maker@bank.test", "MAKER");
             insertUser(connection, OTHER_TENANT, "maker@other.test", "MAKER");
+
+            // THE FIXTURE'S ORDINARY REVIEWER WORKS AT THE FIXTURE'S BRANCH.
+            //
+            // Under strict isolation a maker sees only their own branch — so the reviewer
+            // and the cases have to be at the same branch. A fixture that put them in
+            // different places would be measuring an empty queue and would prove nothing.
+            assignBranch(connection, TENANT, "maker@bank.test", FIXTURE_BRANCH);
+            assignBranch(connection, OTHER_TENANT, "maker@other.test", FIXTURE_BRANCH);
+
+            // THE REVIEWERS WHOSE REACH THIS FILE IS ABOUT.
+            //
+            // A maker at BRANCH-001, a maker at BRANCH-002, and a maker with NO
+            // assignment at all. The third one is the interesting case: under strict
+            // isolation a reviewer with no assignment sees NOTHING — not every branch,
+            // and not the cases that belong to no branch either.
+            insertUser(connection, TENANT, "maker1@bank.test", "MAKER");
+            insertUser(connection, TENANT, "maker2@bank.test", "MAKER");
+            insertUser(connection, TENANT, "maker0@bank.test", "MAKER");
+
+            assignBranch(connection, TENANT, "maker1@bank.test", "BRANCH-001");
+            assignBranch(connection, TENANT, "maker2@bank.test", "BRANCH-002");
+            // "maker0@bank.test" is DELIBERATELY NOT ASSIGNED.
+
+            // THE ADMINISTRATOR — who may see every branch, and may decide nothing.
+            insertUser(connection, TENANT, "admin@bank.test", "TENANT_ADMIN");
+        }
+    }
+
+    /**
+     * Assigns a staff member to a branch.
+     *
+     * <p><strong>THE ASSIGNMENT IS WRITTEN AS THE OWNER, NOT THROUGH THE API.</strong> The
+     * fixture must not use the mechanism the assertion tests: the branch assignment path
+     * itself is Task 3's, and this file is about what the platform does with the
+     * assignment afterwards. Writing the row directly means a failure here is a failure of
+     * the ISOLATION, not of the assignment machinery.
+     *
+     * @param connection the owner connection
+     * @param clientId   the tenant
+     * @param email      the staff member
+     * @param branchCode the branch they work at
+     */
+    private void assignBranch(Connection connection, UUID clientId, String email,
+            String branchCode) throws SQLException {
+        try (PreparedStatement statement = connection.prepareStatement(
+                """
+                INSERT INTO auth.user_branches (client_id, user_id, branch_code)
+                VALUES (?, (SELECT id FROM auth.users WHERE client_id = ? AND email = ?), ?)
+                ON CONFLICT (user_id, client_id) DO UPDATE
+                    SET branch_code = EXCLUDED.branch_code
+                """)) {
+            statement.setObject(1, clientId);
+            statement.setObject(2, clientId);
+            statement.setString(3, email);
+            statement.setString(4, branchCode);
+            statement.executeUpdate();
         }
     }
 
@@ -187,6 +254,16 @@ class ReviewRecordControllerIT {
      * SESSION.</strong> So a session with no application is still a row — an attempt that
      * was abandoned before it was ever submitted.
      *
+     * <p><strong>AND THE APPLICATION IS WRITTEN DIRECTLY, BECAUSE THE BRANCH LIVES ON IT
+     * AND THE STATUS MUST STAY THE CALLER'S.</strong> The merged view takes
+     * {@code branch_code} from the application, so a session with no application has no
+     * branch — and a maker restricted to BRANCH-001 must not see it. But submitting
+     * through the workflow service would set the application's status to
+     * {@code PENDING_MAKER}, which would silently rewrite the fixture's status: a
+     * FAILED session would come back as PENDING_MAKER and the status-filter test would
+     * be measuring the wrong thing. So the application row is written as the OWNER, with
+     * the caller's status and the fixture's branch.
+     *
      * @param clientId          the tenant
      * @param customerReference the bank's identifier for the customer
      * @param status            the session's status
@@ -214,7 +291,98 @@ class ReviewRecordControllerIT {
             statement.executeUpdate();
         }
 
+        try (Connection connection = ownerConnection();
+                PreparedStatement statement = connection.prepareStatement(
+                        """
+                        INSERT INTO workflow.kyc_applications
+                            (id, client_id, session_id, customer_reference, status,
+                             review_model, branch_code, completed_steps, submitted_at,
+                             created_at, updated_at)
+                        VALUES (?, ?, ?, ?, ?, 'MAKER_CHECKER_BANK', ?, '["PHONE_OTP"]'::jsonb, now(),
+                                now(), now())
+                        """)) {
+            statement.setObject(1, UUID.randomUUID());
+            statement.setObject(2, clientId);
+            statement.setObject(3, sessionId);
+            statement.setString(4, customerReference);
+            statement.setString(5, status);
+            statement.setString(6, FIXTURE_BRANCH);
+            statement.executeUpdate();
+        }
+
         return sessionId;
+    }
+
+    /**
+     * A real case, raised at a branch.
+     *
+     * <p><strong>THE BRANCH LIVES ON THE APPLICATION, NOT ON THE SESSION.</strong> The
+     * merged view is a LEFT JOIN from the session to the application, and the branch
+     * column is the application's — so a case that is to be "at BRANCH-001" must have an
+     * application carrying that branch. A session row alone would be an unsubmitted
+     * attempt, and its branch would be NULL.
+     *
+     * <p><strong>AND THE IDENTIFIERS ARE BOTH KEPT, BECAUSE THEY ARE DIFFERENT THINGS.</strong>
+     * The merged view's {@code recordId} is the SESSION id, and the application id is the
+     * bank's own case identifier — so a test that wants to assert on the list needs the
+     * session id, and a test that wants to reach the detail route by the bank's
+     * identifier needs the application id. Both are returned.
+     *
+     * @param clientId          the tenant
+     * @param customerReference the bank's identifier for the customer
+     * @param branchCode        the branch the customer applied at, or null
+     * @return the session id and the application id
+     */
+    private Case caseAtBranch(UUID clientId, String customerReference, String branchCode)
+            throws SQLException {
+        UUID sessionId = UUID.randomUUID();
+        UUID applicationId = UUID.randomUUID();
+
+        try (Connection connection = ownerConnection();
+                PreparedStatement statement = connection.prepareStatement(
+                        """
+                        INSERT INTO session.kyc_sessions
+                            (id, client_id, customer_reference, status, session_token_hash,
+                             expires_at, config_version_id, phone_masked, created_at, updated_at)
+                        VALUES (?, ?, ?, 'PENDING_MAKER', ?, now() + interval '1 hour', ?,
+                                '***4517', now(), now())
+                        """)) {
+            statement.setObject(1, sessionId);
+            statement.setObject(2, clientId);
+            statement.setString(3, customerReference);
+            statement.setString(4, UUID.randomUUID().toString());
+            statement.setObject(5, UUID.randomUUID());
+            statement.executeUpdate();
+        }
+
+        try (Connection connection = ownerConnection();
+                PreparedStatement statement = connection.prepareStatement(
+                        """
+                        INSERT INTO workflow.kyc_applications
+                            (id, client_id, session_id, customer_reference, status,
+                             review_model, branch_code, completed_steps, submitted_at,
+                             created_at, updated_at)
+                        VALUES (?, ?, ?, ?, 'PENDING_MAKER', 'MAKER_CHECKER_BANK', ?,
+                                '["PHONE_OTP"]'::jsonb, now(), now(), now())
+                        """)) {
+            statement.setObject(1, applicationId);
+            statement.setObject(2, clientId);
+            statement.setObject(3, sessionId);
+            statement.setString(4, customerReference);
+            statement.setString(5, branchCode);
+            statement.executeUpdate();
+        }
+
+        return new Case(sessionId, applicationId);
+    }
+
+    /**
+     * A case's two identifiers.
+     *
+     * @param sessionId     the session id — the merged view's {@code recordId}
+     * @param applicationId the application id — the bank's own case identifier
+     */
+    private record Case(UUID sessionId, UUID applicationId) {
     }
 
     private static Connection ownerConnection() throws SQLException {
@@ -557,5 +725,243 @@ class ReviewRecordControllerIT {
                         + "bank route and not on the reviewer's route")
                 .doesNotContain("nervous")
                 .doesNotContain("seemed");
+    }
+
+    // -------------------------------------------------------------------------
+    //  T6 — THE BRANCH ISOLATION
+    //
+    //  The branch is the routing rule, and it is enforced by the BACKEND. The frontend
+    //  filter is a convenience; these tests call the API with no filter at all, so what
+    //  they measure is the server's own answer to "which cases is this person allowed to
+    //  see".
+    // -------------------------------------------------------------------------
+
+    @Test
+    @DisplayName("a maker sees ONLY their own branch's cases")
+    void aMakerSeesOnlyTheirOwnBranchsCases() throws Exception {
+        UUID mine = caseAtBranch(TENANT, "CUST-MINE", "BRANCH-001").sessionId();
+        UUID theirs = caseAtBranch(TENANT, "CUST-THEIRS", "BRANCH-002").sessionId();
+
+        String token = tokenFor(TENANT, "maker1@bank.test");
+
+        List<String> recordIds = recordIdsOf(
+                get("/dashboard/v1/reviews/records?status=PENDING_MAKER", token));
+
+        assertThat(recordIds)
+                .as("a maker at BRANCH-001 must see their own branch's case — the queue must "
+                        + "not be empty for the reviewer it is for")
+                .contains(mine.toString());
+
+        assertThat(recordIds)
+                .as("a maker at BRANCH-001 must NOT see BRANCH-002's case. THE BREAK TO RUN: "
+                        + "drop the mandatory `AND branch_code = ?` from RecordRepository's "
+                        + "filterClause. THIS test must go RED.")
+                .doesNotContain(theirs.toString());
+    }
+
+    @Test
+    @DisplayName("a maker cannot widen their reach by passing another branch's code")
+    void aMakerCannotWidenTheirReachByPassingAnotherBranchCode() throws Exception {
+        caseAtBranch(TENANT, "CUST-AT-ONE", "BRANCH-001");
+        UUID atTwo = caseAtBranch(TENANT, "CUST-AT-TWO", "BRANCH-002").sessionId();
+
+        String token = tokenFor(TENANT, "maker1@bank.test");
+
+        List<String> recordIds = recordIdsOf(
+                get("/dashboard/v1/reviews/records?branchCode=BRANCH-002", token));
+
+        assertThat(recordIds)
+                .as("the caller's own branchCode parameter is a FILTER — a request to see "
+                        + "LESS — and it is ANDed with the server's own restriction. So it "
+                        + "can only narrow. THE BREAK TO RUN: remove the server's restriction "
+                        + "predicate, leaving only the caller's filter. THIS test must go RED.")
+                .doesNotContain(atTwo.toString());
+    }
+
+    @Test
+    @DisplayName("a maker with NO branch assignment sees NOTHING")
+    void aMakerWithNoBranchAssignmentSeesNothing() throws Exception {
+        UUID atOne = caseAtBranch(TENANT, "CUST-UNASSIGNED-ONE", "BRANCH-001").sessionId();
+        UUID atTwo = caseAtBranch(TENANT, "CUST-UNASSIGNED-TWO", "BRANCH-002").sessionId();
+        UUID atNone = caseAtBranch(TENANT, "CUST-UNASSIGNED-NONE", null).sessionId();
+
+        String token = tokenFor(TENANT, "maker0@bank.test");
+
+        List<String> recordIds = recordIdsOf(
+                get("/dashboard/v1/reviews/records?status=PENDING_MAKER", token));
+
+        assertThat(recordIds)
+                .as("a reviewer with no assignment row has NO queue. Not every branch, and "
+                        + "not the cases that belong to no branch either — those are the "
+                        + "administrator's. THE BREAK TO RUN: treat a missing assignment as "
+                        + "tenant-wide in StaffBranchResolver.resolve. THIS test must go RED.")
+                .doesNotContain(atOne.toString(), atTwo.toString(), atNone.toString());
+    }
+
+    @Test
+    @DisplayName("a tenant admin sees EVERY branch, including the cases with no branch")
+    void aTenantAdminSeesEveryBranchIncludingTheUnbranchedOnes() throws Exception {
+        UUID atOne = caseAtBranch(TENANT, "CUST-ADMIN-ONE", "BRANCH-001").sessionId();
+        UUID atTwo = caseAtBranch(TENANT, "CUST-ADMIN-TWO", "BRANCH-002").sessionId();
+        UUID atNone = caseAtBranch(TENANT, "CUST-ADMIN-NONE", null).sessionId();
+
+        String token = tokenFor(TENANT, "admin@bank.test");
+
+        List<String> recordIds = recordIdsOf(
+                get("/dashboard/v1/reviews/records?status=PENDING_MAKER", token));
+
+        assertThat(recordIds)
+                .as("an administrator administers every branch, so their reach is the whole "
+                        + "tenant. THE BREAK TO RUN: give the resolver a branch restriction "
+                        + "for the admin too. THIS test must go RED — and the admin's read "
+                        + "is what Task 6's monitoring screen depends on.")
+                .contains(atOne.toString(), atTwo.toString(), atNone.toString());
+    }
+
+    @Test
+    @DisplayName("a tenant admin may still NARROW the list by branch")
+    void aTenantAdminMayNarrowByBranch() throws Exception {
+        caseAtBranch(TENANT, "CUST-ADMIN-NARROW-ONE", "BRANCH-001");
+        UUID atTwo = caseAtBranch(TENANT, "CUST-ADMIN-NARROW-TWO", "BRANCH-002").sessionId();
+
+        String token = tokenFor(TENANT, "admin@bank.test");
+
+        List<String> recordIds = recordIdsOf(
+                get("/dashboard/v1/reviews/records?branchCode=BRANCH-002", token));
+
+        assertThat(recordIds)
+                .as("an administrator's own branch filter must still work — it is the "
+                        + "reviewer's narrowing control, and Task 7's filter panel needs it")
+                .contains(atTwo.toString());
+    }
+
+    @Test
+    @DisplayName("the BANK's own route is still unrestricted — the restriction did not leak")
+    void theBanksOwnRouteIsStillUnrestricted() throws Exception {
+        // Two cases in two branches. The bank's API key names the BANK, and the bank's
+        // backend integration reads the bank's whole tenant — that is what an integration
+        // is for. A bank's integration restricted to one branch would break a bank's
+        // backend in a way that looks like the bank had no cases.
+        UUID atOne = caseAtBranch(TENANT, "CUST-BANK-ONE", "BRANCH-001").sessionId();
+        UUID atTwo = caseAtBranch(TENANT, "CUST-BANK-TWO", "BRANCH-002").sessionId();
+
+        ResponseEntity<String> response = getWithApiKey(
+                "/api/v1/kyc-records?size=200", apiKeyFor(TENANT));
+
+        assertThat(response.getStatusCode())
+                .as("the bank's own route must still answer. The body was: %s",
+                        response.getBody())
+                .isEqualTo(HttpStatus.OK);
+
+        List<String> recordIds = new ArrayList<>();
+        dataOf(response).get("records")
+                .forEach(node -> recordIds.add(node.get("recordId").asText()));
+
+        assertThat(recordIds)
+                .as("THE BREAK TO RUN: make the 5-argument RecordService.list delegate with "
+                        + "a branch restriction instead of UNRESTRICTED. THIS test must go "
+                        + "RED — a bank's integration that could only see one branch would "
+                        + "look exactly like a bank with no cases.")
+                .contains(atOne.toString(), atTwo.toString());
+    }
+
+    @Test
+    @DisplayName("a maker cannot READ another branch's case by its id")
+    void aMakerCannotReadAnotherBranchsCaseByItsId() throws Exception {
+        Case atOne = caseAtBranch(TENANT, "CUST-DETAIL-ONE", "BRANCH-001");
+        Case atTwo = caseAtBranch(TENANT, "CUST-DETAIL-TWO", "BRANCH-002");
+
+        String token = tokenFor(TENANT, "maker1@bank.test");
+
+        // THE LIST IS RESTRICTED, BUT THE DETAIL ROUTE FETCHES BY ID — a WHERE clause on
+        // a list does nothing for a single-record read. So the detail route needs its own
+        // check, and it needs to refuse with the SAME answer a missing record gets.
+        //
+        // AND IT IS REACHED BY THE APPLICATION ID, WHICH IS THE BANK'S OWN CASE
+        // IDENTIFIER — so that is the id a reviewer would actually try.
+        ResponseEntity<String> response =
+                get("/dashboard/v1/reviews/records/" + atTwo.applicationId(), token);
+
+        assertThat(response.getStatusCode())
+                .as("THE BREAK TO RUN: remove the requireWithinReach call from "
+                        + "ReviewRecordController.find. THIS test must go RED.")
+                .isEqualTo(HttpStatus.NOT_FOUND);
+
+        assertThat(errorCodeOf(response)).isEqualTo("record.not_found");
+
+        // AND THE SESSION ID IS REFUSED TOO — the merged view's recordId is the session,
+        // so that is the id the reviewer's own list hands them.
+        ResponseEntity<String> bySession =
+                get("/dashboard/v1/reviews/records/" + atTwo.sessionId(), token);
+
+        assertThat(bySession.getStatusCode())
+                .as("the session id is the id the reviewer's OWN list hands them, so the "
+                        + "route must refuse it by the same rule")
+                .isEqualTo(HttpStatus.NOT_FOUND);
+
+        // AND THE REFUSAL IS INDISTINGUISHABLE FROM A MISSING RECORD.
+        ResponseEntity<String> missing =
+                get("/dashboard/v1/reviews/records/" + UUID.randomUUID(), token);
+
+        assertThat(missing.getStatusCode()).isEqualTo(HttpStatus.NOT_FOUND);
+        assertThat(errorCodeOf(missing))
+                .as("a caller that could tell 'not your branch' from 'does not exist' could "
+                        + "probe for another branch's cases")
+                .isEqualTo(errorCodeOf(response));
+
+        // AND THEIR OWN CASE IS STILL READABLE — the check must not refuse everything.
+        assertThat(get("/dashboard/v1/reviews/records/" + atOne.applicationId(), token)
+                .getStatusCode())
+                .as("the reviewer's OWN case must still be readable — a check that refuses "
+                        + "everything would pass the assertion above")
+                .isEqualTo(HttpStatus.OK);
+    }
+
+    // -------------------------------------------------------------------------
+    //  THE HELPERS FOR THE BRANCH TESTS
+    // -------------------------------------------------------------------------
+
+    private List<String> recordIdsOf(ResponseEntity<String> response) throws Exception {
+        List<String> recordIds = new ArrayList<>();
+        dataOf(response).get("records")
+                .forEach(node -> recordIds.add(node.get("recordId").asText()));
+        return recordIds;
+    }
+
+    /**
+     * The bank's API key for a tenant.
+     *
+     * <p><strong>MINTED AND HASHED THE WAY THE GATEWAY HASHES IT.</strong> The key table
+     * stores a SHA-256, never the plaintext — so a test that wants to present a key must
+     * hold the plaintext and hash it the way the resolver hashes it. Reading a plaintext
+     * column that does not exist would have made this test fail for a reason that has
+     * nothing to do with branch isolation.
+     */
+    private String apiKeyFor(UUID clientId) throws SQLException {
+        String plaintext = "ek_test_bank_key_" + UUID.randomUUID();
+
+        try (Connection connection = ownerConnection();
+                PreparedStatement statement = connection.prepareStatement(
+                        """
+                        INSERT INTO client.api_keys
+                            (client_id, key_prefix, key_hash, environment, status)
+                        VALUES (?, ?, ?, 'SANDBOX', 'ACTIVE')
+                        ON CONFLICT (key_hash) DO UPDATE SET status = 'ACTIVE'
+                        """)) {
+            statement.setObject(1, clientId);
+            statement.setString(2, plaintext.substring(0, 12));
+            statement.setString(3, ApiKeyResolver.hashKey(plaintext));
+            statement.executeUpdate();
+        }
+
+        return plaintext;
+    }
+
+    private ResponseEntity<String> getWithApiKey(String path, String apiKey) {
+        HttpHeaders headers = new HttpHeaders();
+        if (apiKey != null) {
+            headers.set("X-API-Key", apiKey);
+        }
+        return rest.exchange(path, HttpMethod.GET, new HttpEntity<>(headers), String.class);
     }
 }

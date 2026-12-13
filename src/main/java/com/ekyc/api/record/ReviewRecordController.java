@@ -1,6 +1,7 @@
 package com.ekyc.api.record;
 
 import com.ekyc.api.auth.AuthService;
+import com.ekyc.api.auth.StaffBranchResolver;
 import com.ekyc.api.common.CorrelationIdHolder;
 import com.ekyc.api.common.TenantContextInterceptor.TenantIdentity;
 import com.ekyc.api.workflow.model.CaseAuditEvent;
@@ -82,13 +83,20 @@ public class ReviewRecordController {
 
     private final AuthService authService;
 
+    private final StaffBranchResolver branchResolver;
+
     /**
-     * @param recordService the merged-records service
-     * @param authService   the role reader
+     * @param recordService  the merged-records service
+     * @param authService    the role reader, for the caller's stored roles
+     * @param branchResolver the resolver for the caller's branch assignment
      */
-    public ReviewRecordController(RecordService recordService, AuthService authService) {
+    public ReviewRecordController(
+            RecordService recordService,
+            AuthService authService,
+            StaffBranchResolver branchResolver) {
         this.recordService = recordService;
         this.authService = authService;
+        this.branchResolver = branchResolver;
     }
 
     /**
@@ -130,6 +138,8 @@ public class ReviewRecordController {
 
         refusePlatformAdministrator(clientId);
 
+        RecordService.BranchRestriction restriction = currentRestriction(clientId);
+
         if (!RecordService.isKnownStatus(status)) {
             throw new RecordExceptions.Unprocessable(
                     "record.unknown_status",
@@ -158,7 +168,7 @@ public class ReviewRecordController {
         RecordService.RecordPage found = recordService.list(clientId,
                 new RecordService.Query(customerReference, status, branchCode, riskGrade,
                         from, to),
-                page, size);
+                restriction, page, size);
 
         List<RecordResponses.Record> records = found.records().stream()
                 .map(record -> {
@@ -202,6 +212,19 @@ public class ReviewRecordController {
         KycRecord record = recordService.find(clientId, id)
                 .orElseThrow(RecordExceptions.RecordNotFound::new);
 
+        // AND THE CASE MUST BE INSIDE THE CALLER'S REACH.
+        //
+        // The list route's restriction is a WHERE clause, and a WHERE clause on a list
+        // does nothing for a single-record read: this route fetches by id. So the same
+        // boundary is applied here — a case from another branch is refused.
+        //
+        // The refusal is RecordNotFound, the SAME answer a genuinely missing record
+        // gets, so a reviewer cannot turn this route into an oracle: asking for another
+        // branch's case and asking for a case that never existed produce byte-equal
+        // responses. A 403 would tell the caller the case EXISTS, and "not your branch"
+        // would tell them whose it is.
+        requireWithinReach(clientId, record);
+
         List<CaseReview> reviews = record.applicationId() == null
                 ? List.of()
                 : recordService.reviews(clientId, record.applicationId());
@@ -220,6 +243,108 @@ public class ReviewRecordController {
         return ResponseEntity.ok(ApiResponse.success(
                 RecordResponses.toRecord(record, reviews, verdict, trail),
                 CorrelationIdHolder.getOrCreate()));
+    }
+
+    /**
+     * How far the caller's reach is narrowed.
+     *
+     * <p><strong>IT IS RESOLVED FROM THE STORED ROLES AND THE STORED ASSIGNMENT, NOT FROM
+     * THE TOKEN'S ROLES ALONE.</strong> The access token carries the roles the user held
+     * when it was issued; a role granted or revoked since then lives only in the table.
+     * A restriction that read the token would honour a revoked role until the token
+     * expired — and would ignore a role granted a minute ago.
+     *
+     * <p><strong>AND THE THREE ANSWERS ARE THREE DIFFERENT THINGS.</strong> An
+     * administrator sees every branch. A maker with an assignment sees exactly their
+     * branch. A maker with NO assignment sees nothing at all — not every branch, not
+     * even the cases that belong to no branch. The last one is the case that would be
+     * ambiguous if the restriction carried only a branch code, and it is why the
+     * restriction is a two-field record rather than a nullable string.
+     *
+     * @param clientId the tenant
+     * @return the restriction to hand to the service
+     */
+    private RecordService.BranchRestriction currentRestriction(UUID clientId) {
+        UUID reviewerId = currentReviewerId();
+
+        List<String> roles = authService.rolesOf(clientId, reviewerId);
+
+        StaffBranchResolver.BranchScope scope =
+                branchResolver.resolve(clientId, reviewerId, roles);
+
+        if (scope.coversEveryBranch()) {
+            return RecordService.BranchRestriction.UNRESTRICTED;
+        }
+
+        if (scope.branchCode() == null) {
+            return RecordService.BranchRestriction.NOTHING;
+        }
+
+        return RecordService.BranchRestriction.only(scope.branchCode());
+    }
+
+    /**
+     * Refuses a record that is outside the caller's reach.
+     *
+     * <p><strong>THE SAME BOUNDARY THE LIST ROUTE APPLIES, APPLIED TO ONE RECORD.</strong>
+     * The list's restriction is a WHERE clause, and a WHERE clause does nothing for a
+     * read by id — so the boundary is checked here instead. The check is by BRANCH CODE,
+     * because the merged view's rows carry the branch the customer picked.
+     *
+     * <p><strong>AND THE REFUSAL IS THE SAME AS A MISSING RECORD.</strong> A reviewer who
+     * asks for another branch's case and a reviewer who asks for a case that never
+     * existed must get byte-equal answers, or the route becomes an oracle for what other
+     * branches are doing.
+     *
+     * @param clientId the tenant
+     * @param record   the record that was found
+     */
+    private void requireWithinReach(UUID clientId, KycRecord record) {
+        RecordService.BranchRestriction restriction = currentRestriction(clientId);
+
+        if (restriction.tenantWide()) {
+            return;
+        }
+
+        // NO BRANCH AT ALL IS A CASE NO REVIEWER WORKS.
+        //
+        // The cases that belong to no branch are admin-only, so a reviewer restricted to
+        // one branch must not see them, and a reviewer with no assignment must not see
+        // them either. The caller's own branch filter may name a branch; it may not
+        // widen the boundary.
+        String callerBranch = restriction.branchCode();
+
+        if (callerBranch == null) {
+            throw new RecordExceptions.RecordNotFound();
+        }
+
+        if (!callerBranch.equals(record.branchCode())) {
+            throw new RecordExceptions.RecordNotFound();
+        }
+    }
+
+    /**
+     * The reviewer.
+     *
+     * <p><strong>THIS IS THE TOKEN'S {@code sub}, CARRIED IN THE AUTHENTICATION'S
+     * DETAILS.</strong> The JWT filter parses the {@code sub} claim as the staff user's
+     * UUID, looks the user up, and puts the UUID in {@code setDetails}. The branch
+     * assignment is read against THAT person, so it is the person in the token, never a
+     * value the caller supplies.
+     *
+     * @return the reviewer's user identifier
+     */
+    private UUID currentReviewerId() {
+        Authentication authentication = SecurityContextHolder.getContext().getAuthentication();
+
+        if (authentication == null || !(authentication.getDetails() instanceof UUID reviewerId)) {
+            throw new RecordExceptions.Unprocessable(
+                    "record.unauthenticated",
+                    "This endpoint requires the reviewer's staff token.",
+                    Map.of());
+        }
+
+        return reviewerId;
     }
 
     /**

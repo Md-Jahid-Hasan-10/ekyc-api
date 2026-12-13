@@ -101,6 +101,47 @@ public class RecordService {
     }
 
     /**
+     * How far the caller's reach is narrowed.
+     *
+     * <p><strong>THIS IS A PARAMETER AND NOT A HIDDEN DEFAULT, BECAUSE TWO ROUTES SHARE
+     * THIS SERVICE AND THEY ARE NOT ALLOWED THE SAME THING.</strong> The bank's own route
+     * ({@code GET /api/v1/kyc-records}, behind the API key) reads the bank's whole tenant —
+     * that is what a machine integration is for, and the key names the bank rather than a
+     * person. The staff route ({@code GET /dashboard/v1/reviews/records}, behind a person's
+     * JWT) reads only that person's branch.
+     *
+     * <p>So the restriction is stated at the call site. A default would be a default that
+     * one of the two routes could inherit by accident, and an accidental restriction on
+     * the bank's integration would break a bank's backend in a way that looks like the
+     * bank had no cases.
+     *
+     * @param branchCode the branch the caller is restricted to, or null
+     * @param tenantWide whether the caller sees every branch
+     */
+    public record BranchRestriction(String branchCode, boolean tenantWide) {
+
+        /**
+         * The bank's own reach: every branch, and the cases that belong to none.
+         */
+        public static final BranchRestriction UNRESTRICTED = new BranchRestriction(null, true);
+
+        /**
+         * The reach of somebody who is assigned to a branch.
+         *
+         * @param branchCode the branch
+         * @return the restriction
+         */
+        public static BranchRestriction only(String branchCode) {
+            return new BranchRestriction(branchCode, false);
+        }
+
+        /**
+         * The reach of somebody who may not see anything.
+         */
+        public static final BranchRestriction NOTHING = new BranchRestriction(null, false);
+    }
+
+    /**
      * A page of records.
      *
      * @param records the records
@@ -110,7 +151,12 @@ public class RecordService {
     }
 
     /**
-     * Reads a page of the merged view.
+     * Reads a page of the merged view, with no restriction on the branch.
+     *
+     * <p><strong>THIS IS THE BANK'S OWN ROUTE, AND IT IS UNRESTRICTED.</strong> A bank's
+     * API key names the BANK, and the bank's backend integration reads the bank's whole
+     * tenant. The staff route uses the six-argument form below, which carries the
+     * restriction.
      *
      * @param clientId the tenant
      * @param query    the filters
@@ -119,6 +165,28 @@ public class RecordService {
      * @return the page
      */
     public RecordPage list(UUID clientId, Query query, int page, int size) {
+        return list(clientId, query, BranchRestriction.UNRESTRICTED, page, size);
+    }
+
+    /**
+     * Reads a page of the merged view, within the caller's reach.
+     *
+     * <p><strong>THE RESTRICTION IS PART OF THE QUERY, NOT A STEP AFTER IT.</strong> The
+     * branch predicate is built into the same clause as the caller's own filters, so it is
+     * applied by the database to every row the query considers — including the rows the
+     * count query counts. A restriction applied to the returned list afterwards would
+     * leave the TOTAL telling the caller there were more cases than the page could show,
+     * and the count is what a paginated list is built on.
+     *
+     * @param clientId    the tenant
+     * @param query       the filters
+     * @param restriction how far the caller's reach is narrowed
+     * @param page        the zero-based page index
+     * @param size        the page size
+     * @return the page
+     */
+    public RecordPage list(UUID clientId, Query query, BranchRestriction restriction,
+            int page, int size) {
         int safePage = Math.max(page, 0);
         int safeSize = Math.min(Math.max(size, 1), MAX_PAGE_SIZE);
 
@@ -128,7 +196,9 @@ public class RecordService {
                 query.branchCode(),
                 query.riskGrade(),
                 query.from(),
-                query.to());
+                query.to(),
+                restriction.branchCode(),
+                restriction.tenantWide());
 
         RecordRepository.Page found =
                 recordScope.inScope(clientId, () -> repository.findRecords(

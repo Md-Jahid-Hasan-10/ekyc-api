@@ -147,6 +147,8 @@ public class RecordRepository {
      * @param riskGrade        the risk grade, or null
      * @param from             the start of the date range, or null
      * @param to               the end of the date range, or null
+     * @param restrictedBranch the branch the CALLER is restricted to, or null
+     * @param includeUnassigned whether the rows with no branch are within the caller's reach
      */
     public record Filters(
             String customerReference,
@@ -154,7 +156,37 @@ public class RecordRepository {
             String branchCode,
             String riskGrade,
             Instant from,
-            Instant to) {
+            Instant to,
+            String restrictedBranch,
+            boolean includeUnassigned) {
+
+        /**
+         * The filters with no restriction on them.
+         *
+         * <p><strong>THIS IS THE BANK'S OWN VIEW, AND IT IS UNRESTRICTED ON PURPOSE.</strong>
+         * A bank's API key names the BANK, and the bank's backend integration reads the
+         * bank's whole tenant — that is what an integration is for. The staff route is the
+         * one that is restricted, because a staff route is a PERSON, and a person works one
+         * branch.
+         *
+         * @param customerReference the bank's identifier for the customer, or null
+         * @param status           the status to filter on, or null
+         * @param branchCode       the branch, or null
+         * @param riskGrade        the risk grade, or null
+         * @param from             the start of the date range, or null
+         * @param to               the end of the date range, or null
+         * @return the unrestricted filters
+         */
+        public static Filters unrestricted(
+                String customerReference,
+                String status,
+                String branchCode,
+                String riskGrade,
+                Instant from,
+                Instant to) {
+            return new Filters(customerReference, status, branchCode, riskGrade, from, to,
+                    null, true);
+        }
     }
 
     /**
@@ -201,7 +233,7 @@ public class RecordRepository {
                 recordMapper, pageArguments.toArray());
 
         long total = recordJdbcTemplate.queryForObject(
-                COUNT_RECORDS_SQL + where, Long.class, countArguments.toArray());
+                COUNT_RECORDS_SQL, Long.class, clientId);
 
         return new Page(records, total);
     }
@@ -239,6 +271,14 @@ public class RecordRepository {
      * STRING.</strong> The filters are values, not SQL. A filter that was spliced into the
      * statement would be an injection point on a bank-facing endpoint — and the fragments
      * here are constants, so the only thing a caller controls is a bound parameter.
+     *
+     * <p><strong>AND THE SERVER'S OWN RESTRICTION IS THE FIRST FRAGMENT, NOT THE LAST.</strong>
+     * The caller's {@code branchCode} is a FILTER — a request to see less. The caller's
+     * own restriction is a BOUNDARY — a statement of what they may see at all. Putting the
+     * boundary first means the two are ANDed in the order they must hold: the caller is
+     * inside their branch, and then the filter narrows within it. A caller who passes
+     * another branch's code gets {@code branch_code = 'their own' AND branch_code = 'the
+     * other one'} — no rows, and no hint that the other branch exists.
      */
     private String filterClause(Filters filters, List<Object> arguments) {
         if (filters == null) {
@@ -246,6 +286,24 @@ public class RecordRepository {
         }
 
         StringBuilder clause = new StringBuilder();
+
+        // THE RESTRICTION. This is the backend's answer to "a maker must only see their own
+        // branch's cases", and it lives in the STATEMENT rather than in the controller —
+        // a controller that forgot to apply it would return every branch's cases, and
+        // nothing else would notice.
+        if (filters.restrictedBranch() != null) {
+            clause.append(" AND branch_code = ?");
+            arguments.add(filters.restrictedBranch());
+        } else if (!filters.includeUnassigned()) {
+            // A REVIEWER WITH NO ASSIGNMENT SEES NOTHING.
+            //
+            // `AND FALSE` rather than `AND branch_code IS NULL`, because the two are not
+            // the same: a row with a branch would satisfy the second, and a reviewer with
+            // no assignment must not see it either. And `AND FALSE` is explicit where
+            // `branch_code = NULL` would drop the rows by accident of SQL's three-valued
+            // logic — an accident that reads like a decision.
+            clause.append(" AND FALSE");
+        }
 
         if (filters.customerReference() != null && !filters.customerReference().isBlank()) {
             clause.append(" AND customer_reference = ?");
@@ -257,6 +315,10 @@ public class RecordRepository {
             arguments.add(filters.status());
         }
 
+        // AND THE CALLER'S OWN BRANCH FILTER, WHICH MAY ONLY NARROW.
+        //
+        // It is ANDed with the restriction above, so it cannot widen: a caller who names
+        // a branch they do not work at gets an empty list, not another branch's cases.
         if (filters.branchCode() != null && !filters.branchCode().isBlank()) {
             clause.append(" AND branch_code = ?");
             arguments.add(filters.branchCode());

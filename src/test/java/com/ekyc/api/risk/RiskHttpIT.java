@@ -131,6 +131,50 @@ class RiskHttpIT {
             insertUser(connection, TENANT, "maker@bank.test", "MAKER");
             insertUser(connection, TENANT, "checker@bank.test", "CHECKER");
             insertUser(connection, OTHER_TENANT, "admin@other.test", "TENANT_ADMIN");
+
+            // THE REVIEWERS WORK AT THE BRANCH THE FIXTURE'S CASES ARE RAISED AT.
+            //
+            // A maker sees only their own branch, so the fixture's reviewer and the
+            // fixture's cases have to be at the same branch. Without this the reviewer
+            // would see an empty queue, and the risk-filter test would be measuring an
+            // empty list rather than the filter.
+            assignBranch(connection, TENANT, "maker@bank.test", FIXTURE_BRANCH);
+            assignBranch(connection, TENANT, "checker@bank.test", FIXTURE_BRANCH);
+        }
+    }
+
+    /**
+     * The branch the fixture's reviewers work at, and the branch its cases are raised
+     * at.
+     *
+     * <p><strong>THE TWO MUST MATCH.</strong> Under strict isolation a reviewer sees only
+     * their own branch, so a case raised at no branch is invisible to a reviewer at
+     * BRANCH-001 — and the filter tests here would be measuring an empty queue.
+     */
+    private static final String FIXTURE_BRANCH = "BRANCH-001";
+
+    /**
+     * Assigns a staff member to a branch.
+     *
+     * @param connection the owner connection
+     * @param clientId   the tenant
+     * @param email      the staff member
+     * @param branchCode the branch they work at
+     */
+    private void assignBranch(Connection connection, UUID clientId, String email,
+            String branchCode) throws SQLException {
+        try (PreparedStatement statement = connection.prepareStatement(
+                """
+                INSERT INTO auth.user_branches (client_id, user_id, branch_code)
+                VALUES (?, (SELECT id FROM auth.users WHERE client_id = ? AND email = ?), ?)
+                ON CONFLICT (user_id, client_id) DO UPDATE
+                    SET branch_code = EXCLUDED.branch_code
+                """)) {
+            statement.setObject(1, clientId);
+            statement.setObject(2, clientId);
+            statement.setString(3, email);
+            statement.setString(4, branchCode);
+            statement.executeUpdate();
         }
     }
 
@@ -528,7 +572,7 @@ class RiskHttpIT {
         UUID applicationId = workflowService.submit(TENANT, sessionId,
                 new WorkflowService.Submission("CUST-RISK-READ", List.of("PHONE_OTP"),
                         com.ekyc.contracts.domain.ReviewModel.MAKER_CHECKER_BANK,
-                        null, null, null)).application().id();
+                        null, null, FIXTURE_BRANCH)).application().id();
 
         setRisk(applicationId, "MEDIUM", "42.5");
 
@@ -556,7 +600,7 @@ class RiskHttpIT {
         UUID applicationId = workflowService.submit(TENANT, sessionId,
                 new WorkflowService.Submission("CUST-RISK-ADMIN", List.of("PHONE_OTP"),
                         com.ekyc.contracts.domain.ReviewModel.MAKER_CHECKER_BANK,
-                        null, null, null)).application().id();
+                        null, null, FIXTURE_BRANCH)).application().id();
 
         String token = tokenFor(TENANT, "admin@bank.test");
 
@@ -579,7 +623,7 @@ class RiskHttpIT {
         UUID applicationId = workflowService.submit(TENANT, sessionId,
                 new WorkflowService.Submission("CUST-RISK-NONE", List.of("PHONE_OTP"),
                         com.ekyc.contracts.domain.ReviewModel.MAKER_CHECKER_BANK,
-                        null, null, null)).application().id();
+                        null, null, FIXTURE_BRANCH)).application().id();
 
         String token = tokenFor(TENANT, "maker@bank.test");
 
@@ -621,12 +665,12 @@ class RiskHttpIT {
         UUID highApplication = workflowService.submit(TENANT, highSession,
                 new WorkflowService.Submission("CUST-RISK-HIGH", List.of("PHONE_OTP"),
                         com.ekyc.contracts.domain.ReviewModel.MAKER_CHECKER_BANK,
-                        null, null, null)).application().id();
+                        null, null, FIXTURE_BRANCH)).application().id();
 
         UUID lowApplication = workflowService.submit(TENANT, lowSession,
                 new WorkflowService.Submission("CUST-RISK-LOW", List.of("PHONE_OTP"),
                         com.ekyc.contracts.domain.ReviewModel.MAKER_CHECKER_BANK,
-                        null, null, null)).application().id();
+                        null, null, FIXTURE_BRANCH)).application().id();
 
         setRisk(highApplication, "HIGH", "88.0");
         setRisk(lowApplication, "LOW", "5.0");
@@ -670,7 +714,7 @@ class RiskHttpIT {
         UUID applicationId = workflowService.submit(TENANT, sessionId,
                 new WorkflowService.Submission("CUST-RISK-CUSTOMER", List.of("PHONE_OTP"),
                         com.ekyc.contracts.domain.ReviewModel.MAKER_CHECKER_BANK,
-                        null, null, null)).application().id();
+                        null, null, FIXTURE_BRANCH)).application().id();
 
         setRisk(applicationId, "HIGH", "88.0");
 
