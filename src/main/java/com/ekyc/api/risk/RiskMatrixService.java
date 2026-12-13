@@ -55,6 +55,28 @@ public class RiskMatrixService {
     public static final String INVALID_NUMBER_CODE = "client.invalid_risk_number";
 
     /**
+     * The code for a request with two options of one factor carrying the same label.
+     *
+     * <p><strong>THE LABELS ARE THE CUSTOMER'S INTERFACE.</strong> Two options called
+     * "Retired" and "retired" are two entries in a dropdown that no customer can tell
+     * apart, and the console would list them side by side. So the label is unique within
+     * a factor — case-insensitively, because a dropdown is not a case-sensitive interface.
+     */
+    public static final String DUPLICATE_OPTION_LABEL_CODE =
+            "client.duplicate_risk_option_label";
+
+    /**
+     * The code for a request that leaves a customer-answered factor with no active option.
+     *
+     * <p><strong>A REQUIRED DROPDOWN WITH NOTHING IN IT IS A BROKEN JOURNEY.</strong> The
+     * customer would be shown an empty list and could not submit, and the case would fail
+     * to score — and the bank would be told that its customer could not complete the
+     * form. So the matrix is refused at save time, where the administrator can see it.
+     */
+    public static final String NO_ACTIVE_OPTION_CODE =
+            "client.no_active_risk_option";
+
+    /**
      * How close the weights must sum to 1.
      *
      * <p><strong>A TOLERANCE, NOT AN EXACT MATCH.</strong> The weights are stored as
@@ -122,7 +144,7 @@ public class RiskMatrixService {
         Map<String, List<RiskFactorValue>> valuesByFactor = new LinkedHashMap<>();
 
         clientJdbcTemplate.query("""
-                SELECT factor_code, label, weight, missing_points
+                SELECT factor_code, label, weight, missing_points, points_scale
                 FROM client.tenant_risk_factors
                 WHERE client_id = ? AND matrix_version = (
                         SELECT version FROM client.tenant_risk_matrix_versions
@@ -136,16 +158,17 @@ public class RiskMatrixService {
                     resultSet.getString("label"),
                     resultSet.getDouble("weight"),
                     resultSet.getDouble("missing_points"),
+                    resultSet.getDouble("points_scale"),
                     List.of()));
         }, clientId, clientId);
 
         clientJdbcTemplate.query("""
-                SELECT factor_code, value_code, label, points, is_missing
+                SELECT factor_code, value_code, label, points, is_missing, position, active
                 FROM client.tenant_risk_factor_values
                 WHERE client_id = ? AND matrix_version = (
                         SELECT version FROM client.tenant_risk_matrix_versions
                         WHERE client_id = ? AND active = TRUE)
-                ORDER BY factor_code, is_missing DESC, value_code
+                ORDER BY factor_code, is_missing DESC, position, value_code
                 """, resultSet -> {
             String factorCode = resultSet.getString("factor_code");
             List<RiskFactorValue> values = valuesByFactor.get(factorCode);
@@ -156,7 +179,9 @@ public class RiskMatrixService {
                     resultSet.getString("value_code"),
                     resultSet.getString("label"),
                     resultSet.getDouble("points"),
-                    resultSet.getBoolean("is_missing")));
+                    resultSet.getBoolean("is_missing"),
+                    resultSet.getInt("position"),
+                    resultSet.getBoolean("active")));
         }, clientId, clientId);
 
         List<RiskFactorDefinition> withValues = new ArrayList<>();
@@ -166,6 +191,7 @@ public class RiskMatrixService {
                     factor.label(),
                     factor.weight(),
                     factor.missingPoints(),
+                    factor.pointsScale(),
                     valuesByFactor.getOrDefault(factor.code(), List.of())));
         }
 
@@ -404,8 +430,9 @@ public class RiskMatrixService {
         clientJdbcTemplate.update("""
                 INSERT INTO client.tenant_risk_factors
                     (client_id, matrix_version, factor_code, label, weight,
-                     missing_points, position)
-                SELECT client_id, ?, factor_code, label, weight, missing_points, position
+                     missing_points, position, points_scale)
+                SELECT client_id, ?, factor_code, label, weight, missing_points, position,
+                       points_scale
                 FROM client.tenant_risk_factors
                 WHERE client_id = ? AND matrix_version = ?
                 """, nextVersion, clientId, defaultVersion);
@@ -413,8 +440,9 @@ public class RiskMatrixService {
         clientJdbcTemplate.update("""
                 INSERT INTO client.tenant_risk_factor_values
                     (client_id, matrix_version, factor_code, value_code, label,
-                     points, is_missing)
-                SELECT client_id, ?, factor_code, value_code, label, points, is_missing
+                     points, is_missing, position, active)
+                SELECT client_id, ?, factor_code, value_code, label, points, is_missing,
+                       position, active
                 FROM client.tenant_risk_factor_values
                 WHERE client_id = ? AND matrix_version = ?
                 """, nextVersion, clientId, defaultVersion);
@@ -453,6 +481,29 @@ public class RiskMatrixService {
      * @param clientId    the tenant
      * @param matrixVersion the version being written
      */
+    /**
+     * Writes the platform's default matrix for a tenant that has none.
+     *
+     * <p><strong>THE THREE CUSTOMER-ANSWERED FACTORS CARRY THE PRODUCT'S OWN
+     * OPTIONS, ON A 1..5 SCALE.</strong> PROFESSION, INCOME and SOURCE_OF_FUNDS are
+     * questions the customer answers from a dropdown the bank owns, so the default
+     * matrix must already offer the answers a bank would want to start with, and their
+     * points must be on the small scale the product specifies — higher means higher
+     * risk.
+     *
+     * <p><strong>AND THE DERIVED FACTORS KEEP THE PLATFORM'S OWN CODES AND THEIR 0..100
+     * SCALE.</strong> ACCOUNT_TYPE, BRANCH and NID_STATUS are not questions the customer
+     * answers; the platform observes them. Their points are therefore on the historical
+     * 0..100 scale, and mixing the two scales inside one matrix is why the calculation
+     * divides by the sum of the weights rather than summing raw points.
+     *
+     * <p><strong>AND EVERY FACTOR HAS A "NOT COLLECTED" ROW AT THE END.</strong> A
+     * tenant can switch a KYC step off, and the factor then has no answer. The
+     * calculation still has to score the case, and it scores it against this row.
+     *
+     * @param clientId     the tenant
+     * @param matrixVersion the version being written
+     */
     private void writeDefaultMatrix(UUID clientId, int matrixVersion) {
         clientJdbcTemplate.update("""
                 INSERT INTO client.tenant_risk_matrix_versions
@@ -464,14 +515,14 @@ public class RiskMatrixService {
         clientJdbcTemplate.update("""
                 INSERT INTO client.tenant_risk_factors
                     (client_id, matrix_version, factor_code, label, weight,
-                     missing_points, position)
+                     missing_points, position, points_scale)
                 VALUES
-                    (?, ?, 'PROFESSION',      'Profession',       0.30, 0, 0),
-                    (?, ?, 'INCOME',          'Monthly income',   0.20, 0, 1),
-                    (?, ?, 'SOURCE_OF_FUNDS', 'Source of funds',  0.20, 0, 2),
-                    (?, ?, 'ACCOUNT_TYPE',    'Account type',     0.15, 0, 3),
-                    (?, ?, 'BRANCH',          'Branch',           0.10, 0, 4),
-                    (?, ?, 'NID_STATUS',      'NID verification', 0.05, 0, 5)
+                    (?, ?, 'PROFESSION',      'Profession',       0.30, 0, 0, 5),
+                    (?, ?, 'INCOME',          'Monthly income',   0.20, 0, 1, 5),
+                    (?, ?, 'SOURCE_OF_FUNDS', 'Source of funds',  0.20, 0, 2, 5),
+                    (?, ?, 'ACCOUNT_TYPE',    'Account type',     0.15, 0, 3, 100),
+                    (?, ?, 'BRANCH',          'Branch',           0.10, 0, 4, 100),
+                    (?, ?, 'NID_STATUS',      'NID verification', 0.05, 0, 5, 100)
                 ON CONFLICT (client_id, matrix_version, factor_code) DO NOTHING
                 """,
                 clientId, matrixVersion, clientId, matrixVersion, clientId, matrixVersion,
@@ -480,59 +531,59 @@ public class RiskMatrixService {
         clientJdbcTemplate.update("""
                 INSERT INTO client.tenant_risk_factor_values
                     (client_id, matrix_version, factor_code, value_code, label,
-                     points, is_missing)
+                     points, is_missing, position, active)
                 VALUES
-                    -- PROFESSION
-                    (?, ?, 'PROFESSION', 'SALARIED',    'Salaried employee',   10, false),
-                    (?, ?, 'PROFESSION', 'BUSINESS',    'Business owner',      25, false),
-                    (?, ?, 'PROFESSION', 'STUDENT',     'Student',              0, false),
-                    (?, ?, 'PROFESSION', 'RETIRED',     'Retired',             15, false),
-                    (?, ?, 'PROFESSION', 'OTHER',       'Other',               20, false),
-                    (?, ?, 'PROFESSION', '__MISSING__', 'Not collected',        0, true),
-                    -- INCOME
-                    (?, ?, 'INCOME', 'BELOW_10K',        'Below 10,000',         0, false),
-                    (?, ?, 'INCOME', 'BETWEEN_10K_50K',  '10,000 - 50,000',     10, false),
-                    (?, ?, 'INCOME', 'BETWEEN_50K_200K', '50,000 - 200,000',    20, false),
-                    (?, ?, 'INCOME', 'ABOVE_200K',       'Above 200,000',       30, false),
-                    (?, ?, 'INCOME', '__MISSING__',      'Not collected',        0, true),
-                    -- SOURCE OF FUNDS
-                    (?, ?, 'SOURCE_OF_FUNDS', 'SALARY',       'Salary',          0, false),
-                    (?, ?, 'SOURCE_OF_FUNDS', 'BUSINESS',     'Business income', 15, false),
-                    (?, ?, 'SOURCE_OF_FUNDS', 'REMITTANCE',   'Remittance',     50, false),
-                    (?, ?, 'SOURCE_OF_FUNDS', 'INHERITANCE',  'Inheritance',    25, false),
-                    (?, ?, 'SOURCE_OF_FUNDS', 'SELF_EMPLOYED','Self-employed',  10, false),
-                    (?, ?, 'SOURCE_OF_FUNDS', 'OTHER',        'Other',          30, false),
-                    (?, ?, 'SOURCE_OF_FUNDS', '__MISSING__',  'Not collected',   0, true),
-                    -- ACCOUNT TYPE
-                    (?, ?, 'ACCOUNT_TYPE', 'SAVINGS',     'Savings',           0, false),
-                    (?, ?, 'ACCOUNT_TYPE', 'CURRENT',     'Current account',  10, false),
-                    (?, ?, 'ACCOUNT_TYPE', 'STUDENT',     'Student account',   0, false),
-                    (?, ?, 'ACCOUNT_TYPE', 'FIXED',       'Fixed deposit',     0, false),
-                    (?, ?, 'ACCOUNT_TYPE', 'DPS',         'Deposit pension scheme', 0, false),
-                    (?, ?, 'ACCOUNT_TYPE', 'OTHER',       'Other',            15, false),
-                    (?, ?, 'ACCOUNT_TYPE', '__MISSING__', 'Not collected',     0, true),
-                    -- BRANCH
-                    (?, ?, 'BRANCH', 'MAIN',        'Main branch',      0, false),
-                    (?, ?, 'BRANCH', 'SUB',         'Sub-branch',      10, false),
-                    (?, ?, 'BRANCH', 'REMOTE',      'Remote / online', 20, false),
-                    (?, ?, 'BRANCH', '__MISSING__', 'Not collected',    0, true),
-                    -- NID STATUS
-                    (?, ?, 'NID_STATUS', 'VERIFIED',     'Verified',        0, false),
-                    (?, ?, 'NID_STATUS', 'NOT_VERIFIED', 'Not verified',   60, false),
-                    (?, ?, 'NID_STATUS', '__MISSING__',  'Not collected',  0, true)
+                    (?, ?, 'PROFESSION', 'SALARIED_PRIVATE', 'Salaried (private)', 1, false, 0, true),
+                    (?, ?, 'PROFESSION', 'GOVERNMENT_SERVICE', 'Government service', 1, false, 1, true),
+                    (?, ?, 'PROFESSION', 'BUSINESS_OWNER', 'Business owner', 3, false, 2, true),
+                    (?, ?, 'PROFESSION', 'SELF_EMPLOYED_FREELANCER', 'Self-employed / Freelancer', 3, false, 3, true),
+                    (?, ?, 'PROFESSION', 'PROFESSIONAL', 'Professional (doctor, engineer, lawyer)', 2, false, 4, true),
+                    (?, ?, 'PROFESSION', 'STUDENT', 'Student', 1, false, 5, true),
+                    (?, ?, 'PROFESSION', 'HOMEMAKER', 'Homemaker', 1, false, 6, true),
+                    (?, ?, 'PROFESSION', 'FARMER', 'Farmer', 2, false, 7, true),
+                    (?, ?, 'PROFESSION', 'RETIRED', 'Retired', 1, false, 8, true),
+                    (?, ?, 'PROFESSION', 'POLITICIAN_SPO', 'Politician / senior public official', 5, false, 9, true),
+                    (?, ?, 'PROFESSION', 'UNEMPLOYED', 'Unemployed', 4, false, 10, true),
+                    (?, ?, 'PROFESSION', 'OTHER', 'Other', 3, false, 11, true),
+                    (?, ?, 'INCOME', 'BELOW_25K', 'Below 25,000', 1, false, 0, true),
+                    (?, ?, 'INCOME', 'BETWEEN_25K_50K', '25,000 to 50,000', 1, false, 1, true),
+                    (?, ?, 'INCOME', 'BETWEEN_50K_100K', '50,001 to 100,000', 2, false, 2, true),
+                    (?, ?, 'INCOME', 'BETWEEN_100K_200K', '100,001 to 200,000', 3, false, 3, true),
+                    (?, ?, 'INCOME', 'ABOVE_200K', 'Above 200,000', 4, false, 4, true),
+                    (?, ?, 'SOURCE_OF_FUNDS', 'SALARY', 'Salary', 1, false, 0, true),
+                    (?, ?, 'SOURCE_OF_FUNDS', 'BUSINESS_INCOME', 'Business income', 3, false, 1, true),
+                    (?, ?, 'SOURCE_OF_FUNDS', 'REMITTANCE', 'Remittance', 4, false, 2, true),
+                    (?, ?, 'SOURCE_OF_FUNDS', 'SAVINGS', 'Savings', 1, false, 3, true),
+                    (?, ?, 'SOURCE_OF_FUNDS', 'INVESTMENT', 'Investment', 2, false, 4, true),
+                    (?, ?, 'SOURCE_OF_FUNDS', 'INHERITANCE_OR_GIFT', 'Inheritance or gift', 2, false, 5, true),
+                    (?, ?, 'SOURCE_OF_FUNDS', 'AGRICULTURE', 'Agriculture', 2, false, 6, true),
+                    (?, ?, 'SOURCE_OF_FUNDS', 'OTHER', 'Other', 3, false, 7, true),
+                    (?, ?, 'ACCOUNT_TYPE', 'SAVINGS', 'Savings', 0, false, 0, true),
+                    (?, ?, 'ACCOUNT_TYPE', 'CURRENT', 'Current account', 10, false, 1, true),
+                    (?, ?, 'ACCOUNT_TYPE', 'STUDENT', 'Student account', 0, false, 2, true),
+                    (?, ?, 'ACCOUNT_TYPE', 'FIXED', 'Fixed deposit', 0, false, 3, true),
+                    (?, ?, 'ACCOUNT_TYPE', 'DPS', 'Deposit pension scheme', 0, false, 4, true),
+                    (?, ?, 'ACCOUNT_TYPE', 'OTHER', 'Other', 15, false, 5, true),
+                    (?, ?, 'BRANCH', 'MAIN', 'Main branch', 0, false, 0, true),
+                    (?, ?, 'BRANCH', 'SUB', 'Sub-branch', 10, false, 1, true),
+                    (?, ?, 'BRANCH', 'REMOTE', 'Remote / online', 20, false, 2, true),
+                    (?, ?, 'NID_STATUS', 'VERIFIED', 'Verified', 0, false, 0, true),
+                    (?, ?, 'NID_STATUS', 'NOT_VERIFIED', 'Not verified', 60, false, 1, true),
+                    (?, ?, 'PROFESSION', '__MISSING__', 'Not collected', 0, true, 9999, true),
+                    (?, ?, 'INCOME', '__MISSING__', 'Not collected', 0, true, 9999, true),
+                    (?, ?, 'SOURCE_OF_FUNDS', '__MISSING__', 'Not collected', 0, true, 9999, true),
+                    (?, ?, 'ACCOUNT_TYPE', '__MISSING__', 'Not collected', 0, true, 9999, true),
+                    (?, ?, 'BRANCH', '__MISSING__', 'Not collected', 0, true, 9999, true),
+                    (?, ?, 'NID_STATUS', '__MISSING__', 'Not collected', 0, true, 9999, true)
                 ON CONFLICT (client_id, matrix_version, factor_code, value_code) DO NOTHING
                 """,
-                clientId, matrixVersion, clientId, matrixVersion, clientId, matrixVersion,
-                clientId, matrixVersion, clientId, matrixVersion, clientId, matrixVersion,
-                clientId, matrixVersion, clientId, matrixVersion, clientId, matrixVersion,
-                clientId, matrixVersion, clientId, matrixVersion, clientId, matrixVersion,
-                clientId, matrixVersion, clientId, matrixVersion, clientId, matrixVersion,
-                clientId, matrixVersion, clientId, matrixVersion, clientId, matrixVersion,
-                clientId, matrixVersion, clientId, matrixVersion, clientId, matrixVersion,
-                clientId, matrixVersion, clientId, matrixVersion, clientId, matrixVersion,
-                clientId, matrixVersion, clientId, matrixVersion, clientId, matrixVersion,
-                clientId, matrixVersion, clientId, matrixVersion, clientId, matrixVersion,
-                clientId, matrixVersion, clientId, matrixVersion);
+                clientId, matrixVersion, clientId, matrixVersion, clientId, matrixVersion, clientId, matrixVersion, clientId, matrixVersion, clientId, matrixVersion,
+                clientId, matrixVersion, clientId, matrixVersion, clientId, matrixVersion, clientId, matrixVersion, clientId, matrixVersion, clientId, matrixVersion,
+                clientId, matrixVersion, clientId, matrixVersion, clientId, matrixVersion, clientId, matrixVersion, clientId, matrixVersion, clientId, matrixVersion,
+                clientId, matrixVersion, clientId, matrixVersion, clientId, matrixVersion, clientId, matrixVersion, clientId, matrixVersion, clientId, matrixVersion,
+                clientId, matrixVersion, clientId, matrixVersion, clientId, matrixVersion, clientId, matrixVersion, clientId, matrixVersion, clientId, matrixVersion,
+                clientId, matrixVersion, clientId, matrixVersion, clientId, matrixVersion, clientId, matrixVersion, clientId, matrixVersion, clientId, matrixVersion,
+                clientId, matrixVersion, clientId, matrixVersion, clientId, matrixVersion, clientId, matrixVersion, clientId, matrixVersion, clientId, matrixVersion);
 
         clientJdbcTemplate.update("""
                 INSERT INTO client.tenant_risk_thresholds
@@ -549,6 +600,18 @@ public class RiskMatrixService {
     /**
      * Writes the request's factors and their answers.
      *
+     * <p><strong>THE ANSWERS ARE WRITTEN IN THE ORDER THE REQUEST LISTED THEM, UNLESS THE
+     * REQUEST SAID OTHERWISE.</strong> The {@code position} column is what the console
+     * reorders by, so a request that sends explicit positions is obeyed exactly. A request
+     * that sends none — an older console, or a script — gets the order it listed them in,
+     * which is the order the console was already showing. So an upgrade does not reshuffle
+     * a bank's options.
+     *
+     * <p><strong>AND THE "NOT COLLECTED" ROW IS ALWAYS ACTIVE AND ALWAYS LAST.</strong> It
+     * is not an option a customer chooses, so it is not something an administrator can
+     * deactivate — a deactivated missing row would leave an unanswered factor with no row
+     * to score it against, and the calculation would then have nothing to read.
+     *
      * @param clientId    the tenant
      * @param nextVersion the version being created
      * @param request     the matrix the tenant wants
@@ -559,12 +622,14 @@ public class RiskMatrixService {
             clientJdbcTemplate.update("""
                     INSERT INTO client.tenant_risk_factors
                         (client_id, matrix_version, factor_code, label, weight,
-                         missing_points, position)
-                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                         missing_points, position, points_scale)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     clientId, nextVersion, factor.code(), factor.label(),
-                    factor.weight(), factor.missingPoints(), position);
+                    factor.weight(), factor.missingPoints(), position,
+                    RiskFactorCatalogue.pointsScale(factor.code()));
 
+            int fallbackPosition = 0;
             for (RiskMatrixRequest.ValueRequest value : factor.values()) {
                 // THE "NOT COLLECTED" ROW CARRIES THE FACTOR'S OWN missingPoints.
                 //
@@ -576,14 +641,22 @@ public class RiskMatrixService {
                 boolean isMissing = RiskCalculator.MISSING_VALUE_CODE.equals(value.code());
                 double points = isMissing ? factor.missingPoints() : value.points();
 
+                int optionPosition = value.position() == null
+                        ? fallbackPosition
+                        : value.position();
+                fallbackPosition++;
+
+                // THE MISSING ROW IS ALWAYS ACTIVE AND ALWAYS SORTS LAST.
+                boolean active = isMissing || value.activeOrDefault();
+
                 clientJdbcTemplate.update("""
                         INSERT INTO client.tenant_risk_factor_values
                             (client_id, matrix_version, factor_code, value_code,
-                             label, points, is_missing)
-                        VALUES (?, ?, ?, ?, ?, ?, ?)
+                             label, points, is_missing, position, active)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """,
                         clientId, nextVersion, factor.code(), value.code(),
-                        value.label(), points, isMissing);
+                        value.label(), points, isMissing, optionPosition, active);
             }
 
             position++;
@@ -641,6 +714,8 @@ public class RiskMatrixService {
         List<String> unknownValues = new ArrayList<>();
         List<String> incompleteFactors = new ArrayList<>();
         List<String> badNumbers = new ArrayList<>();
+        List<String> duplicateLabels = new ArrayList<>();
+        List<String> factorsWithoutAnActiveOption = new ArrayList<>();
 
         double weightSum = 0.0;
 
@@ -661,22 +736,70 @@ public class RiskMatrixService {
             }
 
             boolean hasMissing = false;
+            int activeOptions = 0;
+
+            // THE LABELS ARE COMPARED CASE-INSENSITIVELY.
+            //
+            // Two options whose labels differ only in case are two labels a customer
+            // cannot tell apart in a dropdown, and the console would show them side by
+            // side. The comparison is on the TRIMMED, lower-cased label, so "Retired"
+            // and " retired " are the same label.
+            Map<String, String> labelOwners = new LinkedHashMap<>();
+
             for (RiskMatrixRequest.ValueRequest value : factor.values()) {
-                if (!RiskFactorCatalogue.valueCodes(factor.code()).contains(value.code())
-                        && !RiskCalculator.MISSING_VALUE_CODE.equals(value.code())) {
+                // THE TENANT'S OWN OPTIONS ARE ALLOWED — FOR THE THREE FACTORS THE
+                // CUSTOMER ANSWERS.
+                //
+                // A bank may add "Freelance Designer" to its professions, and the
+                // platform must not refuse the bank's own matrix because the platform
+                // has never heard of it. The three DERIVED factors keep their fixed
+                // vocabulary, because for those the platform observes the answer rather
+                // than offering a list.
+                if (!RiskFactorCatalogue.isCustomerAnswered(factor.code())
+                        && !RiskCalculator.MISSING_VALUE_CODE.equals(value.code())
+                        && !RiskFactorCatalogue.fixedValueCodes(factor.code())
+                                .contains(value.code())) {
                     unknownValues.add(factor.code() + "." + value.code());
                 }
+
                 if (RiskCalculator.MISSING_VALUE_CODE.equals(value.code())) {
                     hasMissing = true;
+                } else if (value.activeOrDefault()) {
+                    activeOptions++;
                 }
+
                 if (value.points() < 0 || value.points() > 100) {
                     badNumbers.add(factor.code() + "." + value.code()
                             + " points " + value.points());
+                }
+
+                String labelKey = value.label() == null
+                        ? ""
+                        : value.label().trim().toLowerCase(java.util.Locale.ROOT);
+
+                if (!labelKey.isEmpty()) {
+                    String owner = labelOwners.putIfAbsent(labelKey, value.code());
+                    if (owner != null && !owner.equals(value.code())) {
+                        duplicateLabels.add(factor.code() + ": \"" + value.label()
+                                + "\" is used twice");
+                    }
                 }
             }
 
             if (!hasMissing) {
                 incompleteFactors.add(factor.code());
+            }
+
+            // AT LEAST ONE ACTIVE OPTION PER FACTOR.
+            //
+            // A factor whose every option is deactivated is a question the customer
+            // cannot answer — a required dropdown with nothing in it. The customer would
+            // be shown an empty list and could not submit, and the case would fail to
+            // score for a reason the bank caused. So the matrix is refused at save time,
+            // where the administrator can see it, rather than at the customer's step.
+            if (RiskFactorCatalogue.isCustomerAnswered(factor.code())
+                    && activeOptions == 0) {
+                factorsWithoutAnActiveOption.add(factor.code());
             }
         }
 
@@ -712,6 +835,25 @@ public class RiskMatrixService {
                             + "is worth: "
                             + String.join(", ", incompleteFactors) + ".",
                     Map.of("incompleteFactors", incompleteFactors));
+        }
+
+        if (!duplicateLabels.isEmpty()) {
+            throw new ClientExceptions.Unprocessable(
+                    DUPLICATE_OPTION_LABEL_CODE,
+                    "Two options of the same factor cannot carry the same label — a "
+                            + "customer cannot tell them apart in a dropdown: "
+                            + String.join("; ", duplicateLabels) + ".",
+                    Map.of("duplicateLabels", duplicateLabels));
+        }
+
+        if (!factorsWithoutAnActiveOption.isEmpty()) {
+            throw new ClientExceptions.Unprocessable(
+                    NO_ACTIVE_OPTION_CODE,
+                    "Every factor the customer answers must keep at least one option "
+                            + "active, or the customer is shown a dropdown with nothing "
+                            + "in it: "
+                            + String.join(", ", factorsWithoutAnActiveOption) + ".",
+                    Map.of("factorsWithoutAnActiveOption", factorsWithoutAnActiveOption));
         }
 
         if (Math.abs(weightSum - 1.0) > WEIGHT_SUM_TOLERANCE) {
@@ -792,7 +934,8 @@ public class RiskMatrixService {
             List<RiskMatrixView.ValueView> values = new ArrayList<>();
             for (RiskFactorValue value : factor.values()) {
                 values.add(new RiskMatrixView.ValueView(
-                        value.code(), value.label(), value.points(), value.missing()));
+                        value.code(), value.label(), value.points(), value.missing(),
+                        value.position(), value.active()));
             }
             factors.add(new RiskMatrixView.FactorView(
                     factor.code(),

@@ -91,6 +91,7 @@ public final class RecordResponses {
      * @param accountInformation the account's money side, as JSON, or null
      * @param nomineeInformation the nominations, as JSON, or null
      * @param serviceEnrollment the service choices, as JSON, or null
+     * @param faceResult        the selfie step's result, as JSON, or null
      * @param decision          the decision, or null
      * @param trail             the decision trail
      * @param submittedAt       when the attempt was submitted, or null
@@ -118,6 +119,7 @@ public final class RecordResponses {
             String accountInformation,
             String nomineeInformation,
             String serviceEnrollment,
+            String faceResult,
             Decision decision,
             List<TrailEvent> trail,
             Instant submittedAt,
@@ -268,6 +270,7 @@ public final class RecordResponses {
                 record.accountInformation(),
                 record.nomineeInformation(),
                 record.serviceEnrollment(),
+                record.faceResult(),
                 decision,
                 trailEvents,
                 record.submittedAt(),

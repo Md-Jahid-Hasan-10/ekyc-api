@@ -63,10 +63,10 @@ public class WorkflowRepository {
                  risk_score, risk_grade, branch_code, completed_steps, failed_at_step,
                  questionnaire_answers, nid_result,
                  customer_information, account_type, account_information,
-                 nominee_information, service_enrollment,
+                 nominee_information, service_enrollment, face_result,
                  submitted_at, created_at, updated_at)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?::jsonb, ?, ?::jsonb, ?::jsonb,
-                    ?::jsonb, ?::jsonb, ?::jsonb, ?::jsonb, ?::jsonb,
+                    ?::jsonb, ?::jsonb, ?::jsonb, ?::jsonb, ?::jsonb, ?::jsonb,
                     ?, now(), now())
             ON CONFLICT (session_id) DO NOTHING
             RETURNING id
@@ -86,7 +86,7 @@ public class WorkflowRepository {
                    risk_score, risk_grade, branch_code, completed_steps, failed_at_step,
                    questionnaire_answers, nid_result,
                    customer_information, account_type, account_information,
-                   nominee_information, service_enrollment,
+                   nominee_information, service_enrollment, face_result,
                    submitted_at, created_at, updated_at, version
             FROM workflow.kyc_applications
             WHERE id = ?
@@ -103,7 +103,7 @@ public class WorkflowRepository {
                    risk_score, risk_grade, branch_code, completed_steps, failed_at_step,
                    questionnaire_answers, nid_result,
                    customer_information, account_type, account_information,
-                   nominee_information, service_enrollment,
+                   nominee_information, service_enrollment, face_result,
                    submitted_at, created_at, updated_at, version
             FROM workflow.kyc_applications
             WHERE session_id = ?
@@ -469,6 +469,7 @@ public class WorkflowRepository {
                     resultSet.getString("account_information"),
                     resultSet.getString("nominee_information"),
                     resultSet.getString("service_enrollment"),
+                    resultSet.getString("face_result"),
                     resultSet.getTimestamp("submitted_at") == null
                             ? null : resultSet.getTimestamp("submitted_at").toInstant(),
                     resultSet.getTimestamp("created_at").toInstant(),
@@ -645,6 +646,7 @@ public class WorkflowRepository {
      * @param accountInformation   the account's money side, as JSON, or null
      * @param nomineeInformation   the nominations, as JSON, or null
      * @param serviceEnrollment    the service choices, as JSON, or null
+     * @param faceResult           the selfie step's result, as JSON, or null
      * @param submittedAt       when it was submitted
      * @return the new application's identifier, or empty if the session already has one
      */
@@ -665,6 +667,7 @@ public class WorkflowRepository {
             String accountInformation,
             String nomineeInformation,
             String serviceEnrollment,
+            String faceResult,
             Instant submittedAt) {
 
         List<String> steps = completedSteps == null ? List.of() : completedSteps;
@@ -688,6 +691,7 @@ public class WorkflowRepository {
                 toJsonbOrNull(accountInformation),
                 toJsonbOrNull(nomineeInformation),
                 toJsonbOrNull(serviceEnrollment),
+                toJsonbOrNull(faceResult),
                 Timestamp.from(submittedAt));
 
         return inserted.isEmpty() ? Optional.empty() : Optional.of(inserted.get(0));

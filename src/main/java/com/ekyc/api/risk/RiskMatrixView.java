@@ -66,16 +66,25 @@ public record RiskMatrixView(
     /**
      * ONE ANSWER IN THE VIEW.
      *
-     * @param code    the answer's code
-     * @param label   the answer's label
-     * @param points  what the answer is worth
-     * @param missing whether this answer means "not collected"
+     * <p><strong>THE POSITION AND THE ACTIVE FLAG ARE PART OF THE VIEW BECAUSE THE
+     * CONSOLE EDITS THEM.</strong> The administrator reorders an answer and deactivates
+     * one, and the view is what they read to do it. A view that carried only the label
+     * and the points would make the console's own state unreadable.
+     *
+     * @param code     the answer's code
+     * @param label    the answer's label
+     * @param points   what the answer is worth
+     * @param missing  whether this answer means "not collected"
+     * @param position where the answer sits in the list
+     * @param active   whether the answer is still offered
      */
     public record ValueView(
             String code,
             String label,
             double points,
-            boolean missing) {
+            boolean missing,
+            int position,
+            boolean active) {
     }
 
     /**

@@ -36,6 +36,7 @@ import java.util.UUID;
  * @param accountInformation   the account's money side, as JSON, or null
  * @param nomineeInformation   the nominations, as JSON, or null
  * @param serviceEnrollment    the service choices, as JSON, or null
+ * @param faceResult           the selfie step's result, as JSON, or null
  * @param submittedAt         when the attempt was submitted, or null
  * @param createdAt           when the attempt began
  * @param updatedAt           when the attempt was last changed
@@ -61,6 +62,7 @@ public record KycRecord(
         String accountInformation,
         String nomineeInformation,
         String serviceEnrollment,
+        String faceResult,
         Instant submittedAt,
         Instant createdAt,
         Instant updatedAt) {

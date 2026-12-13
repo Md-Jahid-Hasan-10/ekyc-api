@@ -289,6 +289,15 @@ public class SubmissionService {
             String nomineeInformation = stepResultJson(sessionId, StepType.NOMINEE_INFORMATION);
             String serviceEnrollment = stepResultJson(sessionId, StepType.SERVICE_ENROLLMENT);
 
+            // THE SELFIE'S RESULT, COPIED THE SAME WAY.
+            //
+            // The selfie is a fact about the case: whether a face check was VERIFIED or
+            // BYPASSED is something the reviewer has to be able to read, and the record
+            // role holds no privilege on `session.step_results`. A tenant that disabled
+            // the step produced no result, so this is NULL — which is honest: the bank
+            // did not ask for a selfie and did not receive one.
+            String faceResult = stepResultJson(sessionId, StepType.FACE_VERIFICATION);
+
             return new SessionFacts(
                     state.get().status(),
                     state.get().customerReference(),
@@ -300,7 +309,8 @@ public class SubmissionService {
                     accountType,
                     accountInformation,
                     nomineeInformation,
-                    serviceEnrollment);
+                    serviceEnrollment,
+                    faceResult);
         });
 
         // THE CASE IS CREATED, AND THE REVIEW MODEL IS COPIED ONTO IT.
@@ -352,7 +362,8 @@ public class SubmissionService {
                 facts.accountType(),
                 facts.accountInformation(),
                 facts.nomineeInformation(),
-                facts.serviceEnrollment());
+                facts.serviceEnrollment(),
+                facts.faceResult());
 
         WorkflowService.SubmissionResult result = workflowService.submit(clientId, sessionId,
                 submission);
@@ -649,6 +660,7 @@ public class SubmissionService {
      * @param accountInformation  the account's money side, as JSON, or null
      * @param nomineeInformation  the nominations, as JSON, or null
      * @param serviceEnrollment   the service choices, as JSON, or null
+     * @param faceResult          the selfie step's result, as JSON, or null
      */
     private record SessionFacts(
             String status,
@@ -661,6 +673,7 @@ public class SubmissionService {
             String accountType,
             String accountInformation,
             String nomineeInformation,
-            String serviceEnrollment) {
+            String serviceEnrollment,
+            String faceResult) {
     }
 }
