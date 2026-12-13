@@ -85,6 +85,16 @@ public class AuthController {
     private static final List<String> ADMINISTRATOR_ROLES =
             List.of("TENANT_ADMIN", "PLATFORM_ADMIN");
 
+    /**
+     * The platform tier's own role code.
+     *
+     * <p><strong>SEPARATE FROM {@link #ADMINISTRATOR_ROLES} ON PURPOSE.</strong> A
+     * platform administrator IS an administrator — so they appear in both lists — but they
+     * are a DIFFERENT tier, and they are refused on the tenant-scoped invitation route.
+     * Folding the two together would take the refusal with them.
+     */
+    private static final String PLATFORM_ADMIN_ROLE = "PLATFORM_ADMIN";
+
     private final AuthService authService;
 
     private final InvitationService invitationService;
@@ -421,6 +431,22 @@ public class AuthController {
                     + "administrative role", userId, clientId);
             throw new AuthExceptions.Forbidden(
                     "Only a tenant administrator may invite staff.");
+        }
+
+        // THE PLATFORM TIER IS REFUSED ON THIS ROUTE TOO. It is an administrator — so it
+        // passed the check above — but it is a DIFFERENT tier: the platform manages banks,
+        // and a bank's own people are that bank's decision. Without this second check the
+        // refusal on the client-module's invitation route would have a hole in it, because
+        // this endpoint creates the same thing.
+        boolean isPlatformAdmin = roles.stream()
+                .anyMatch(PLATFORM_ADMIN_ROLE::equals);
+
+        if (isPlatformAdmin) {
+            log.warn("Platform administrator {} attempted to invite a staff member for "
+                    + "tenant {}", userId, clientId);
+            throw new AuthExceptions.Forbidden(
+                    "The platform tier manages banks; a bank's own staff are managed by that "
+                            + "bank's tenant administrator.");
         }
     }
 

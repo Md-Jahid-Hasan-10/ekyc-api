@@ -124,6 +124,14 @@ public class PlatformClientController {
     //  A TENANT ADMIN manages their OWN bank's staff. The tenant comes from the JWT's
     //  claim, never from the request — so a tenant admin cannot address another tenant's
     //  staff by naming it in the path.
+    //
+    //  <p><strong>AND A PLATFORM ADMIN IS REFUSED HERE, WITH A 403.</strong> The platform
+    //  tier manages BANKS; the bank manages its own PEOPLE. The platform administrator may
+    //  read any bank's staff through {@code /dashboard/v1/platform/tenants/{clientId}/staff}
+    //  — that is the support tool — but hiring and removing a bank's staff is that bank's
+    //  own decision. So the routes below refuse the platform administrator, and the
+    //  refusal is a 403 {@code auth.forbidden}: the request is well-formed and the caller
+    //  is authenticated, they are simply not allowed to make it.
     // -------------------------------------------------------------------------
 
     /**
@@ -133,6 +141,8 @@ public class PlatformClientController {
      */
     @GetMapping("/dashboard/v1/client/staff")
     public ResponseEntity<ApiResponse<List<PlatformClientService.StaffMember>>> listStaff() {
+        refusePlatformAdministrator();
+
         return ResponseEntity.ok(
                 ApiResponse.success(platformClientService.listStaff(currentClientId()),
                         CorrelationIdHolder.getOrCreate()));
@@ -151,6 +161,8 @@ public class PlatformClientController {
     @PostMapping("/dashboard/v1/client/staff/{userId}/deactivate")
     public ResponseEntity<ApiResponse<java.util.Map<String, Object>>> deactivateStaff(
             @PathVariable UUID userId) {
+
+        refusePlatformAdministrator();
 
         platformClientService.deactivateStaff(currentClientId(), userId);
 
@@ -181,6 +193,7 @@ public class PlatformClientController {
         UUID userId = currentUserId();
         UUID clientId = currentClientId();
 
+        refusePlatformAdministrator();
         platformClientService.requireTenantAdministrator(clientId, userId);
 
         UserRole role = platformClientService.resolveRole(request.role());
@@ -220,6 +233,7 @@ public class PlatformClientController {
         UUID userId = currentUserId();
         UUID clientId = currentClientId();
 
+        refusePlatformAdministrator();
         platformClientService.requireTenantAdministrator(clientId, userId);
 
         java.util.List<PlatformClientService.BulkInvitationEntry> entries =
@@ -239,6 +253,26 @@ public class PlatformClientController {
     // -------------------------------------------------------------------------
     //  Helpers
     // -------------------------------------------------------------------------
+
+    /**
+     * Refuses a PLATFORM ADMINISTRATOR on a tenant-scoped staff route.
+     *
+     * <p><strong>THE REFUSAL IS A 403, AND NOT THE 422 THE OTHER ADMINISTRATIVE CHECK
+     * MAKES.</strong> A MAKER who reaches a staff route gets a 422, because the request's
+     * shape was wrong for that tenant. A platform administrator gets a 403, because the
+     * request is well-formed, the caller is authenticated, and the caller is simply not
+     * allowed to make it. The gateway maps {@code AccessDeniedException} to a 403
+     * {@code auth.forbidden}.
+     *
+     * <p><strong>THE CHECK READS THE STORED ROLE ROWS, NOT THE TOKEN.</strong> The token's
+     * roles are a snapshot from the moment it was issued, and a revoked role has to stop
+     * working now rather than when the token expires.
+     *
+     * @return the caller, when they are not the platform tier
+     */
+    private void refusePlatformAdministrator() {
+        platformClientService.refusePlatformAdministrator(currentClientId(), currentUserId());
+    }
 
     /**
      * The signed-in user's identifier.

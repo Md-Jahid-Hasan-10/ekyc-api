@@ -11,6 +11,7 @@ import java.util.UUID;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.security.access.AccessDeniedException;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -59,6 +60,18 @@ public class PlatformClientService {
      */
     private static final List<String> ADMINISTRATOR_ROLES =
             List.of("TENANT_ADMIN", "PLATFORM_ADMIN");
+
+    /**
+     * The platform tier's own role code.
+     *
+     * <p><strong>SEPARATE FROM {@link #ADMINISTRATOR_ROLES} ON PURPOSE.</strong> The two
+     * lists answer different questions. The administrator list answers "may this person
+     * administer a tenant"; this one answers "is this person the PLATFORM tier", and the
+     * platform tier is refused on the tenant-scoped routes. A platform administrator IS an
+     * administrator — so they appear in both — but the two must not be folded together, or
+     * the refusal on the tenant-scoped routes would disappear.
+     */
+    private static final String PLATFORM_ADMIN_ROLE = "PLATFORM_ADMIN";
 
     /**
      * The code the last-administrator refusal carries.
@@ -511,6 +524,50 @@ public class PlatformClientService {
                     "auth.forbidden",
                     "Only a tenant administrator may manage staff.",
                     java.util.Map.of("requiredRole", "TENANT_ADMIN"));
+        }
+    }
+
+    /**
+     * Refuses a PLATFORM ADMINISTRATOR on a TENANT-SCOPED staff route.
+     *
+     * <p><strong>THE PLATFORM TIER MANAGES BANKS; THE BANK MANAGES ITS OWN PEOPLE.</strong>
+     * The two are different in kind, and the platform administrator is not a superset of
+     * the tenant administrator — they are a DIFFERENT tier. A platform administrator may
+     * READ any bank's staff through the platform console, which is the support tool the
+     * platform team works with; what they may not do is hire and fire that bank's people.
+     * That is the bank's own decision, and a platform administrator who could make it
+     * could change who vets that bank's customers without the bank knowing.
+     *
+     * <p><strong>WHY THIS IS A SEPARATE CHECK AND NOT A NARROWING OF
+     * {@link #requireTenantAdministrator}.</strong> That method answers "is this an
+     * administrator of this tenant", and its refusal is a 422 — the request's SHAPE was
+     * wrong for this tenant, which is what a MAKER hitting it is. A platform administrator
+     * hitting it is a different thing: the request is well-formed, the caller is
+     * authenticated, and the caller is simply not allowed to make it. So the refusal is
+     * Spring's {@code AccessDeniedException}, which the gateway maps to a 403
+     * {@code auth.forbidden} — the same mechanism the tenant-settings routes already use.
+     * Narrowing the shared method instead would have turned the MAKER's 422 into a 403 and
+     * broken a contract the existing tests pin.
+     *
+     * <p><strong>THE ROLE IS READ FROM THE TABLE, NOT FROM THE TOKEN.</strong> The same
+     * reason as everywhere else: a revoked role has to stop working now, not when the token
+     * expires.
+     *
+     * @param clientId the tenant
+     * @param userId   the caller
+     */
+    public void refusePlatformAdministrator(UUID clientId, UUID userId) {
+        List<String> roles = authService.rolesOf(clientId, userId);
+
+        boolean isPlatformAdmin = roles.stream()
+                .anyMatch(PLATFORM_ADMIN_ROLE::equals);
+
+        if (isPlatformAdmin) {
+            log.warn("Platform administrator {} attempted a tenant-scoped staff action on "
+                    + "tenant {}", userId, clientId);
+            throw new AccessDeniedException(
+                    "The platform tier manages banks; a bank's own staff are managed by that "
+                            + "bank's tenant administrator.");
         }
     }
 
