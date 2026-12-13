@@ -344,6 +344,31 @@ WHERE payload #> '{stepConfig,BRANCH_DETAILS}' ? 'branches';
 --  leaves behind. Without the guard the second run would fail on the
 --  DROP rather than on the CREATE, and the developer would be looking
 --  in the wrong place.
+--
+--  ---------------------------------------------------------------------
+--  THE WHOLE LIST IS RE-DECLARED, AND THE LIST MUST BE COMPLETE
+--  ---------------------------------------------------------------------
+--
+--  Re-declaring the constraint means writing out every allowed value
+--  again, and the list below was WRONG the first time this migration
+--  was written: it carried `BRANCH_CHANGED` and `KYC_STEPS_CHANGED` but
+--  had DROPPED `RISK_MATRIX_CHANGED`, which `client/V14` had added.
+--
+--  The effect was that a tenant's risk matrix could not be saved at
+--  all — every write to `client.client_change_audit` failed with
+--
+--      ERROR: new row for relation "client_change_audit" violates check
+--      constraint "client_change_audit_change_type_check"
+--
+--  and that took down the risk module's own integration tests.
+--
+--  THE LESSON IS THE HOUSE ONE: a closed value set is a LIST, and the
+--  list is re-written in full every time a value is added. So the list
+--  has to be compared against the enum, not against the last list —
+--  `ClientAuditService.ChangeType` is the code's own copy, and the two
+--  must agree. Adding a value to the enum WITHOUT adding it here is
+--  the failure, and it fails at the moment somebody saves a setting,
+--  not at the moment somebody edits the migration.
 -- ---------------------------------------------------------------------
 DO $$
 BEGIN

@@ -78,14 +78,13 @@
 --  migration by hand must leave the DATABASE in the state the
 --  migration would have produced. Every statement below is
 --  idempotent — `CREATE TABLE IF NOT EXISTS`, `CREATE INDEX IF NOT
---  EXISTS`, `DROP POLICY IF EXISTS` before `CREATE POLICY`, and a
---  guarded `DROP CONSTRAINT` before the `ADD CONSTRAINT`.
+--  EXISTS`, and `DROP POLICY IF EXISTS` before `CREATE POLICY`.
 -- =====================================================================
 
 CREATE TABLE IF NOT EXISTS auth.user_branches (
     -- The tenant the assignment belongs to.
     --
-    -- NO FOREIGN KEY TO client.clients, AND THAT IS LOAD-BEARING.
+    -- NO FOREIGN KEY TO `client.clients`, AND THAT IS LOAD-BEARING.
     --
     -- The AUTH location migrates FIRST (`SchemaDataSourceProperties.API_SCHEMAS`
     -- is auth, client, session, workflow, shared), so at the moment this
@@ -113,6 +112,32 @@ CREATE TABLE IF NOT EXISTS auth.user_branches (
     -- CHECK, which refuses a write whose client_id is not the scope's, and
     -- from the platform, which never writes an assignment for a user at
     -- another tenant.
+    --
+    -- AND IT IS INVISIBLE AGAINST A DATABASE BUILT BY HAND. The live
+    -- development database has `client.clients` already — the infra init
+    -- scripts create it before the API's migrations run — so the constraint
+    -- resolved there and the migration passed. But the integration tests
+    -- build a FRESH Testcontainers Postgres, and there the same migration
+    -- took down EVERY test. A migration that touches ANOTHER schema's
+    -- table is INVISIBLE against a database that was built by hand, and
+    -- FATAL against one that was not — which is why every migration here is
+    -- re-runnable and verified inside BEGIN/ROLLBACK before it is believed.
+    --
+    -- This is the SAME trap `auth/V9` and `auth/V10` walked into and solved:
+    -- a cross-schema reference belongs INSIDE a PLPGSQL body, where the
+    -- table reference is resolved when the function RUNS rather than when
+    -- the statement is applied.
+    --
+    -- So the tenant link is checked by the PLATFORM rather than by the
+    -- database, exactly as this migration's own header already says about
+    -- the BRANCH reference: "the reference is checked by the PLATFORM rather
+    -- than by the database". The tenant on the row is the same kind of
+    -- reference as the branch code — a fact the platform owns and the
+    -- database does not enforce.
+    --
+    -- The cross-tenant write is still impossible: the row's isolation is the
+    -- same as every other table's, and the RLS policy below carries the
+    -- tenant, so a row written for another tenant cannot be written at all.
     client_id uuid NOT NULL,
 
     -- The staff member.

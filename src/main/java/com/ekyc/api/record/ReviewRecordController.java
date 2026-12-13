@@ -1,5 +1,6 @@
 package com.ekyc.api.record;
 
+import com.ekyc.api.auth.AuthService;
 import com.ekyc.api.common.CorrelationIdHolder;
 import com.ekyc.api.common.TenantContextInterceptor.TenantIdentity;
 import com.ekyc.api.workflow.model.CaseAuditEvent;
@@ -11,6 +12,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import org.springframework.http.ResponseEntity;
+import org.springframework.security.access.AccessDeniedException;
 import org.springframework.security.core.Authentication;
 import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.web.bind.annotation.GetMapping;
@@ -67,13 +69,26 @@ import org.springframework.web.bind.annotation.RestController;
 @RequestMapping("/dashboard/v1/reviews/records")
 public class ReviewRecordController {
 
+    /**
+     * The platform tier's own role code.
+     *
+     * <p><strong>THE PLATFORM TIER IS NOT A REVIEWER.</strong> The platform tier manages
+     * banks; a bank's cases are judged by that bank's own staff. So this route — which
+     * serves a bank's case list — refuses the platform administrator.
+     */
+    private static final String PLATFORM_ADMIN_ROLE = "PLATFORM_ADMIN";
+
     private final RecordService recordService;
+
+    private final AuthService authService;
 
     /**
      * @param recordService the merged-records service
+     * @param authService   the role reader
      */
-    public ReviewRecordController(RecordService recordService) {
+    public ReviewRecordController(RecordService recordService, AuthService authService) {
         this.recordService = recordService;
+        this.authService = authService;
     }
 
     /**
@@ -112,6 +127,8 @@ public class ReviewRecordController {
             @RequestParam(defaultValue = "20") int size) {
 
         UUID clientId = currentClientId();
+
+        refusePlatformAdministrator(clientId);
 
         if (!RecordService.isKnownStatus(status)) {
             throw new RecordExceptions.Unprocessable(
@@ -180,6 +197,8 @@ public class ReviewRecordController {
     public ResponseEntity<ApiResponse<RecordResponses.Record>> find(@PathVariable UUID id) {
         UUID clientId = currentClientId();
 
+        refusePlatformAdministrator(clientId);
+
         KycRecord record = recordService.find(clientId, id)
                 .orElseThrow(RecordExceptions.RecordNotFound::new);
 
@@ -229,5 +248,56 @@ public class ReviewRecordController {
         }
 
         return identity.clientId();
+    }
+
+    /**
+     * The calling staff user.
+     *
+     * @return the user's identifier
+     */
+    private UUID currentUserId() {
+        Authentication authentication = SecurityContextHolder.getContext().getAuthentication();
+
+        if (authentication == null || !(authentication.getDetails() instanceof UUID userId)) {
+            throw new RecordExceptions.Unprocessable(
+                    "record.unauthenticated",
+                    "This endpoint requires the reviewer's staff token.",
+                    Map.of());
+        }
+
+        return userId;
+    }
+
+    /**
+     * Refuses a PLATFORM ADMINISTRATOR on the reviewer's case list.
+     *
+     * <p><strong>A BANK'S CASES ARE JUDGED BY THAT BANK'S OWN STAFF.</strong> The platform
+     * administrator manages every bank — they onboard tenants, and they may see any bank's
+     * staff through the platform console — but they are not one of that bank's reviewers.
+     * The platform tier and the tenant tier are different tiers, not a wider and a
+     * narrower one.
+     *
+     * <p><strong>THE REFUSAL IS A 403, NOT A 404 AND NOT AN EMPTY LIST.</strong> The
+     * records exist and the caller is authenticated, so nothing is wrong with the
+     * request's shape — the caller is simply not allowed to make it. The gateway maps
+     * {@code AccessDeniedException} to a 403 {@code auth.forbidden}.
+     *
+     * <p><strong>THE ROLE IS READ FROM THE TABLE, NOT FROM THE TOKEN.</strong> The token's
+     * roles are a snapshot from the moment it was issued, and a revoked role has to stop
+     * working now rather than when the token expires.
+     *
+     * @param clientId the calling tenant
+     */
+    private void refusePlatformAdministrator(UUID clientId) {
+        List<String> roles = authService.rolesOf(clientId, currentUserId());
+
+        boolean isPlatformAdmin = roles.stream()
+                .anyMatch(PLATFORM_ADMIN_ROLE::equals);
+
+        if (isPlatformAdmin) {
+            throw new AccessDeniedException(
+                    "A bank's cases are reviewed by that bank's own staff; the platform tier "
+                            + "manages banks.");
+        }
     }
 }
