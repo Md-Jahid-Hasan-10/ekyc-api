@@ -120,19 +120,20 @@ class KycStepsModuleIT {
     // -------------------------------------------------------------------------
 
     @Test
-    @DisplayName("a tenant with no rows gets ALL EIGHT steps, enabled — not an empty list")
-    void aTenantWithNoRowsGetsAllEightEnabled() throws SQLException {
+    @DisplayName("a tenant with no rows gets ALL NINE steps, enabled — not an empty list")
+    void aTenantWithNoRowsGetsAllNineEnabled() throws SQLException {
         UUID tenant = seedTenant();
 
         ClientResponses.KycStepsView view = kycStepsService.read(tenant);
 
-        assertThat(view.steps()).hasSize(8);
+        assertThat(view.steps()).hasSize(9);
         assertThat(view.steps()).allMatch(ClientResponses.KycStepView::enabled);
         assertThat(view.steps().stream().map(ClientResponses.KycStepView::id).toList())
                 .containsExactly(
                         "PHONE_OTP",
                         "BRANCH_DETAILS",
                         "NID_VERIFICATION",
+                        "FACE_VERIFICATION",
                         "CUSTOMER_INFORMATION",
                         "ACCOUNT_TYPE",
                         "ACCOUNT_INFORMATION",
@@ -188,7 +189,7 @@ class KycStepsModuleIT {
 
         assertThat(enabledIds(view))
                 .containsExactly("PHONE_OTP", "BRANCH_DETAILS");
-        assertThat(view.steps()).hasSize(8);
+        assertThat(view.steps()).hasSize(9);
     }
 
     @Test
@@ -207,13 +208,14 @@ class KycStepsModuleIT {
                         "PHONE_OTP",
                         "BRANCH_DETAILS",
                         "NID_VERIFICATION",
+                        "FACE_VERIFICATION",
                         "CUSTOMER_INFORMATION",
                         "ACCOUNT_TYPE",
                         "ACCOUNT_INFORMATION",
                         "NOMINEE_INFORMATION",
                         "SERVICE_ENROLLMENT");
         assertThat(view.steps().stream().map(ClientResponses.KycStepView::order).toList())
-                .containsExactly(0, 1, 2, 3, 4, 5, 6, 7);
+                .containsExactly(0, 1, 2, 3, 4, 5, 6, 7, 8);
     }
 
     @Test
@@ -272,9 +274,9 @@ class KycStepsModuleIT {
         // The OLD list is every step that was on before, and the NEW list is what the
         // request asked for. Both are in the platform's fixed order.
         assertThat(entry.oldValue())
-                .isEqualTo("PHONE_OTP,BRANCH_DETAILS,NID_VERIFICATION,CUSTOMER_INFORMATION,"
-                        + "ACCOUNT_TYPE,ACCOUNT_INFORMATION,NOMINEE_INFORMATION,"
-                        + "SERVICE_ENROLLMENT");
+                .isEqualTo("PHONE_OTP,BRANCH_DETAILS,NID_VERIFICATION,FACE_VERIFICATION,"
+                        + "CUSTOMER_INFORMATION,ACCOUNT_TYPE,ACCOUNT_INFORMATION,"
+                        + "NOMINEE_INFORMATION,SERVICE_ENROLLMENT");
         assertThat(entry.newValue()).isEqualTo("PHONE_OTP,BRANCH_DETAILS");
     }
 
@@ -339,7 +341,7 @@ class KycStepsModuleIT {
 
         // Tenant B reads its OWN setting, and gets the default — not tenant A's.
         ClientResponses.KycStepsView bView = kycStepsService.read(tenantB);
-        assertThat(enabledIds(bView)).hasSize(8);
+        assertThat(enabledIds(bView)).hasSize(9);
 
         // And the raw read with tenant A's rows and tenant B's tenant set returns
         // NOTHING — the RLS policy hides them.
@@ -393,32 +395,32 @@ class KycStepsModuleIT {
     // -------------------------------------------------------------------------
 
     @Test
-    @DisplayName("a tenant seeded AFTER the migration still gets all eight steps on")
-    void aTenantSeededAfterTheMigrationGetsAllEight() throws SQLException {
+    @DisplayName("a tenant seeded AFTER the migration still gets all nine steps on")
+    void aTenantSeededAfterTheMigrationGetsAllNine() throws SQLException {
         UUID tenant = seedTenant();
 
         // The migration backfills the tenants that EXISTED when it ran. A tenant created
         // after it has no rows — and the answer for a tenant with no rows is the
-        // platform's default: all eight on. Nothing for the tenant to do, and no
+        // platform's default: all nine on. Nothing for the tenant to do, and no
         // surprise for its customers.
         assertThat(queryString(
                 "SELECT count(*) FROM client.tenant_kyc_steps WHERE client_id = '"
                         + tenant + "'"))
                 .isEqualTo("0");
 
-        assertThat(enabledIds(kycStepsService.read(tenant))).hasSize(8);
+        assertThat(enabledIds(kycStepsService.read(tenant))).hasSize(9);
     }
 
     @Test
     @DisplayName("the step type is a CLOSED set — the database refuses a step that is not "
-            + "one of the eight")
+            + "one of the nine")
     void theStepTypeIsAClosedSet() throws SQLException {
         UUID tenant = seedTenant();
 
         // The service refuses an unknown step before it reaches the database, so this
         // asserts the DATABASE's own constraint, by writing directly. QUESTIONNAIRE is
         // the sharpest probe: it was a real step once, so it is in the platform's
-        // vocabulary but NOT in the eight a tenant may choose.
+        // vocabulary but NOT in the nine a tenant may choose.
         assertThatThrownBy(() -> executeAsAppRole(
                 "INSERT INTO client.tenant_kyc_steps (client_id, step_type, enabled, position) "
                         + "VALUES ('" + tenant + "', 'QUESTIONNAIRE', true, 8)"))
