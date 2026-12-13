@@ -435,6 +435,88 @@ class ClientMigrationsIT {
                 .isTrue();
     }
 
+    @Test
+    @DisplayName("the audit trail's change-type list ACCEPTS every change type the code writes")
+    void theAuditTrailAcceptsEveryChangeTypeTheCodeWrites() throws SQLException {
+        // THE REGRESSION TEST FOR A REGRESSION THAT WAS ALREADY SHIPPED ONCE.
+        //
+        // `client.client_change_audit.change_type` carries a CHECK constraint with a CLOSED
+        // list of values. Every migration that adds a value DROPS the constraint and re-adds
+        // it — and a re-added constraint that carries only the NEW value SILENTLY DROPS the
+        // ones that were already there. The symptom is not a migration failure. It is a
+        // RUNTIME write failure, in production, on the code path that uses the dropped value:
+        //
+        //     ERROR: new row for relation "client_change_audit" violates check
+        //            constraint "client_change_audit_change_type_check"
+        //
+        // That is exactly what happened. Task 2's `client/V16__create_tenant_branches.sql`
+        // re-added the list with `BRANCH_CHANGED` but WITHOUT `RISK_MATRIX_CHANGED` — a value
+        // `client/V14__create_tenant_risk_matrix.sql` had added and the risk service writes.
+        // The branch migration was applied to the live database on 2026-12-12, the risk
+        // module's own integration test failed with that error, and the list was the cause.
+        //
+        // IT WAS INVISIBLE TO THE BRANCH MIGRATION'S OWN TEST, which never wrote a
+        // risk-matrix audit row. A migration test that only exercises the value IT ADDS
+        // cannot catch a value it DROPS. This test writes ONE ROW OF EVERY KIND — the
+        // WHOLE enum, taken from the code itself, not a hand-copied list that drifts.
+        //
+        // SO THE LIST IS TAKEN FROM `ClientAuditService.ChangeType`, NOT REPEATED HERE. A
+        // hand-copied list is the same mistake in a different place: it passes while the code
+        // has grown a value the database refuses. The enum is the single source of truth for
+        // "what the platform can write", and this test asks the database whether it agrees.
+        Tenants tenants = tenants();
+        seed(tenants.a(), tenants.b());
+
+        List<String> refused = new ArrayList<>();
+
+        for (ClientAuditService.ChangeType type : ClientAuditService.ChangeType.values()) {
+            // THE WRITE GOES THROUGH THE APP ROLE, because that is the role that writes it
+            // in production. A constraint that only bites the owner would still be a
+            // constraint — but testing the writing role is what makes the test mean what
+            // it says.
+            try {
+                executeAsAppRole("INSERT INTO client.client_change_audit ("
+                        + "client_id, change_type, old_value, new_value, actor_type, "
+                        + "correlation_id) VALUES ('"
+                        + tenants.a() + "', '" + type.name() + "', NULL, 'v', 'SYSTEM', 'corr-"
+                        + type.name() + "')");
+            } catch (SQLException refusedByTheDatabase) {
+                refused.add(type.name() + " (" + refusedByTheDatabase.getMessage() + ")");
+            }
+        }
+
+        assertThat(refused)
+                .as("the database must accept EVERY change type the code can write — the "
+                        + "constraint's list is a UNION of every value the platform writes, "
+                        + "never a replacement list")
+                .isEmpty();
+    }
+
+    @Test
+    @DisplayName("the audit trail REFUSES a change type nothing writes")
+    void theAuditTrailRefusesAChangeTypeNothingWrites() throws SQLException {
+        // THE OTHER HALF OF THE CLOSED LIST.
+        //
+        // A list that accepts everything is not a list; it is a hole in the schema. The
+        // value set is closed precisely so that a future caller cannot write
+        // "SOMETHING_CHANGED" and discover a year later that nothing can filter for it.
+        // This test is the counterpart to the one above: the list must be wide enough for
+        // the code AND narrow enough to reject a value nobody writes.
+        Tenants tenants = tenants();
+        seed(tenants.a(), tenants.b());
+
+        assertThatThrownBy(() -> executeAsAppRole(
+                "INSERT INTO client.client_change_audit ("
+                        + "client_id, change_type, old_value, new_value, actor_type, "
+                        + "correlation_id) VALUES ('"
+                        + tenants.a() + "', 'SOMETHING_CHANGED', NULL, 'v', 'SYSTEM', "
+                        + "'corr-unknown')"))
+                .isInstanceOf(SQLException.class)
+                .satisfies(e -> assertThat(e.getMessage())
+                        .as("the failure must be the CHECK constraint")
+                        .contains("client_change_audit_change_type_check"));
+    }
+
     // -------------------------------------------------------------------------
     //  Helpers
     // -------------------------------------------------------------------------

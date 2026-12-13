@@ -84,7 +84,36 @@
 
 CREATE TABLE IF NOT EXISTS auth.user_branches (
     -- The tenant the assignment belongs to.
-    client_id uuid NOT NULL REFERENCES client.clients (id) ON DELETE CASCADE,
+    --
+    -- NO FOREIGN KEY TO client.clients, AND THAT IS LOAD-BEARING.
+    --
+    -- The AUTH location migrates FIRST (`SchemaDataSourceProperties.API_SCHEMAS`
+    -- is auth, client, session, workflow, shared), so at the moment this
+    -- migration runs, `client.clients` DOES NOT EXIST YET. And a foreign key
+    -- is a relation, and — like the body of a `LANGUAGE sql` function — a
+    -- relation is resolved WHEN THE CONSTRAINT IS CREATED:
+    --
+    --     ERROR: relation "client.clients" does not exist
+    --
+    -- The SAME argument is why `auth.users.client_id` has no foreign key
+    -- either (see V1). The auth schema is CONSISTENT with itself here.
+    --
+    -- AND IT CANNOT BE ADDED BY THE CLIENT LOCATION EITHER. The client
+    -- location migrates after auth and can therefore SEE `client.clients` —
+    -- but a migration there may not depend on the auth schema's tables,
+    -- because the client location is migrated IN ISOLATION by the module's
+    -- own integration test (`ClientModuleIT` applies the client series on
+    -- its own). A constraint added there fails there with:
+    --
+    --     ERROR: relation "auth.user_branches" does not exist
+    --
+    -- So the tenant integrity of an assignment comes from the USER it
+    -- assigns (`user_id REFERENCES auth.users` — an assignment's tenant is
+    -- the user's tenant, by construction), from the RLS policy's WITH
+    -- CHECK, which refuses a write whose client_id is not the scope's, and
+    -- from the platform, which never writes an assignment for a user at
+    -- another tenant.
+    client_id uuid NOT NULL,
 
     -- The staff member.
     user_id uuid NOT NULL REFERENCES auth.users (id) ON DELETE CASCADE,

@@ -117,6 +117,14 @@ class TenantSignUpIT {
 
     private static final UUID BANK = UUID.fromString("33333333-3333-3333-3333-333333333333");
 
+    /**
+     * The branch the bank offers, and the one the staff invitation names.
+     *
+     * <p>A maker or a checker cannot be invited without a branch, so the fixture has to
+     * offer a real, open one.
+     */
+    private static final String BRANCH = "MAIN";
+
     private static final UUID OTHER_BANK =
             UUID.fromString("44444444-4444-4444-4444-444444444444");
 
@@ -142,6 +150,10 @@ class TenantSignUpIT {
 
             insertClient(connection, BANK);
             insertClient(connection, OTHER_BANK);
+
+            // THE BANK'S BRANCH. A maker or a checker cannot be invited without one.
+            insertBranch(connection, BANK, BRANCH);
+            insertBranch(connection, OTHER_BANK, BRANCH);
 
             clearInvitations(connection);
             clearSignedUpUsers(connection);
@@ -196,6 +208,34 @@ class TenantSignUpIT {
         }
     }
 
+    /**
+     * Inserts one of the tenant's branches, open for business.
+     *
+     * <p><strong>THE OWNER, WITH THE TENANT STATED.</strong> {@code client.tenant_branches}
+     * has FORCE ROW LEVEL SECURITY, so the owner cannot insert either without naming the
+     * tenant it is writing.
+     *
+     * @param connection the connection
+     * @param clientId   the tenant the branch belongs to
+     * @param code       the bank's own identifier for the branch
+     * @throws SQLException if the insert fails
+     */
+    private void insertBranch(Connection connection, UUID clientId, String code)
+            throws SQLException {
+        try (PreparedStatement statement = connection.prepareStatement(
+                """
+                INSERT INTO client.tenant_branches (client_id, code, name, name_en, status)
+                VALUES (?, ?, ?, ?, 'ACTIVE')
+                ON CONFLICT (client_id, code) DO UPDATE SET status = EXCLUDED.status
+                """)) {
+            statement.setObject(1, clientId);
+            statement.setString(2, code);
+            statement.setString(3, "Branch " + code);
+            statement.setString(4, "Branch " + code);
+            statement.executeUpdate();
+        }
+    }
+
     private void insertClient(Connection connection, UUID clientId) throws SQLException {
         try (PreparedStatement statement = connection.prepareStatement(
                 """
@@ -227,13 +267,14 @@ class TenantSignUpIT {
                 """
                 INSERT INTO auth.user_invitations
                     (id, client_id, email, role, invited_by, token_hash,
-                     expires_at, accepted_at, created_at)
-                VALUES (?, ?, ?, ?, NULL, ?, ?, NULL, now())
+                     expires_at, accepted_at, created_at, branch_code)
+                VALUES (?, ?, ?, ?, NULL, ?, ?, NULL, now(), ?)
                 ON CONFLICT (client_id, email) DO UPDATE
                     SET role = EXCLUDED.role,
                         token_hash = EXCLUDED.token_hash,
                         expires_at = EXCLUDED.expires_at,
-                        accepted_at = NULL
+                        accepted_at = NULL,
+                        branch_code = EXCLUDED.branch_code
                 """)) {
             statement.setObject(1, UUID.randomUUID());
             statement.setObject(2, clientId);
@@ -242,6 +283,14 @@ class TenantSignUpIT {
             statement.setString(5, UUID.randomUUID().toString());
             statement.setTimestamp(6, java.sql.Timestamp.from(
                     java.time.Instant.now().plusSeconds(3600)));
+            // THE BRANCH, AND ONLY FOR THE ROLES THAT HAVE ONE.
+            //
+            // The invitation table's CHECK ties the branch to the role: a maker or a
+            // checker MUST name one, an administrator must NOT. The MAKER invitation
+            // below is the cross-population case this file is about, so it needs a
+            // real branch — and the bank has to actually offer one.
+            statement.setString(7, "MAKER".equals(role) || "CHECKER".equals(role)
+                    ? BRANCH : null);
             statement.executeUpdate();
         }
     }

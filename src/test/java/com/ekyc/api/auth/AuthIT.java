@@ -140,6 +140,15 @@ class AuthIT {
 
     private static final UUID TENANT = UUID.fromString("33333333-3333-3333-3333-333333333333");
 
+    /**
+     * The branch the tenant offers, and the one the invitations name.
+     *
+     * <p>A maker or a checker cannot be invited without a branch, and the acceptance
+     * refuses an invitation whose branch has closed — so the fixture has to offer a real,
+     * open one.
+     */
+    private static final String BRANCH = "MAIN";
+
     private static final UUID OTHER_TENANT =
             UUID.fromString("44444444-4444-4444-4444-444444444444");
 
@@ -167,6 +176,11 @@ class AuthIT {
 
             insertClient(connection, TENANT);
             insertClient(connection, OTHER_TENANT);
+
+            // THE TENANT'S BRANCH. A maker or a checker cannot be invited without one,
+            // and the acceptance refuses an invitation whose branch has closed.
+            insertBranch(connection, TENANT, BRANCH);
+            insertBranch(connection, OTHER_TENANT, BRANCH);
 
             // The user. must_change_password = false, so the user can use the dashboard
             // immediately — the forced-change case gets its own user below.
@@ -196,6 +210,34 @@ class AuthIT {
                 statement.setString(3, EMAIL);
                 statement.executeUpdate();
             }
+        }
+    }
+
+    /**
+     * Inserts one of the tenant's branches, open for business.
+     *
+     * <p><strong>THE OWNER, WITH THE TENANT STATED.</strong> {@code client.tenant_branches}
+     * has FORCE ROW LEVEL SECURITY, so the owner cannot insert either without naming the
+     * tenant it is writing.
+     *
+     * @param connection the connection
+     * @param clientId   the tenant the branch belongs to
+     * @param code       the bank's own identifier for the branch
+     * @throws SQLException if the insert fails
+     */
+    private void insertBranch(Connection connection, UUID clientId, String code)
+            throws SQLException {
+        try (PreparedStatement statement = connection.prepareStatement(
+                """
+                INSERT INTO client.tenant_branches (client_id, code, name, name_en, status)
+                VALUES (?, ?, ?, ?, 'ACTIVE')
+                ON CONFLICT (client_id, code) DO UPDATE SET status = EXCLUDED.status
+                """)) {
+            statement.setObject(1, clientId);
+            statement.setString(2, code);
+            statement.setString(3, "Branch " + code);
+            statement.setString(4, "Branch " + code);
+            statement.executeUpdate();
         }
     }
 
@@ -925,18 +967,28 @@ class AuthIT {
                 PreparedStatement statement = connection.prepareStatement(
                         """
                         INSERT INTO auth.user_invitations
-                            (client_id, email, role, token_hash, expires_at, created_at)
-                        VALUES (?, ?, ?, ?, now() + interval '7 days', now())
+                            (client_id, email, role, token_hash, expires_at, created_at,
+                             branch_code)
+                        VALUES (?, ?, ?, ?, now() + interval '7 days', now(), ?)
                         ON CONFLICT (client_id, email) DO UPDATE
                             SET role = EXCLUDED.role,
                                 token_hash = EXCLUDED.token_hash,
                                 expires_at = EXCLUDED.expires_at,
-                                accepted_at = NULL
+                                accepted_at = NULL,
+                                branch_code = EXCLUDED.branch_code
                         """)) {
             statement.setObject(1, clientId);
             statement.setString(2, email);
             statement.setString(3, role);
             statement.setString(4, AuthService.hashToken(plaintext));
+            // THE BRANCH, AND ONLY FOR THE ROLES THAT HAVE ONE.
+            //
+            // The invitation table's CHECK ties the branch to the role: a maker or a
+            // checker MUST name one, an administrator must NOT. And the acceptance
+            // REFUSES an invitation whose branch has closed in the meantime — so the
+            // branch has to be a real one, at a real tenant, that is still open.
+            statement.setString(5, "MAKER".equals(role) || "CHECKER".equals(role)
+                    ? BRANCH : null);
             statement.executeUpdate();
         }
 

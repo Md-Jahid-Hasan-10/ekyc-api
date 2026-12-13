@@ -127,13 +127,30 @@ public class PlatformClientService {
      * <p>One row per user-role pair rather than an aggregated array, and the service groups
      * them: the answer is "this person is a MAKER and a CHECKER", not "this person is a
      * row".
+     *
+     * <p><strong>THE BRANCH COMES ALONG, BECAUSE AN ADMINISTRATOR WHO CANNOT SEE THE
+     * ASSIGNMENT CANNOT MAINTAIN IT.</strong> "Ensure branch assignments are maintained and
+     * correctly reflected throughout the application" is part of the platform's own rules,
+     * and a list that did not carry the branch would make the assignment invisible to the
+     * only person who can change it.
+     *
+     * <p><strong>THE JOIN DOES NOT FAN OUT.</strong> {@code auth.user_branches}'s primary key
+     * is {@code (user_id, client_id)}, so a user has AT MOST ONE branch and the join adds
+     * no rows. That matters, because the grouping-by-user logic below would otherwise see
+     * each user twice — once per branch — and would list them as two people.
+     *
+     * <p><strong>AND IT IS A LEFT JOIN, BECAUSE AN ADMINISTRATOR HAS NO BRANCH.</strong> An
+     * inner join would drop every administrator from the staff list, and the last
+     * administrator is precisely the person the admin most needs to see.
      */
     private static final String STAFF_ROLES_SQL = """
             SELECT u.id, u.email, u.status, u.must_change_password, u.created_at,
-                   u.last_login_at, ur.role
+                   u.last_login_at, ur.role, ub.branch_code
             FROM auth.users u
             LEFT JOIN auth.user_roles ur
                    ON ur.user_id = u.id AND ur.client_id = u.client_id
+            LEFT JOIN auth.user_branches ub
+                   ON ub.user_id = u.id AND ub.client_id = u.client_id
             WHERE u.client_id = ?
             ORDER BY u.email, ur.role
             """;
@@ -253,8 +270,12 @@ public class PlatformClientService {
         // transactions, and the outer one was doing nothing except holding a connection.
         // Worse, it gave the reader the impression that the scope was what made the
         // invitation safe, when it was the callee's own scope all along.
+        //
+        // **AND THE BRANCH IS NULL, BECAUSE THE ROLE IS AN ADMINISTRATOR.** The first
+        // administrator of a bank administers the whole bank — every branch — and a branch
+        // on them would be a lie. They are assigned to no branch.
         String token = invitationService.invite(clientId, adminEmail, UserRole.TENANT_ADMIN,
-                invitedBy);
+                invitedBy, null);
 
         Client created = clientJdbcTemplate.queryForObject(READ_ONE_SQL,
                 (resultSet, rowNum) -> new Client(
@@ -304,10 +325,11 @@ public class PlatformClientService {
                         ? null
                         : resultResultSetInstant(resultSet, "last_login_at");
                 String role = resultSet.getString("role");
+                String branchCode = resultSet.getString("branch_code");
 
                 if (!byId.containsKey(id)) {
                     byId.put(id, new StaffMember(id, email, status, mustChangePassword, createdAt,
-                            lastLoginAt, List.of()));
+                            lastLoginAt, List.of(), branchCode));
                     rolesByUser.put(id, new java.util.ArrayList<>());
                 }
 
@@ -323,7 +345,7 @@ public class PlatformClientService {
             for (StaffMember member : byId.values()) {
                 rows.add(new StaffMember(member.id(), member.email(), member.status(),
                         member.mustChangePassword(), member.createdAt(), member.lastLoginAt(),
-                        rolesByUser.get(member.id())));
+                        rolesByUser.get(member.id()), member.branchCode()));
             }
 
             return rows;
@@ -544,14 +566,21 @@ public class PlatformClientService {
     /**
      * Issues an invitation to join the tenant.
      *
-     * @param clientId  the tenant
-     * @param email     the address to invite
-     * @param role      the role the invitee will hold
-     * @param invitedBy the staff user sending the invitation
+     * <p><strong>THE BRANCH IS REQUIRED FOR A MAKER OR A CHECKER, AND FORBIDDEN FOR AN
+     * ADMINISTRATOR.</strong> The rule is enforced in {@link InvitationService}, which
+     * owns the invitation table and the schema's CHECK constraint that backs it. This
+     * method carries the branch through; it does not decide what a branch means.
+     *
+     * @param clientId   the tenant
+     * @param email      the address to invite
+     * @param role       the role the invitee will hold
+     * @param invitedBy  the staff user sending the invitation
+     * @param branchCode the branch they are hired at, or null for an administrator
      * @return the PLAINTEXT invitation token
      */
-    public String invite(UUID clientId, String email, UserRole role, UUID invitedBy) {
-        return invitationService.invite(clientId, email, role, invitedBy);
+    public String invite(UUID clientId, String email, UserRole role, UUID invitedBy,
+            String branchCode) {
+        return invitationService.invite(clientId, email, role, invitedBy, branchCode);
     }
 
     /**
@@ -625,6 +654,9 @@ public class PlatformClientService {
         //
         // A row that names a role the platform does not know is a failure of that row, not
         // of the batch — so the role is resolved here and the reason is kept with the row.
+        // THE SAME IS TRUE OF THE BRANCH: a row whose branch is missing, or whose branch
+        // is closed, is a failure of that row. A bank hiring a department has one typo in
+        // it, and that must not cost them the other nineteen invitations.
         java.util.List<InvitationService.BulkInvitationRequest> issuable =
                 new java.util.ArrayList<>();
         java.util.List<BulkInvitationFailure> failures = new java.util.ArrayList<>();
@@ -639,9 +671,29 @@ public class PlatformClientService {
             }
 
             try {
+                UserRole role = resolveRole(entry.role());
+
+                // THE BRANCH IS CHECKED HERE, PER ROW, FOR THE SAME REASON THE ROLE IS.
+                //
+                // The check is the SAME check the single invitation makes — a maker or a
+                // checker must name a branch that is open, and an administrator must not
+                // name one — so there is ONE rule rather than two that can drift. The
+                // reason it is made HERE rather than only in the service is that the
+                // service's own check refuses the whole batch, and a batch is allowed to
+                // have bad rows: the admin needs to know WHICH row failed and why.
+                invitationService.requireAssignableBranch(clientId, role, entry.branchCode());
+
                 issuable.add(new InvitationService.BulkInvitationRequest(
-                        email, resolveRole(entry.role())));
-            } catch (ClientExceptions.Unprocessable refused) {
+                        email, role, entry.branchCode()));
+            } catch (com.ekyc.api.gateway.UnprocessableEntityException refused) {
+                // THE BASE CLASS, NOT ONE OF THE MODULE'S OWN.
+                //
+                // The role's refusal comes from the client module and the branch's from
+                // the auth module, and the two are siblings — neither is a subclass of the
+                // other. Catching one of them would let the other's refusal escape the
+                // batch and fail the whole request, which is exactly what a batch must
+                // not do: one bad row must not cost the admin the other nineteen
+                // invitations.
                 failures.add(new BulkInvitationFailure(email, entry.role(), refused.getMessage()));
             }
         }
@@ -689,10 +741,15 @@ public class PlatformClientService {
      * may name a role the platform does not know, and that has to be a failure of that row
      * rather than a 500 — so the raw code is carried this far and resolved per row.
      *
-     * @param email the address to invite
-     * @param role  the role code the caller named
+     * <p><strong>AND THE BRANCH IS A ROW FIELD, NOT A BATCH FIELD.</strong> A department is
+     * not hired at one place — a bank's head office hires a maker for the Dhaka branch and a
+     * checker for Chittagong, in the same request. So the branch belongs to the row.
+     *
+     * @param email      the address to invite
+     * @param role       the role code the caller named
+     * @param branchCode the branch they are hired at, or null for an administrator
      */
-    public record BulkInvitationEntry(String email, String role) {
+    public record BulkInvitationEntry(String email, String role, String branchCode) {
     }
 
     /**
@@ -736,6 +793,10 @@ public class PlatformClientService {
      * role, and a comma-joined string would make the caller parse it to answer "is this
      * person an administrator" — which is the only question the console really asks.
      *
+     * <p><strong>AND THE BRANCH IS HERE, NULLABLE, BECAUSE AN ADMINISTRATOR HAS NONE.</strong>
+     * A MAKER or a CHECKER works at one branch; a TENANT_ADMIN administers every branch and
+     * belongs to none. The null is a fact about the person, not missing data.
+     *
      * @param id                  the user's identifier
      * @param email               the login address
      * @param status              ACTIVE or DEACTIVATED
@@ -743,6 +804,7 @@ public class PlatformClientService {
      * @param createdAt           when they joined
      * @param lastLoginAt         their last successful login, or null
      * @param roles               the roles they hold
+     * @param branchCode          the branch they work at, or null for an administrator
      */
     public record StaffMember(
             UUID id,
@@ -751,7 +813,8 @@ public class PlatformClientService {
             boolean mustChangePassword,
             java.time.Instant createdAt,
             java.time.Instant lastLoginAt,
-            List<String> roles) {
+            List<String> roles,
+            String branchCode) {
 
         public StaffMember {
             roles = roles == null ? List.of() : List.copyOf(roles);

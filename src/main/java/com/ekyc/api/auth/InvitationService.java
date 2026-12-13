@@ -44,6 +44,37 @@ public class InvitationService {
     private static final Logger log = LoggerFactory.getLogger(InvitationService.class);
 
     /**
+     * The code for a refusal that a maker or a checker was not given a branch.
+     *
+     * <p><strong>A MACHINE CODE, BECAUSE THE CONSOLE HAS TO BRANCH ON IT.</strong> The
+     * console renders this refusal in the bank's own language, and it cannot do that from a
+     * sentence. The same reason {@code client.branch_in_use} and {@code auth.unknown_role}
+     * carry codes.
+     */
+    public static final String BRANCH_REQUIRED_CODE = "client.branch_required";
+
+    /**
+     * The code for a refusal that the named branch is not one the bank currently offers.
+     *
+     * <p><strong>ONE CODE FOR "NOT OPEN" AND "NOT YOURS".</strong> A branch code that
+     * belongs to another bank and a branch code that names nothing are the same answer to
+     * the admin: "pick one of your open branches". A code that distinguished them would be
+     * an existence oracle across tenants — it would answer "yes, that code exists, at
+     * another bank" for a code the admin is not allowed to know about.
+     */
+    public static final String BRANCH_NOT_OPEN_CODE = "client.branch_not_open";
+
+    /**
+     * The code for a refusal that an administrator was given a branch.
+     *
+     * <p><strong>SEPARATE FROM THE OTHER TWO, BECAUSE THE FIX IS DIFFERENT.</strong> A maker
+     * with no branch needs a branch chosen; an administrator with one needs the branch
+     * removed. A console that showed the same sentence for both would send the admin
+     * looking in the wrong place.
+     */
+    public static final String BRANCH_NOT_ALLOWED_CODE = "client.branch_not_allowed";
+
+    /**
      * The reset-token lookup, by the token's hash.
      *
      * <p>A call to the SECURITY DEFINER function. See {@code auth/V8__create_auth_token_lookups.sql}
@@ -63,7 +94,7 @@ public class InvitationService {
      */
     private static final String INVITATION_LOOKUP_SQL = """
             SELECT id, client_id, email, role, invited_by, token_hash,
-                   expires_at, accepted_at, created_at
+                   expires_at, accepted_at, created_at, branch_code
             FROM auth.resolve_invitation(?)
             """;
 
@@ -75,16 +106,29 @@ public class InvitationService {
 
     private final AuthTenantScope tenantScope;
 
+    /**
+     * The branches the tenant currently offers.
+     *
+     * <p><strong>THE AUTH MODULE CANNOT READ THE BRANCHES ITSELF.</strong> They are in
+     * {@code client.tenant_branches}, on the CLIENT pool, whose role has no grant on the
+     * {@code auth} schema — and the auth pool's role has no grant on the {@code client}
+     * schema either. So the question is asked through an interface implemented on the other
+     * side of the boundary. See {@link BranchAvailability}.
+     */
+    private final BranchAvailability branchAvailability;
+
     public InvitationService(
             @org.springframework.beans.factory.annotation.Qualifier("authJdbcTemplate")
             JdbcTemplate authJdbcTemplate,
             PasswordService passwordService,
             AuthProperties properties,
-            AuthTenantScope tenantScope) {
+            AuthTenantScope tenantScope,
+            BranchAvailability branchAvailability) {
         this.authJdbcTemplate = authJdbcTemplate;
         this.passwordService = passwordService;
         this.properties = properties;
         this.tenantScope = tenantScope;
+        this.branchAvailability = branchAvailability;
     }
 
     // -------------------------------------------------------------------------
@@ -290,17 +334,41 @@ public class InvitationService {
      * the inviter puts in the email — and that token is a credential, so it is returned
      * ONCE and never again, because only its hash is stored.
      *
-     * @param clientId  the tenant
-     * @param email     the address to invite
-     * @param role      the role the invitee will hold
-     * @param invitedBy the staff user sending the invitation, or null
+     * <p><strong>THE BRANCH RIDES ON THE INVITATION, BECAUSE THE USER DOES NOT EXIST YET.</strong>
+     * The staff member's row is written when they ACCEPT — possibly a week later — and
+     * {@code auth.user_branches.user_id} references {@code auth.users (id)}. There is no
+     * user to point at now, so the branch the admin chose is carried here and applied at
+     * acceptance, in the same transaction that creates the user.
+     *
+     * <p><strong>AND THE BRANCH IS CHECKED HERE, BECAUSE THE ADMIN MAY NOT ASSIGN A CLOSED
+     * BRANCH.</strong> A staff member assigned to a branch that takes no customers has a
+     * queue that is permanently empty. The check is advisory with respect to the WRITE —
+     * the branches are on the CLIENT pool and the invitation is on the AUTH pool, so they
+     * cannot be in one transaction — which is exactly why the acceptance-time check exists
+     * as well.
+     *
+     * @param clientId   the tenant
+     * @param email      the address to invite
+     * @param role       the role the invitee will hold
+     * @param invitedBy  the staff user sending the invitation, or null
+     * @param branchCode the branch they are hired at, or null for an administrator
      * @return the PLAINTEXT invitation token
      */
     @Transactional
-    public String invite(UUID clientId, String email, UserRole role, UUID invitedBy) {
+    public String invite(UUID clientId, String email, UserRole role, UUID invitedBy,
+            String branchCode) {
         Instant now = Instant.now();
 
         String plaintext = AuthService.generateToken();
+
+        // THE BRANCH IS CHECKED BEFORE THE WRITE, AND THE WRITE IS WHAT THE CHECK IS FOR.
+        //
+        // The check is advisory with respect to the write — the branches are on the CLIENT
+        // pool and the invitation is on the AUTH pool — so a branch could close between
+        // this check and the acceptance. That is why the acceptance-time check exists.
+        // This one still matters: it is what stops the admin from assigning a branch that
+        // is closed right now.
+        requireAssignableBranch(clientId, role, branchCode);
 
         // THE TENANT SCOPE. The INSERT is to a tenant-scoped table with a WITH CHECK
         // clause, so without the tenant it fails with "new row violates row-level
@@ -308,26 +376,99 @@ public class InvitationService {
         tenantScope.inScope(clientId, () -> {
             authJdbcTemplate.update("""
                     INSERT INTO auth.user_invitations
-                        (client_id, email, role, invited_by, token_hash, expires_at, created_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                        (client_id, email, role, invited_by, token_hash, expires_at, created_at,
+                         branch_code)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT (client_id, email) DO UPDATE
                         SET role = EXCLUDED.role,
                             token_hash = EXCLUDED.token_hash,
                             invited_by = EXCLUDED.invited_by,
                             expires_at = EXCLUDED.expires_at,
                             accepted_at = NULL,
-                            created_at = EXCLUDED.created_at
+                            created_at = EXCLUDED.created_at,
+                            branch_code = EXCLUDED.branch_code
                     """,
                     clientId, email, role.code(), invitedBy,
                     AuthService.hashToken(plaintext),
                     Timestamp.from(now.plus(properties.getInvitationTtl())),
-                    Timestamp.from(now));
+                    Timestamp.from(now),
+                    branchCode);
             return null;
         });
 
-        log.info("Invitation issued for {} at a tenant with role {}", email, role.code());
+        log.info("Invitation issued for {} at a tenant with role {} and branch {}",
+                email, role.code(), branchCode);
 
         return plaintext;
+    }
+
+    /**
+     * Requires that the branch suits the role, and that the tenant still offers it.
+     *
+     * <p><strong>THE ROLE DECIDES WHETHER A BRANCH IS ALLOWED AT ALL, AND THAT IS NOT THE
+     * SAME QUESTION AS WHETHER THE BRANCH IS OPEN.</strong>
+     *
+     * <ul>
+     *   <li>A MAKER or a CHECKER <strong>must</strong> name a branch. These are the people
+     *       who work a queue, and a queue with no branch is a queue nobody can be routed
+     *       to.</li>
+     *   <li>A TENANT_ADMIN or a PLATFORM_ADMIN <strong>must not</strong>. They administer
+     *       the whole bank — every branch — so a branch on them would be a lie: it would
+     *       say "this person works at Dhaka" when they work at all eight.</li>
+     * </ul>
+     *
+     * <p><strong>AN ABSENT BRANCH AND A BLANK ONE ARE THE SAME REFUSAL.</strong> A blank
+     * string is not "no branch" — it is a branch code that names nothing, and a branch whose
+     * code is the empty string could never be found again. The schema's CHECK constraint
+     * refuses it too.
+     *
+     * <p><strong>THIS IS PUBLIC SO THE BULK PATH CAN ASK THE SAME QUESTION, ROW BY ROW.</strong>
+     * The bulk invitation path allows a batch to have bad rows — one typo must not cost the
+     * admin the other nineteen invitations — so it needs to know WHICH row is wrong and
+     * why. If the bulk path had its own copy of this rule, there would be two rules, and
+     * they would drift. There is one rule, and it is here.
+     *
+     * @param clientId   the tenant
+     * @param role       the role the invitee will hold
+     * @param branchCode the branch they are hired at, or null
+     */
+    public void requireAssignableBranch(UUID clientId, UserRole role, String branchCode) {
+        boolean assignsBranch = role == UserRole.MAKER || role == UserRole.CHECKER;
+
+        if (assignsBranch) {
+            if (branchCode == null || branchCode.isBlank()) {
+                log.warn("Refused an invitation for a {} with no branch at tenant {}",
+                        role.code(), clientId);
+                throw new AuthExceptions.Unprocessable(
+                        BRANCH_REQUIRED_CODE,
+                        "A maker or a checker must be assigned to a branch, because a queue "
+                                + "with no branch can never be routed to.",
+                        java.util.Map.of("role", role.code()));
+            }
+
+            if (!branchAvailability.isOpenBranch(clientId, branchCode)) {
+                log.warn("Refused an invitation for a branch that is not open at tenant {}",
+                        clientId);
+                throw new AuthExceptions.Unprocessable(
+                        BRANCH_NOT_OPEN_CODE,
+                        "That branch is not one this bank currently offers. Pick one of the "
+                                + "bank's open branches.",
+                        java.util.Map.of("branchCode", branchCode));
+            }
+
+            return;
+        }
+
+        // AN ADMINISTRATOR, AND A BRANCH WAS NAMED.
+        if (branchCode != null && !branchCode.isBlank()) {
+            log.warn("Refused an invitation for an administrator with a branch at tenant {}",
+                    clientId);
+            throw new AuthExceptions.Unprocessable(
+                    BRANCH_NOT_ALLOWED_CODE,
+                    "An administrator administers the whole bank, so they are not assigned to "
+                            + "a branch.",
+                    java.util.Map.of("role", role.code(), "branchCode", branchCode));
+        }
     }
 
     /**
@@ -374,20 +515,23 @@ public class InvitationService {
 
                 authJdbcTemplate.update("""
                         INSERT INTO auth.user_invitations
-                            (client_id, email, role, invited_by, token_hash, expires_at, created_at)
-                        VALUES (?, ?, ?, ?, ?, ?, ?)
+                            (client_id, email, role, invited_by, token_hash, expires_at, created_at,
+                             branch_code)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                         ON CONFLICT (client_id, email) DO UPDATE
                             SET role = EXCLUDED.role,
                                 token_hash = EXCLUDED.token_hash,
                                 invited_by = EXCLUDED.invited_by,
                                 expires_at = EXCLUDED.expires_at,
                                 accepted_at = NULL,
-                                created_at = EXCLUDED.created_at
+                                created_at = EXCLUDED.created_at,
+                                branch_code = EXCLUDED.branch_code
                         """,
                         clientId, request.email(), request.role().code(), invitedBy,
                         AuthService.hashToken(plaintext),
                         expiresAt,
-                        Timestamp.from(now));
+                        Timestamp.from(now),
+                        request.branchCode());
 
                 issued.add(new IssuedInvitation(
                         request.email(), request.role().code(), plaintext,
@@ -420,6 +564,16 @@ public class InvitationService {
      * back out of the database, on a path where the transaction is already open and the
      * tenant scope already established.
      *
+     * <p><strong>AND THE BRANCH IS ASSIGNED HERE, IN THE SAME TRANSACTION AS THE USER.</strong>
+     * The branch the admin chose rode on the invitation, and this is where it becomes an
+     * assignment. It is the fourth write inside the same scope, so the assignment cannot
+     * exist without the user, and the user cannot exist without the assignment.
+     *
+     * <p><strong>AND THE BRANCH IS CHECKED AGAIN HERE, BECAUSE IT MAY HAVE CLOSED.</strong>
+     * An invitation lives for days. A branch that was open when the admin hired somebody
+     * may have closed in the meantime, and a maker assigned to a closed branch has a queue
+     * that is permanently empty — they would pick up nothing, forever, without knowing why.
+     *
      * @param request the acceptance
      * @return what the caller needs to issue the session
      */
@@ -439,7 +593,8 @@ public class InvitationService {
                         resultSet.getString("token_hash"),
                         toInstant(resultSet.getTimestamp("expires_at")),
                         toInstant(resultSet.getTimestamp("accepted_at")),
-                        toInstant(resultSet.getTimestamp("created_at"))),
+                        toInstant(resultSet.getTimestamp("created_at")),
+                        resultSet.getString("branch_code")),
                 hash);
 
         if (rows.isEmpty()) {
@@ -461,12 +616,38 @@ public class InvitationService {
 
         String newHash = passwordService.hash(request.password());
 
+        // THE BRANCH IS CHECKED BEFORE THE TRANSACTION OPENS, AND THE CHECK IS THE POINT.
+        //
+        // This is the SECOND check on the branch, and it is for a different reason than the
+        // first one. The first check refused a branch that was closed AT THE TIME OF THE
+        // INVITATION. This one refuses a branch that closed WHILE THE INVITATION WAS
+        // WAITING — and an invitation waits for days.
+        //
+        // A maker assigned to a closed branch has a queue that is permanently empty. They
+        // would sit at a place the bank no longer takes customers, and pick up nothing,
+        // forever, without knowing why.
+        if (invitation.assignsBranch()
+                && !branchAvailability.isOpenBranch(invitation.clientId(), invitation.branchCode())) {
+            log.warn("Refused an invitation whose branch is no longer open at tenant {}",
+                    invitation.clientId());
+            throw new AuthExceptions.Unprocessable(
+                    BRANCH_NOT_OPEN_CODE,
+                    "The branch this invitation names is no longer one this bank offers. "
+                            + "Ask your administrator to send a new invitation.",
+                    java.util.Map.of("branchCode", String.valueOf(invitation.branchCode())));
+        }
+
         // THE TENANT SCOPE. The invitation's row carries the tenant, and it was read
         // through the SECURITY DEFINER function — so the tenant is now known, and the
-        // three writes below go through the policy like every other tenant-scoped write.
+        // four writes below go through the policy like every other tenant-scoped write.
         //
         // The user's id is created INSIDE the scope, because it is used by the INSERTs
         // and it must not escape if the scope is not open.
+        //
+        // AND THE SCOPE IS WHAT MAKES THE WRITES CORRECT, NOT THE ANNOTATION. The
+        // @Transactional annotation binds to the ADMINISTRATIVE pool, not the AUTH pool.
+        // The transaction that satisfies the RLS policy is the one
+        // AuthTenantScope.inScope opens, on the AUTH pool's own DataSource.
         UUID userId = tenantScope.inScope(invitation.clientId(), () -> {
             // Consume the invitation FIRST, with the predicate that makes it single-use.
             int consumed = authJdbcTemplate.update("""
@@ -494,6 +675,23 @@ public class InvitationService {
                     INSERT INTO auth.user_roles (client_id, user_id, role)
                     VALUES (?, ?, ?)
                     """, invitation.clientId(), created, invitation.role());
+
+            // AND THE BRANCH THEY ARE HIRED AT.
+            //
+            // This is the FOURTH write, and it is inside the same scope and the same
+            // transaction as the user above. That is what makes the assignment and the
+            // user inseparable: the assignment cannot exist without the user, and the
+            // user cannot exist without the assignment.
+            //
+            // NO ROW FOR AN ADMINISTRATOR. A TENANT_ADMIN administers every branch, so
+            // an assignment row would say "this person works at Dhaka" when they work at
+            // all eight. The row's absence is the fact, not its absence of data.
+            if (invitation.assignsBranch()) {
+                authJdbcTemplate.update("""
+                        INSERT INTO auth.user_branches (client_id, user_id, branch_code)
+                        VALUES (?, ?, ?)
+                        """, invitation.clientId(), created, invitation.branchCode());
+            }
 
             return created;
         });
@@ -690,10 +888,16 @@ public class InvitationService {
      * invitation follows: the caller resolves the role code once, and the service cannot be
      * handed a role the platform does not know.
      *
-     * @param email the address to invite
-     * @param role  the role the invitee will hold
+     * <p><strong>AND THE BRANCH IS CARRIED HERE, PER ROW.</strong> A department is not hired
+     * at one place — a bank's head office hires a maker for the Dhaka branch and a checker
+     * for Chittagong, in the same request. So the branch belongs to the ROW and not to the
+     * batch.
+     *
+     * @param email      the address to invite
+     * @param role       the role the invitee will hold
+     * @param branchCode the branch they are hired at, or null for an administrator
      */
-    public record BulkInvitationRequest(String email, UserRole role) {
+    public record BulkInvitationRequest(String email, UserRole role, String branchCode) {
     }
 
     /**
