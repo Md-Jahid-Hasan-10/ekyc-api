@@ -194,6 +194,72 @@ class StepPayloadValidatorTest {
             assertRefused(StepType.CUSTOMER_INFORMATION, hugeIncome, "monthlyIncome");
         }
 
+        // ---------------------------------------------------------------------
+        //  THE INCOME AS A DROPDOWN
+        // ---------------------------------------------------------------------
+
+        @Nested
+        @DisplayName("the income, when the tenant publishes income bands")
+        class TheIncomeAsADropdown {
+
+            /**
+             * A step configuration that offers the tenant's income bands.
+             *
+             * <p><strong>THE SHAPE IS THE ONE THE ENGINE WRITES.</strong> The options
+             * are put on the step under the options key, keyed by the factor, and each
+             * option carries the bank's own code as its id — the code is what the
+             * customer sends back.
+             *
+             * @return the configuration
+             */
+            private Map<String, Object> incomeBands() {
+                Map<String, Object> option = new HashMap<>();
+                option.put("id", "BETWEEN_25K_50K");
+                option.put("label", "25,000 to 50,000");
+                Map<String, List<Map<String, Object>>> byFactor = new HashMap<>();
+                byFactor.put("INCOME", List.of(option));
+                Map<String, Object> config = new HashMap<>();
+                config.put("options", byFactor);
+                return config;
+            }
+
+            @Test
+            @DisplayName("accepts the income band's own code, and does not call it a number")
+            void acceptsTheIncomeBandsOwnCode() {
+                String coded = validCustomerInformation()
+                        .replace("\"monthlyIncome\": 45000", "\"monthlyIncome\": \"BETWEEN_25K_50K\"");
+
+                assertThatCode(() -> validator.validate(
+                        StepType.CUSTOMER_INFORMATION, coded, incomeBands()))
+                        .doesNotThrowAnyException();
+            }
+
+            @Test
+            @DisplayName("refuses an income that is not one of the tenant's bands")
+            void refusesAnIncomeThatIsNotOneOfTheBands() {
+                String invented = validCustomerInformation()
+                        .replace("\"monthlyIncome\": 45000", "\"monthlyIncome\": \"BETWEEN_25K_50K\"");
+
+                Map<String, String> errors = errorsFor(StepType.CUSTOMER_INFORMATION, invented,
+                        Map.of("options", Map.of("INCOME", List.of(Map.of(
+                                "id", "BELOW_25K", "label", "Below 25,000")))));
+
+                assertThat(errors).containsKey("monthlyIncome");
+            }
+
+            @Test
+            @DisplayName("still refuses a missing income when the tenant publishes bands")
+            void stillRefusesAMissingIncome() {
+                String missing = validCustomerInformation()
+                        .replace("\"monthlyIncome\": 45000,", "");
+
+                Map<String, String> errors = errorsFor(StepType.CUSTOMER_INFORMATION, missing,
+                        incomeBands());
+
+                assertThat(errors).containsKey("monthlyIncome");
+            }
+        }
+
         @Test
         @DisplayName("leaves the permanent address empty when it is the present one")
         void acceptsAnEmptyPermanentAddressWhenTheCustomerSaysSo() {

@@ -1,5 +1,6 @@
 package com.ekyc.api.session.step;
 
+import com.ekyc.api.risk.RiskFactorCatalogue;
 import com.ekyc.contracts.domain.StepType;
 import com.fasterxml.jackson.databind.JsonNode;
 import java.math.BigDecimal;
@@ -116,7 +117,7 @@ public class StepPayloadValidator {
 
         switch (stepType) {
             case BRANCH_DETAILS -> validateBranchDetails(resultJson, config, errors);
-            case CUSTOMER_INFORMATION -> validateCustomerInformation(resultJson, errors);
+            case CUSTOMER_INFORMATION -> validateCustomerInformation(resultJson, config, errors);
             case ACCOUNT_TYPE -> validateAccountType(resultJson, config, errors);
             case ACCOUNT_INFORMATION -> validateAccountInformation(resultJson, config, errors);
             case NOMINEE_INFORMATION -> validateNominees(resultJson, errors);
@@ -244,7 +245,8 @@ public class StepPayloadValidator {
      * customer is married, and the phone number is the verified contact — the email is
      * there if the customer wants one.
      */
-    private void validateCustomerInformation(String resultJson, Map<String, String> errors) {
+    private void validateCustomerInformation(String resultJson, Map<String, Object> config,
+            Map<String, String> errors) {
 
         JsonNode node = readObject(resultJson, errors);
         if (node == null) {
@@ -262,9 +264,45 @@ public class StepPayloadValidator {
         }
 
         requireText(node, "profession", 2, 80, errors);
-        requireAmount(node, "monthlyIncome", BigDecimal.ZERO, MAXIMUM_MONTHLY_INCOME, errors);
         requireText(node, "sourceOfFunds", 2, 120, errors);
         requireText(node, "presentAddress", 5, 300, errors);
+
+        // THE THREE DROPDOWNS ARE CHECKED AGAINST THE TENANT'S OWN OPTIONS.
+        //
+        // The customer picks from a list the bank publishes, so the answer must be one of
+        // that list's codes. An answer that is not — a code the bank has deactivated, or
+        // one the customer invented — would be recorded as an answer the matrix cannot
+        // score, and the factor would fall back to "not collected" while the case showed
+        // the customer as having answered. So it is refused here, by name.
+        //
+        // AND WHEN THE LIST IS NOT AVAILABLE, THE FIELD IS NOT CHECKED AT ALL. The list
+        // is read live, and a list that could not be read leaves the customer with no
+        // dropdown to pick from; refusing their answer then would strand them on a step
+        // they cannot complete. The matrix's own scoring treats an unrecognised answer
+        // as an unanswered factor, which is the right degradation.
+        validateRiskOption(node, "profession", RiskFactorCatalogue.PROFESSION, config, errors);
+        validateRiskOption(node, "monthlyIncome", RiskFactorCatalogue.INCOME, config, errors);
+        validateRiskOption(node, "sourceOfFunds", RiskFactorCatalogue.SOURCE_OF_FUNDS,
+                config, errors);
+
+        // THE INCOME, WHEN THE TENANT HAS NO OPTIONS FOR IT, IS STILL A NUMBER.
+        //
+        // The income is a DROPDOWN for every tenant whose matrix offers income bands, so
+        // the answer is a code — "BETWEEN_25K_50K" — and the amount check below would
+        // refuse it as "must be a number" while the customer was choosing from a list the
+        // bank itself published. So the amount check applies only where the tenant offers
+        // NO income options: there the field is still a number, and a number is what it
+        // must be.
+        //
+        // The check is on the TENANT'S OPTIONS, not on the answer's shape, because a
+        // tenant that has published bands must be told the answer is not one of them,
+        // and a tenant that has published none must be told the answer is not a number.
+        // The two refusals are different and the customer needs the right one.
+        if (!hasOfferedOptions(config, RiskFactorCatalogue.INCOME)) {
+            requireAmount(node, "monthlyIncome", BigDecimal.ZERO, MAXIMUM_MONTHLY_INCOME, errors);
+        } else if (optionalText(node, "monthlyIncome") == null) {
+            errors.put("monthlyIncome", "is required");
+        }
 
         // THE PERMANENT ADDRESS, UNLESS IT IS THE PRESENT ONE.
         String sameAsPresent = optionalText(node, "sameAsPresent");
@@ -278,6 +316,95 @@ public class StepPayloadValidator {
         if (email != null && !email.matches("^[^@\\s]+@[^@\\s]+\\.[^@\\s]+$")) {
             errors.put("email", "must be a valid email address");
         }
+    }
+
+    /**
+     * Checks that a dropdown answer is one of the tenant's ACTIVE options.
+     *
+     * <p><strong>THE LIST IS THE TENANT'S, AND IT IS READ FROM THE STEP'S
+     * CONFIGURATION.</strong> The same list the renderer showed the customer, injected in
+     * one place and read in one place, so an option the customer was offered can never be
+     * refused and an option they were never offered can never be accepted.
+     *
+     * <p><strong>AND THE MESSAGE NAMES THE FIELD AND SAYS WHY, NEVER THE VALUE.</strong>
+     * The customer's answer is their private data, and it must not reach an error log.
+     *
+     * @param node       the submitted payload
+     * @param field      the field the answer is in
+     * @param factorCode the factor the answer belongs to
+     * @param config     the step's configuration
+     * @param errors     the errors so far
+     */
+    private void validateRiskOption(JsonNode node, String field, String factorCode,
+            Map<String, Object> config, Map<String, String> errors) {
+
+        String answer = optionalText(node, field);
+        if (answer == null) {
+            // A missing answer is already reported by the required-text check above.
+            return;
+        }
+
+        Set<String> offered = offeredOptionCodes(config, factorCode);
+        if (offered == null || offered.isEmpty()) {
+            // THE LIST IS NOT AVAILABLE, SO THE ANSWER IS NOT CHECKED.
+            return;
+        }
+
+        if (!offered.contains(answer)) {
+            errors.put(field, "must be one of the options the bank offers");
+        }
+    }
+
+    /**
+     * Whether the tenant offers any option for one factor.
+     *
+     * <p><strong>THIS IS WHAT DECIDES WHAT THE ANSWER LOOKS LIKE.</strong> A factor the
+     * tenant has published options for is answered with one of those codes; a factor it
+     * has published none for is answered with whatever the field always held. The
+     * validator asks this question before it checks the answer's shape, so a dropdown
+     * answer is never refused for not being a number.
+     *
+     * @param config     the step's configuration
+     * @param factorCode the factor
+     * @return true when the tenant offers at least one option for this factor
+     */
+    private boolean hasOfferedOptions(Map<String, Object> config, String factorCode) {
+        Set<String> offered = offeredOptionCodes(config, factorCode);
+        return offered != null && !offered.isEmpty();
+    }
+
+    /**
+     * The codes the tenant offers for one factor, from the step's configuration.
+     *
+     * @param config     the step's configuration
+     * @param factorCode the factor
+     * @return the offered codes, or null when the list is not available
+     */
+    private Set<String> offeredOptionCodes(Map<String, Object> config, String factorCode) {
+        if (config == null || config.isEmpty()) {
+            return null;
+        }
+
+        Object options = config.get(com.ekyc.api.risk.RiskOptionCatalog.OPTIONS_KEY);
+        if (!(options instanceof Map<?, ?> byFactor)) {
+            return null;
+        }
+
+        Object forFactor = byFactor.get(factorCode);
+        if (!(forFactor instanceof List<?> list)) {
+            return null;
+        }
+
+        Set<String> codes = new LinkedHashSet<>();
+        for (Object entry : list) {
+            if (entry instanceof Map<?, ?> option) {
+                Object id = option.get("id");
+                if (id != null) {
+                    codes.add(String.valueOf(id));
+                }
+            }
+        }
+        return codes;
     }
 
     // ---------------------------------------------------------------------

@@ -138,6 +138,25 @@ public class StepEngine {
     private static final String OCR_FIELDS_KEY = "ocrFields";
 
     /**
+     * The key the step's own field list lives under in its configuration.
+     *
+     * <p>The bank's fields \u2014 what the customer is asked, and how each one is rendered.
+     * The risk options are written onto the fields in this list, so the client's renderer
+     * picks them up without needing a second convention.
+     */
+    private static final String FIELDS_KEY = "fields";
+
+    /**
+     * The type a field carries when the customer picks from a list rather than typing.
+     *
+     * <p><strong>A DROPDOWN, NOT A LIST OF RADIO BUTTONS.</strong> The bank's own option
+     * list is long \u2014 twelve professions \u2014 and a list of twelve radio buttons on a
+     * phone is a form the customer scrolls through to find one answer. A dropdown shows
+     * the options on demand and shows the chosen one in one line.
+     */
+    private static final String DROPDOWN_TYPE = "DROPDOWN";
+
+    /**
      * The status of a journey that is still running.
      */
     private static final String STATUS_IN_PROGRESS = "IN_PROGRESS";
@@ -250,9 +269,20 @@ public class StepEngine {
      */
     private final com.ekyc.api.client.BranchCatalog branchCatalog;
 
+    /**
+     * The tenant's risk options — the answers a customer may pick from a dropdown.
+     *
+     * <p><strong>THE SAME ROLE AS THE BRANCH CATALOG, FOR THE SAME REASON.</strong> The
+     * list of choosable answers is the bank's own configuration and is read live, so an
+     * option the bank deactivates stops being offered immediately. It is injected into the
+     * customer-information step's configuration, so the renderer and the validator read
+     * one list.
+     */
+    private final com.ekyc.api.risk.RiskOptionCatalog riskOptionCatalog;
+
     public StepEngine(StepRegistry registry, SessionStepRepository repository,
             SessionTenantScope tenantScope) {
-        this(registry, repository, tenantScope, null, null, null, null, null, null);
+        this(registry, repository, tenantScope, null, null, null, null, null, null, null, null);
     }
 
     /**
@@ -269,7 +299,8 @@ public class StepEngine {
      */
     public StepEngine(StepRegistry registry, SessionStepRepository repository,
             SessionTenantScope tenantScope, ApiMetrics metrics) {
-        this(registry, repository, tenantScope, metrics, null, null, null, null, null);
+        this(registry, repository, tenantScope, metrics, null, null, null, null, null, null,
+                null);
     }
 
     /**
@@ -288,7 +319,8 @@ public class StepEngine {
     public StepEngine(StepRegistry registry, SessionStepRepository repository,
             SessionTenantScope tenantScope, ApiMetrics metrics,
             SessionTerminalStatusService terminalStatusService) {
-        this(registry, repository, tenantScope, metrics, terminalStatusService, null, null, null, null);
+        this(registry, repository, tenantScope, metrics, terminalStatusService, null, null, null,
+                null, null, null);
     }
 
     /**
@@ -309,7 +341,7 @@ public class StepEngine {
             com.ekyc.api.client.ClientTenantScope clientTenantScope,
             StepConfigRepository stepConfigRepository) {
         this(registry, repository, tenantScope, metrics, terminalStatusService, outboxWriter,
-                clientTenantScope, stepConfigRepository, null, null);
+                clientTenantScope, stepConfigRepository, null, null, null);
     }
 
     /**
@@ -333,7 +365,7 @@ public class StepEngine {
             StepConfigRepository stepConfigRepository,
             StepPayloadValidator payloadValidator) {
         this(registry, repository, tenantScope, metrics, terminalStatusService, outboxWriter,
-                clientTenantScope, stepConfigRepository, payloadValidator, null);
+                clientTenantScope, stepConfigRepository, payloadValidator, null, null);
     }
 
     /**
@@ -369,7 +401,8 @@ public class StepEngine {
             com.ekyc.api.client.ClientTenantScope clientTenantScope,
             StepConfigRepository stepConfigRepository,
             StepPayloadValidator payloadValidator,
-            com.ekyc.api.client.BranchCatalog branchCatalog) {
+            com.ekyc.api.client.BranchCatalog branchCatalog,
+            com.ekyc.api.risk.RiskOptionCatalog riskOptionCatalog) {
         this.registry = registry;
         this.repository = repository;
         this.tenantScope = tenantScope;
@@ -380,6 +413,7 @@ public class StepEngine {
         this.stepConfigRepository = stepConfigRepository;
         this.payloadValidator = payloadValidator;
         this.branchCatalog = branchCatalog;
+        this.riskOptionCatalog = riskOptionCatalog;
     }
 
     /**
@@ -1245,7 +1279,7 @@ public class StepEngine {
             Map<StepType, Map<String, Object>> config = clientTenantScope.inScope(clientId,
                     () -> stepConfigRepository.stepConfig(clientId, configVersionId));
 
-            return withBranchList(clientId, config);
+            return withRiskOptions(clientId, withBranchList(clientId, config));
         } catch (RuntimeException exception) {
             log.warn("The pinned config version {} could not be read for tenant {}, so the "
                     + "steps will render without their configuration",
@@ -1309,6 +1343,130 @@ public class StepEngine {
 
         Map<StepType, Map<String, Object>> result = new java.util.LinkedHashMap<>(config);
         result.put(StepType.BRANCH_DETAILS, enriched);
+        return result;
+    }
+
+    /**
+     * Puts the tenant's ACTIVE RISK OPTIONS into the customer-information step's
+     * configuration.
+     *
+     * <p><strong>THE SAME RULE AS THE BRANCH LIST, FOR THE SAME REASON.</strong> The
+     * options a customer may pick are the bank's own configuration, read live at the
+     * moment the customer is shown them. A bank that deactivates an option today must not
+     * keep offering it, and a bank that adds one must be able to offer it to a customer
+     * already in the middle of their form.
+     *
+     * <p><strong>AND THE INJECTION IS HERE RATHER THAN IN THE RENDERER, SO THE VALIDATOR
+     * SEES THE SAME LIST.</strong> The validator checks the customer's answer against the
+     * options — and if the renderer and the validator read different lists, then an option
+     * the customer was offered could be refused, or an option that was never offered could
+     * be accepted. One list, read in one place, for both.
+     *
+     * <p><strong>AND A LIST THAT CANNOT BE READ IS AN ABSENT LIST, NOT A FAILURE.</strong>
+     * The same rule as the configuration itself: a customer who cannot see the options is
+     * better served by a step that renders its fallback than by a 500 that ends their
+     * journey. The bank learns about it from the server's log.
+     *
+     * @param clientId the tenant
+     * @param config   the configuration read from the pinned version
+     * @return the configuration, with the risk options added
+     */
+    private Map<StepType, Map<String, Object>> withRiskOptions(UUID clientId,
+            Map<StepType, Map<String, Object>> config) {
+
+        if (riskOptionCatalog == null || config.isEmpty()) {
+            return config;
+        }
+
+        Map<String, Object> informationStep = config.get(StepType.CUSTOMER_INFORMATION);
+        if (informationStep == null) {
+            return config;
+        }
+
+        Map<String, List<Map<String, Object>>> options;
+        try {
+            options = riskOptionCatalog.optionLists(clientId);
+        } catch (RuntimeException exception) {
+            log.warn("The risk options of tenant {} could not be read, so the customer "
+                    + "information step will render without them", clientId, exception);
+            return config;
+        }
+
+        Map<String, Object> enriched = new java.util.LinkedHashMap<>(informationStep);
+        enriched.put(com.ekyc.api.risk.RiskOptionCatalog.OPTIONS_KEY, options);
+        enriched.put(FIELDS_KEY, withRiskFields(informationStep, options));
+
+        Map<StepType, Map<String, Object>> result = new java.util.LinkedHashMap<>(config);
+        result.put(StepType.CUSTOMER_INFORMATION, enriched);
+        return result;
+    }
+
+    /**
+     * The customer-answered fields, each carrying the bank's own options.
+     *
+     * <p><strong>THE OPTIONS GO ON THE FIELD, NOT ONLY UNDER A KEY IN THE STEP.</strong>
+     * The client's form renders a field from the field's own configuration — a field
+     * with {@code options} is a field the customer picks from. So the options are written
+     * ONTO the matching field, and the field is switched to a dropdown. The list under
+     * {@code options} stays as well, because the VALIDATOR reads it, and the renderer and
+     * the validator must be reading one list.
+     *
+     * <p><strong>ONLY THE THREE FIELDS THE BANK'S FACTORS MAP TO ARE TOUCHED.</strong>
+     * Every other field on the step is left exactly as the bank configured it, because a
+     * bank that asks for a spouse's name in free text still gets a free-text box.
+     *
+     * <p><strong>AND A FIELD WITH NO OPTIONS IS LEFT ALONE.</strong> A tenant whose matrix
+     * has no active option for a factor has nothing to offer, so the field keeps whatever
+     * the bank configured — and the server's own validation, which checks the submitted
+     * value against the active options, decides what happens.
+     *
+     * @param informationStep the step's configuration
+     * @param options         each factor's options, keyed by factor code
+     * @return the step's fields, with the options written onto the matching ones
+     */
+    private List<Object> withRiskFields(Map<String, Object> informationStep,
+            Map<String, List<Map<String, Object>>> options) {
+
+        Object rawFields = informationStep.get(FIELDS_KEY);
+        if (!(rawFields instanceof List<?> fields)) {
+            return List.of();
+        }
+
+        List<Object> result = new java.util.ArrayList<>();
+
+        for (Object entry : fields) {
+            if (!(entry instanceof Map<?, ?> raw)) {
+                result.add(entry);
+                continue;
+            }
+
+            Map<String, Object> field = new java.util.LinkedHashMap<>();
+            for (Map.Entry<?, ?> pair : raw.entrySet()) {
+                field.put(String.valueOf(pair.getKey()), pair.getValue());
+            }
+
+            String name = field.get("name") instanceof String value ? value : null;
+            String factorCode = name == null ? null : com.ekyc.api.risk.RiskFactorCatalogue
+                    .factorForField(name);
+
+            if (factorCode != null) {
+                List<Map<String, Object>> factorOptions = options.get(factorCode);
+                if (factorOptions != null && !factorOptions.isEmpty()) {
+                    List<Object> rendered = new java.util.ArrayList<>();
+                    for (Map<String, Object> option : factorOptions) {
+                        Map<String, Object> entry2 = new java.util.LinkedHashMap<>();
+                        entry2.put("value", option.get("id"));
+                        entry2.put("label", option.get("label"));
+                        rendered.add(entry2);
+                    }
+                    field.put("options", rendered);
+                    field.put("type", DROPDOWN_TYPE);
+                }
+            }
+
+            result.add(field);
+        }
+
         return result;
     }
 

@@ -104,6 +104,29 @@ ekyc:
     fixed-enabled: true
     fixed-value: 111111
 
+  # ---------------------------------------------------------------------------
+  # THE PHOTOGRAPHIC BYPASSES — ON HERE, AND ONLY HERE.
+  #
+  # The identity card photographs and the selfie are accepted without a check.
+  # The images are still stored, and the recorded result says BYPASSED — not
+  # VERIFIED — so a reviewer can always tell a bypassed case from a checked one.
+  #
+  # WHY THEY ARE ON IN THE SANDBOX. A developer on a machine with no webcam, or
+  # in a browser that refuses the camera permission, cannot photograph anything.
+  # Without the bypass the nine-step journey cannot be walked to its end at all,
+  # and an unwalkable journey is an untested one.
+  #
+  # THIS IS A SANDBOX-ONLY CONVENIENCE. The prod profile states them as false
+  # EXPLICITLY, so the dangerous value can never be reached by accident — only
+  # by an edit that also has to edit the prod file.
+  # ---------------------------------------------------------------------------
+  document:
+    verification:
+      bypass-enabled: true
+  face:
+    verification:
+      bypass-enabled: true
+
   datasources:
     url: ${EKYC_DB_URL:jdbc:postgresql://localhost:5432/ekyc}
     password: ${EKYC_DB_PASSWORD:ekyc_local_dev}

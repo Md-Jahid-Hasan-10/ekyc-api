@@ -575,3 +575,36 @@ ekyc:
     # ---------------------------------------------------------------------------
     fixed-enabled: ${EKYC_OTP_FIXED_ENABLED:false}
     fixed-value: ${EKYC_OTP_FIXED_VALUE:111111}
+
+  # ---------------------------------------------------------------------------
+  # The verification bypasses — the photographic steps.
+  #
+  # `kyc.document.verification.bypass-enabled` and
+  # `kyc.face.verification.bypass-enabled` make the platform ACCEPT the identity
+  # card photographs and the selfie WITHOUT running a check on them. The images
+  # are still stored, and the recorded result says BYPASSED — not VERIFIED — so a
+  # reviewer can always tell a bypassed case from a checked one.
+  #
+  # WHY THE DEFAULT IS FALSE, IN THE FILE EVERY PROFILE READS.
+  #
+  # A bypass that defaulted to true would be a bypass that forgot to be switched
+  # off before a production deploy, and the failure would be silent: every case
+  # would be accepted and every case would say BYPASSED, which reads like a
+  # deliberate policy until someone looks. The safe value has to be the one that
+  # happens if nobody thinks about it.
+  #
+  # THE SANDBOX PROFILE TURNS THEM ON EXPLICITLY, FOR THE DEMONSTRATION THEY
+  # EXIST TO SERVE: a developer with no camera, or a machine with no webcam, can
+  # still walk the nine-step journey end to end. THE PROD PROFILE STATES THEM AS
+  # FALSE EXPLICITLY, so the dangerous value cannot be reached by accident — only
+  # by an edit that also has to edit the prod file.
+  #
+  # THE SAME PROPERTY NAME SERVES EVERY PROFILE. A property that meant one thing
+  # in the sandbox and another in prod would be a question with two answers.
+  # ---------------------------------------------------------------------------
+  document:
+    verification:
+      bypass-enabled: ${EKYC_DOCUMENT_BYPASS_ENABLED:false}
+  face:
+    verification:
+      bypass-enabled: ${EKYC_FACE_BYPASS_ENABLED:false}
