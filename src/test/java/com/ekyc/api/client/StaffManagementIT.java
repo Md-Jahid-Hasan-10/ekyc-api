@@ -104,7 +104,10 @@ class StaffManagementIT {
             "bulk.two@bank.test",
             "bulk.three@bank.test",
             "bulk.admin@bank.test",
-            "not.an.address@bank.test");
+            "not.an.address@bank.test",
+            "accepted.maker@bank.test",
+            "accepted.checker@bank.test",
+            "accepted.admin@bank.test");
 
     @DynamicPropertySource
     static void properties(DynamicPropertyRegistry registry) {
@@ -146,6 +149,14 @@ class StaffManagementIT {
             insertClient(connection, BANK);
             insertClient(connection, OTHER_BANK);
 
+            // THE BANK'S BRANCHES. A maker cannot be hired without one, so the fixture
+            // has to offer one — and it has to offer a CLOSED one too, so the "hired at a
+            // branch the bank no longer serves" refusal can be proved against a real
+            // row rather than against a branch that simply does not exist.
+            insertBranch(connection, BANK, "MAIN", "ACTIVE");
+            insertBranch(connection, BANK, "CLOSED", "INACTIVE");
+            insertBranch(connection, OTHER_BANK, "MAIN", "ACTIVE");
+
             clearInvitations(connection);
             clearUsers(connection);
 
@@ -182,7 +193,8 @@ class StaffManagementIT {
      * so a delete that matched on the address alone would reach into the other bank — see
      * {@link #deleteUser}.
      *
-     * <p>The roles go first, because the constraint is on the user.
+     * <p>The roles and the branch assignments go first, because the constraint is on the
+     * user — {@code auth.user_branches.user_id} REFERENCES {@code auth.users (id)}.
      */
     private void clearUsers(Connection connection) throws SQLException {
         List<String> addresses = new ArrayList<>(INVITED_ADDRESSES);
@@ -193,6 +205,14 @@ class StaffManagementIT {
 
         for (UUID clientId : List.of(BANK, OTHER_BANK)) {
             for (String email : addresses) {
+                try (PreparedStatement statement = connection.prepareStatement(
+                        "DELETE FROM auth.user_branches WHERE user_id IN "
+                                + "(SELECT id FROM auth.users "
+                                + "WHERE client_id = ? AND email = ?)")) {
+                    statement.setObject(1, clientId);
+                    statement.setString(2, email);
+                    statement.executeUpdate();
+                }
                 try (PreparedStatement statement = connection.prepareStatement(
                         "DELETE FROM auth.user_roles WHERE user_id IN "
                                 + "(SELECT id FROM auth.users "
@@ -228,6 +248,36 @@ class StaffManagementIT {
                 """)) {
             statement.setObject(1, clientId);
             statement.setString(2, "IT Bank " + clientId);
+            statement.executeUpdate();
+        }
+    }
+
+    /**
+     * Inserts one of the tenant's branches.
+     *
+     * <p><strong>THE OWNER, WITH THE TENANT STATED.</strong> {@code client.tenant_branches}
+     * has FORCE ROW LEVEL SECURITY, so the owner cannot insert either without naming the
+     * tenant it is writing.
+     *
+     * @param connection the connection
+     * @param clientId   the tenant the branch belongs to
+     * @param code       the bank's own identifier for the branch
+     * @param status     ACTIVE or INACTIVE
+     * @throws SQLException if the insert fails
+     */
+    private void insertBranch(Connection connection, UUID clientId, String code, String status)
+            throws SQLException {
+        try (PreparedStatement statement = connection.prepareStatement(
+                """
+                INSERT INTO client.tenant_branches (client_id, code, name, name_en, status)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT (client_id, code) DO UPDATE SET status = EXCLUDED.status
+                """)) {
+            statement.setObject(1, clientId);
+            statement.setString(2, code);
+            statement.setString(3, "Branch " + code);
+            statement.setString(4, "Branch " + code);
+            statement.setString(5, status);
             statement.executeUpdate();
         }
     }
@@ -308,9 +358,9 @@ class StaffManagementIT {
         ResponseEntity<String> response = post("/dashboard/v1/client/staff/invitations/bulk",
                 """
                 {"invitations":[
-                  {"email":"bulk.one@bank.test","role":"MAKER"},
-                  {"email":"bulk.two@bank.test","role":"CHECKER"},
-                  {"email":"bulk.three@bank.test","role":"MAKER"}
+                  {"email":"bulk.one@bank.test","role":"MAKER","branchCode":"MAIN"},
+                  {"email":"bulk.two@bank.test","role":"CHECKER","branchCode":"MAIN"},
+                  {"email":"bulk.three@bank.test","role":"MAKER","branchCode":"MAIN"}
                 ]}
                 """, token);
 
@@ -339,9 +389,9 @@ class StaffManagementIT {
         ResponseEntity<String> response = post("/dashboard/v1/client/staff/invitations/bulk",
                 """
                 {"invitations":[
-                  {"email":"bulk.one@bank.test","role":"MAKER"},
-                  {"email":"bulk.two@bank.test","role":"MAKER"},
-                  {"email":"bulk.three@bank.test","role":"MAKER"}
+                  {"email":"bulk.one@bank.test","role":"MAKER","branchCode":"MAIN"},
+                  {"email":"bulk.two@bank.test","role":"MAKER","branchCode":"MAIN"},
+                  {"email":"bulk.three@bank.test","role":"MAKER","branchCode":"MAIN"}
                 ]}
                 """, token);
 
@@ -387,9 +437,9 @@ class StaffManagementIT {
         ResponseEntity<String> response = post("/dashboard/v1/client/staff/invitations/bulk",
                 """
                 {"invitations":[
-                  {"email":"bulk.one@bank.test","role":"MAKER"},
-                  {"email":"bulk.two@bank.test","role":"NOT_A_ROLE"},
-                  {"email":"bulk.three@bank.test","role":"CHECKER"}
+                  {"email":"bulk.one@bank.test","role":"MAKER","branchCode":"MAIN"},
+                  {"email":"bulk.two@bank.test","role":"NOT_A_ROLE","branchCode":"MAIN"},
+                  {"email":"bulk.three@bank.test","role":"CHECKER","branchCode":"MAIN"}
                 ]}
                 """, token);
 
@@ -426,8 +476,8 @@ class StaffManagementIT {
         ResponseEntity<String> response = post("/dashboard/v1/client/staff/invitations/bulk",
                 """
                 {"invitations":[
-                  {"email":"bulk.one@bank.test","role":"MAKER"},
-                  {"email":"BULK.ONE@bank.test","role":"CHECKER"}
+                  {"email":"bulk.one@bank.test","role":"MAKER","branchCode":"MAIN"},
+                  {"email":"BULK.ONE@bank.test","role":"CHECKER","branchCode":"MAIN"}
                 ]}
                 """, token);
 
@@ -455,7 +505,7 @@ class StaffManagementIT {
                 body.append(',');
             }
             body.append("{\"email\":\"bulk").append(index).append("@bank.test\",")
-                    .append("\"role\":\"MAKER\"}");
+                    .append("\"role\":\"MAKER\",\"branchCode\":\"MAIN\"}");
         }
         body.append("]}");
 
@@ -473,7 +523,7 @@ class StaffManagementIT {
 
         ResponseEntity<String> response = post("/dashboard/v1/client/staff/invitations/bulk",
                 """
-                {"invitations":[{"email":"bulk.one@bank.test","role":"MAKER"}]}
+                {"invitations":[{"email":"bulk.one@bank.test","role":"MAKER","branchCode":"MAIN"}]}
                 """, token);
 
         assertThat(response.getStatusCode())
@@ -495,7 +545,7 @@ class StaffManagementIT {
 
         post("/dashboard/v1/client/staff/invitations/bulk",
                 """
-                {"invitations":[{"email":"bulk.one@bank.test","role":"MAKER"}]}
+                {"invitations":[{"email":"bulk.one@bank.test","role":"MAKER","branchCode":"MAIN"}]}
                 """, token);
 
         assertThat(passwordColumnCount())
@@ -612,6 +662,233 @@ class StaffManagementIT {
     }
 
     // -------------------------------------------------------------------------
+    //  The branch a maker is hired at
+    //
+    //  These go through the REAL HTTP endpoint, because the rule is a rule the API
+    //  enforces — not something the browser should be trusted to enforce. A test that
+    //  posted straight to the service would prove the service's rule; posting to the
+    //  endpoint proves the rule SURVIVES the wiring, the validation and the error
+    //  envelope.
+    // -------------------------------------------------------------------------
+
+    @Test
+    @DisplayName("a maker is hired at a branch, and the invitation carries it")
+    void aMakerIsHiredAtABranchAndTheInvitationCarriesIt() throws Exception {
+        String token = loginAs(ADMIN, BANK);
+
+        ResponseEntity<String> response = post("/dashboard/v1/client/staff/invitations",
+                """
+                {"email":"bulk.one@bank.test","role":"MAKER","branchCode":"MAIN"}
+                """, token);
+
+        assertThat(response.getStatusCode()).isEqualTo(HttpStatus.OK);
+
+        assertThat(invitationBranch(BANK, "bulk.one@bank.test"))
+                .as("the branch the admin chose must be ON the invitation — it is what the "
+                        + "assignment is built from when the invitee accepts")
+                .isEqualTo("MAIN");
+    }
+
+    @Test
+    @DisplayName("a maker hired with NO branch is refused")
+    void aMakerHiredWithNoBranchIsRefused() throws Exception {
+        String token = loginAs(ADMIN, BANK);
+
+        ResponseEntity<String> response = post("/dashboard/v1/client/staff/invitations",
+                """
+                {"email":"bulk.one@bank.test","role":"MAKER"}
+                """, token);
+
+        assertThat(response.getStatusCode())
+                .as("a maker with no branch is a queue nobody can be routed to")
+                .isEqualTo(HttpStatus.UNPROCESSABLE_ENTITY);
+
+        assertThat(errorCodeOf(response)).isEqualTo("client.branch_required");
+
+        assertThat(invitationCount(BANK, "bulk.one@bank.test"))
+                .as("the refusal comes BEFORE the write, so nothing was issued")
+                .isZero();
+    }
+
+    @Test
+    @DisplayName("a maker hired at a CLOSED branch is refused")
+    void aMakerHiredAtAClosedBranchIsRefused() throws Exception {
+        String token = loginAs(ADMIN, BANK);
+
+        ResponseEntity<String> response = post("/dashboard/v1/client/staff/invitations",
+                """
+                {"email":"bulk.one@bank.test","role":"MAKER","branchCode":"CLOSED"}
+                """, token);
+
+        assertThat(response.getStatusCode())
+                .as("the bank no longer takes customers at a closed branch, so there is "
+                        + "nothing there to review")
+                .isEqualTo(HttpStatus.UNPROCESSABLE_ENTITY);
+
+        assertThat(errorCodeOf(response)).isEqualTo("client.branch_not_open");
+
+        assertThat(invitationCount(BANK, "bulk.one@bank.test")).isZero();
+    }
+
+    @Test
+    @DisplayName("a maker hired at ANOTHER bank's branch is refused")
+    void aMakerHiredAtAnotherBanksBranchIsRefused() throws Exception {
+        String token = loginAs(ADMIN, BANK);
+
+        ResponseEntity<String> response = post("/dashboard/v1/client/staff/invitations",
+                """
+                {"email":"bulk.one@bank.test","role":"MAKER","branchCode":"NO-SUCH-BRANCH"}
+                """, token);
+
+        assertThat(response.getStatusCode())
+                .as("a branch code is only unique WITHIN a tenant, so 'MAIN' may exist at "
+                        + "two banks — and this bank does not have one")
+                .isEqualTo(HttpStatus.UNPROCESSABLE_ENTITY);
+
+        assertThat(errorCodeOf(response)).isEqualTo("client.branch_not_open");
+
+        assertThat(invitationCount(BANK, "bulk.one@bank.test")).isZero();
+    }
+
+    @Test
+    @DisplayName("an administrator hired WITH a branch is refused")
+    void anAdministratorHiredWithABranchIsRefused() throws Exception {
+        String token = loginAs(ADMIN, BANK);
+
+        ResponseEntity<String> response = post("/dashboard/v1/client/staff/invitations",
+                """
+                {"email":"bulk.admin@bank.test","role":"TENANT_ADMIN","branchCode":"MAIN"}
+                """, token);
+
+        assertThat(response.getStatusCode())
+                .as("an administrator administers EVERY branch, so a branch on them would "
+                        + "be a lie about where they work")
+                .isEqualTo(HttpStatus.UNPROCESSABLE_ENTITY);
+
+        assertThat(errorCodeOf(response)).isEqualTo("client.branch_not_allowed");
+
+        assertThat(invitationCount(BANK, "bulk.admin@bank.test")).isZero();
+    }
+
+    @Test
+    @DisplayName("one bad branch in a batch costs the admin only that row")
+    void oneBadBranchInABatchCostsTheAdminOnlyThatRow() throws Exception {
+        String token = loginAs(ADMIN, BANK);
+
+        ResponseEntity<String> response = post("/dashboard/v1/client/staff/invitations/bulk",
+                """
+                {"invitations":[
+                  {"email":"bulk.one@bank.test","role":"MAKER","branchCode":"MAIN"},
+                  {"email":"bulk.two@bank.test","role":"MAKER","branchCode":"NO-SUCH-BRANCH"},
+                  {"email":"bulk.three@bank.test","role":"CHECKER","branchCode":"MAIN"}
+                ]}
+                """, token);
+
+        assertThat(response.getStatusCode())
+                .as("a well-formed request with one bad row in it is still a well-formed "
+                        + "request")
+                .isEqualTo(HttpStatus.OK);
+
+        JsonNode data = dataOf(response);
+
+        assertThat(data.get("issued").size())
+                .as("the two good rows were issued")
+                .isEqualTo(2);
+
+        assertThat(data.get("failures").size())
+                .as("and the bad one is reported, so the admin knows WHICH row to fix")
+                .isEqualTo(1);
+
+        assertThat(data.get("failures").get(0).get("email").asText())
+                .isEqualTo("bulk.two@bank.test");
+
+        assertThat(invitationBranch(BANK, "bulk.one@bank.test")).isEqualTo("MAIN");
+        assertThat(invitationBranch(BANK, "bulk.three@bank.test")).isEqualTo("MAIN");
+        assertThat(invitationCount(BANK, "bulk.two@bank.test"))
+                .as("the failed row left no invitation behind")
+                .isZero();
+    }
+
+    @Test
+    @DisplayName("the staff list carries each member's branch")
+    void theStaffListCarriesEachMembersBranch() throws Exception {
+        String token = loginAs(ADMIN, BANK);
+
+        // THE INVITEE ACCEPTS. The invitation becomes a user, the user becomes a member
+        // of staff, and the branch the admin chose becomes the branch they work at.
+        String invitationToken = dataOf(post("/dashboard/v1/client/staff/invitations",
+                """
+                {"email":"accepted.maker@bank.test","role":"MAKER","branchCode":"MAIN"}
+                """, token)).get("token").asText();
+
+        assertThat(invitationToken).isNotBlank();
+
+        acceptInvitation(invitationToken);
+
+        ResponseEntity<String> response = rest.exchange(
+                "/dashboard/v1/client/staff", HttpMethod.GET,
+                new HttpEntity<>(bearer(token)), String.class);
+
+        assertThat(response.getStatusCode()).isEqualTo(HttpStatus.OK);
+
+        JsonNode member = null;
+        for (JsonNode candidate : dataOf(response)) {
+            if ("accepted.maker@bank.test".equals(candidate.get("email").asText())) {
+                member = candidate;
+            }
+        }
+
+        assertThat(member)
+                .as("the invitee accepted, so they are staff now")
+                .isNotNull();
+
+        assertThat(member.get("branchCode").asText())
+                .as("and the branch they were hired at is ON the staff row — an "
+                        + "administrator who cannot see the assignment cannot maintain it")
+                .isEqualTo("MAIN");
+
+        assertThat(invitationBranch(BANK, "accepted.maker@bank.test"))
+                .as("the invitation still names the branch it was issued with")
+                .isEqualTo("MAIN");
+    }
+
+    @Test
+    @DisplayName("the ASSIGNMENT is written when the invitee accepts")
+    void theAssignmentIsWrittenWhenTheInviteeAccepts() throws Exception {
+        String token = loginAs(ADMIN, BANK);
+
+        String invitationToken = dataOf(post("/dashboard/v1/client/staff/invitations",
+                """
+                {"email":"accepted.checker@bank.test","role":"CHECKER","branchCode":"MAIN"}
+                """, token)).get("token").asText();
+
+        acceptInvitation(invitationToken);
+
+        assertThat(userBranch(BANK, "accepted.checker@bank.test"))
+                .as("the branch the admin chose is now the branch the hiree works at — "
+                        + "this is the whole task")
+                .isEqualTo("MAIN");
+    }
+
+    @Test
+    @DisplayName("an administrator who accepts has NO branch assignment")
+    void anAdministratorWhoAcceptsHasNoBranchAssignment() throws Exception {
+        String token = loginAs(ADMIN, BANK);
+
+        String invitationToken = dataOf(post("/dashboard/v1/client/staff/invitations",
+                """
+                {"email":"accepted.admin@bank.test","role":"TENANT_ADMIN"}
+                """, token)).get("token").asText();
+
+        acceptInvitation(invitationToken);
+
+        assertThat(userBranch(BANK, "accepted.admin@bank.test"))
+                .as("an administrator administers every branch; an assignment row would "
+                        + "say 'this person works at MAIN' when they work at all of them")
+                .isNull();
+    }
+
+    // -------------------------------------------------------------------------
     //  Helpers
     // -------------------------------------------------------------------------
 
@@ -669,6 +946,22 @@ class StaffManagementIT {
         try (Connection connection = ownerConnection();
                 PreparedStatement statement = connection.prepareStatement(
                         "SELECT role FROM auth.user_invitations "
+                                + "WHERE client_id = ? AND email = ?")) {
+            statement.setObject(1, clientId);
+            statement.setString(2, email);
+            try (ResultSet resultSet = statement.executeQuery()) {
+                return resultSet.next() ? resultSet.getString(1) : null;
+            }
+        }
+    }
+
+    /**
+     * The branch an invitation names, or null when it names none.
+     */
+    private String invitationBranch(UUID clientId, String email) throws SQLException {
+        try (Connection connection = ownerConnection();
+                PreparedStatement statement = connection.prepareStatement(
+                        "SELECT branch_code FROM auth.user_invitations "
                                 + "WHERE client_id = ? AND email = ?")) {
             statement.setObject(1, clientId);
             statement.setString(2, email);
@@ -746,6 +1039,55 @@ class StaffManagementIT {
         }
         return rest.exchange(path, HttpMethod.POST, new HttpEntity<>(body, headers),
                 String.class);
+    }
+
+    /**
+     * The headers of a staff-authenticated request.
+     */
+    private HttpHeaders bearer(String token) {
+        HttpHeaders headers = new HttpHeaders();
+        headers.set("Authorization", "Bearer " + token);
+        return headers;
+    }
+
+    /**
+     * Accepts an invitation, exactly as the invitee would.
+     *
+     * <p><strong>THE REAL ENDPOINT, WITH A REAL TOKEN.</strong> The point of these tests
+     * is that the assignment is written by the ACCEPTANCE, and the acceptance is the
+     * server's business — so it has to go through the endpoint that does it, not be
+     * simulated by writing the row directly. A fixture that wrote
+     * {@code auth.user_branches} itself would be asserting on the fixture.
+     *
+     * @param invitationToken the token the administrator was handed
+     * @throws Exception if the acceptance fails
+     */
+    private void acceptInvitation(String invitationToken) throws Exception {
+        ResponseEntity<String> response = post("/api/v1/auth/accept-invite",
+                """
+                {"invitationToken":"%s","password":"%s"}
+                """.formatted(invitationToken, PASSWORD), null);
+
+        assertThat(response.getStatusCode())
+                .as("the invitee must be able to accept")
+                .isEqualTo(HttpStatus.OK);
+    }
+
+    /**
+     * The branch a user is assigned to, or null when they are assigned to none.
+     */
+    private String userBranch(UUID clientId, String email) throws SQLException {
+        try (Connection connection = ownerConnection();
+                PreparedStatement statement = connection.prepareStatement(
+                        "SELECT ub.branch_code FROM auth.user_branches ub "
+                                + "JOIN auth.users u ON u.id = ub.user_id "
+                                + "WHERE ub.client_id = ? AND u.email = ?")) {
+            statement.setObject(1, clientId);
+            statement.setString(2, email);
+            try (ResultSet resultSet = statement.executeQuery()) {
+                return resultSet.next() ? resultSet.getString(1) : null;
+            }
+        }
     }
 
     private JsonNode dataOf(ResponseEntity<String> response) throws Exception {

@@ -84,23 +84,44 @@
 CREATE TABLE IF NOT EXISTS auth.user_branches (
     -- The tenant the assignment belongs to.
     --
-    -- NO FOREIGN KEY TO `client.clients`, AND THE REASON IS THE MIGRATION ORDER.
+    -- NO FOREIGN KEY TO `client.clients`, AND THAT IS LOAD-BEARING.
     --
-    -- The `auth` schema is migrated BEFORE the `client` schema
-    -- (`SchemaDataSourceProperties.MIGRATED_SCHEMAS`), so on a database that did
-    -- not already have the table, `client.clients` DID NOT EXIST when this
-    -- statement ran — and an inline `REFERENCES client.clients (id)` resolves
-    -- the referenced table at CREATE time. The result was:
+    -- The AUTH location migrates FIRST (`SchemaDataSourceProperties.API_SCHEMAS`
+    -- is auth, client, session, workflow, shared), so at the moment this
+    -- migration runs, `client.clients` DOES NOT EXIST YET. And a foreign key
+    -- is a relation, and — like the body of a `LANGUAGE sql` function — a
+    -- relation is resolved WHEN THE CONSTRAINT IS CREATED:
     --
     --     ERROR: relation "client.clients" does not exist
     --
-    -- which took down EVERY integration test, because the integration tests
-    -- build a FRESH Testcontainers Postgres while the live development
-    -- database does not: the infra init scripts create `client.clients`
-    -- before the API's migrations run, so the live database always had the
-    -- table by the time this migration ran. A migration that touches
-    -- ANOTHER schema's table is INVISIBLE against a database that was built
-    -- by hand, and FATAL against one that was not.
+    -- The SAME argument is why `auth.users.client_id` has no foreign key
+    -- either (see V1). The auth schema is CONSISTENT with itself here.
+    --
+    -- AND IT CANNOT BE ADDED BY THE CLIENT LOCATION EITHER. The client
+    -- location migrates after auth and can therefore SEE `client.clients` —
+    -- but a migration there may not depend on the auth schema's tables,
+    -- because the client location is migrated IN ISOLATION by the module's
+    -- own integration test (`ClientModuleIT` applies the client series on
+    -- its own). A constraint added there fails there with:
+    --
+    --     ERROR: relation "auth.user_branches" does not exist
+    --
+    -- So the tenant integrity of an assignment comes from the USER it
+    -- assigns (`user_id REFERENCES auth.users` — an assignment's tenant is
+    -- the user's tenant, by construction), from the RLS policy's WITH
+    -- CHECK, which refuses a write whose client_id is not the scope's, and
+    -- from the platform, which never writes an assignment for a user at
+    -- another tenant.
+    --
+    -- AND IT IS INVISIBLE AGAINST A DATABASE BUILT BY HAND. The live
+    -- development database has `client.clients` already — the infra init
+    -- scripts create it before the API's migrations run — so the constraint
+    -- resolved there and the migration passed. But the integration tests
+    -- build a FRESH Testcontainers Postgres, and there the same migration
+    -- took down EVERY test. A migration that touches ANOTHER schema's
+    -- table is INVISIBLE against a database that was built by hand, and
+    -- FATAL against one that was not — which is why every migration here is
+    -- re-runnable and verified inside BEGIN/ROLLBACK before it is believed.
     --
     -- This is the SAME trap `auth/V9` and `auth/V10` walked into and solved:
     -- a cross-schema reference belongs INSIDE a PLPGSQL body, where the

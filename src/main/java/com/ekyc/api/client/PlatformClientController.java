@@ -198,7 +198,12 @@ public class PlatformClientController {
 
         UserRole role = platformClientService.resolveRole(request.role());
 
-        String token = platformClientService.invite(clientId, request.email(), role, userId);
+        // THE BRANCH COMES FROM THE REQUEST AND GOES TO THE SERVICE, WHICH DECIDES WHETHER
+        // IT IS ALLOWED. A maker with no branch is refused; a maker with a closed branch
+        // is refused; an administrator with a branch is refused. The rule needs both the
+        // role and the branch, so it lives where both are — not in a field annotation.
+        String token = platformClientService.invite(clientId, request.email(), role, userId,
+                request.branchCode());
 
         return ResponseEntity.ok(ApiResponse.success(
                 new InvitationResponse(request.email(), role.code(), token,
@@ -240,7 +245,8 @@ public class PlatformClientController {
                 new java.util.ArrayList<>(request.invitations().size());
 
         for (BulkInvitationEntry entry : request.invitations()) {
-            entries.add(new PlatformClientService.BulkInvitationEntry(entry.email(), entry.role()));
+            entries.add(new PlatformClientService.BulkInvitationEntry(
+                    entry.email(), entry.role(), entry.branchCode()));
         }
 
         PlatformClientService.BulkInvitations result =
@@ -341,12 +347,20 @@ public class PlatformClientController {
      * <p><strong>THERE IS NO PASSWORD FIELD, AND THAT IS THE POINT.</strong> The invitation
      * carries a token, and the invitee sets their own password when they accept it.
      *
-     * @param email the address to invite
-     * @param role  the role the invitee will hold — MAKER or CHECKER
+     * <p><strong>THE BRANCH IS NULLABLE, AND THE RULE ABOUT IT IS IN THE SERVICE.</strong> A
+     * MAKER or a CHECKER must name one; a TENANT_ADMIN must not. The rule cannot be a
+     * {@code @NotNull} here, because the rule depends on the role — and a field-level
+     * annotation cannot see another field. So the field is nullable and the service asks
+     * the question with both values in hand.
+     *
+     * @param email      the address to invite
+     * @param role       the role the invitee will hold — MAKER, CHECKER or TENANT_ADMIN
+     * @param branchCode the branch they are hired at, or null for an administrator
      */
     public record InviteStaffRequest(
             @NotBlank @Email String email,
-            @NotBlank String role) {
+            @NotBlank String role,
+            String branchCode) {
     }
 
     /**
@@ -369,11 +383,15 @@ public class PlatformClientController {
      * <p><strong>THERE IS NO PASSWORD FIELD, AND THERE MUST NEVER BE ONE.</strong> The
      * invitee chooses their own password when they accept. See {@link InviteStaffRequest}.
      *
-     * @param email the address to invite
-     * @param role  the role the invitee will hold — MAKER, CHECKER or TENANT_ADMIN
+     * <p><strong>AND THE BRANCH IS PER ROW.</strong> A department is not hired at one place.
+     *
+     * @param email      the address to invite
+     * @param role       the role the invitee will hold — MAKER, CHECKER or TENANT_ADMIN
+     * @param branchCode the branch they are hired at, or null for an administrator
      */
     public record BulkInvitationEntry(
             @NotBlank String email,
-            @NotBlank String role) {
+            @NotBlank String role,
+            String branchCode) {
     }
 }

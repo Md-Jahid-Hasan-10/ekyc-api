@@ -19,6 +19,18 @@ import java.util.UUID;
  * forced-password-change flow. The schema agrees — {@code auth.user_invitations} has no
  * {@code password_hash} column, and adding one would be the defect.
  *
+ * <p><strong>THE BRANCH IS HERE, AND IT IS NULLABLE FOR A REASON.</strong> A MAKER or a
+ * CHECKER is hired at a branch, and the branch is what their queue is routed by. A
+ * TENANT_ADMIN administers the whole bank — every branch — so they belong to none, and a
+ * branch on them would be a lie. So the branch is present for the roles that work a queue
+ * and absent for the roles that do not.
+ *
+ * <p><strong>AND THE BRANCH IS HERE BECAUSE THE USER DOES NOT EXIST YET.</strong> The
+ * invitation is written when the admin hires somebody; the user row is written weeks later,
+ * when they accept. {@code auth.user_branches.user_id} references {@code auth.users (id)},
+ * and at invitation time there is no such row — so the branch cannot be written yet. It
+ * rides here and is applied at acceptance, in the same transaction that creates the user.
+ *
  * @param id         the row's identifier
  * @param clientId   the tenant the invitation is for
  * @param email      the invited address
@@ -28,6 +40,7 @@ import java.util.UUID;
  * @param expiresAt  when the invitation stops being acceptable
  * @param acceptedAt when it was accepted, or null if it is still open
  * @param createdAt  when it was issued
+ * @param branchCode the branch they are hired at, or null for an administrator
  */
 public record UserInvitation(
         UUID id,
@@ -38,7 +51,23 @@ public record UserInvitation(
         String tokenHash,
         Instant expiresAt,
         Instant acceptedAt,
-        Instant createdAt) {
+        Instant createdAt,
+        String branchCode) {
+
+    /**
+     * Whether the invitee is hired at a branch at all.
+     *
+     * <p><strong>THIS IS A QUESTION ABOUT THE ROLE, AND THE ANSWER IS NOT "IS THE COLUMN
+     * NULL".</strong> The two happen to coincide — the schema's CHECK constraint ties the
+     * branch to the role — but the question the acceptance path asks is "does this person
+     * get an assignment row", and that is answered by the role. A future role with its own
+     * rule would be added here, not inferred from a null.
+     *
+     * @return true when the invitation names a branch to be assigned
+     */
+    public boolean assignsBranch() {
+        return "MAKER".equals(role) || "CHECKER".equals(role);
+    }
 
     /**
      * Whether the invitation may still be accepted right now.

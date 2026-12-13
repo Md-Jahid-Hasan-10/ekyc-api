@@ -148,6 +148,12 @@ class InvitationControllerIT {
             insertClient(connection, TENANT);
             insertClient(connection, OTHER_TENANT);
 
+            // THE TENANT'S BRANCHES. A maker or a checker cannot be hired without one,
+            // so the fixture has to offer one — and the other tenant gets one too, so
+            // the cross-tenant cases have a real branch to point at.
+            insertBranch(connection, TENANT, "MAIN", "ACTIVE");
+            insertBranch(connection, OTHER_TENANT, "MAIN", "ACTIVE");
+
             // THE INVITATION ROWS MUST NOT LEAK BETWEEN TESTS.
             //
             // The invitations are for addresses that are NOT seeded as users — they are
@@ -250,6 +256,36 @@ class InvitationControllerIT {
         }
     }
 
+    /**
+     * Inserts one of the tenant's branches.
+     *
+     * <p><strong>THE OWNER, WITH THE TENANT STATED.</strong> {@code client.tenant_branches}
+     * has FORCE ROW LEVEL SECURITY, so the owner cannot insert either without naming the
+     * tenant it is writing.
+     *
+     * @param connection the connection
+     * @param clientId   the tenant the branch belongs to
+     * @param code       the bank's own identifier for the branch
+     * @param status     ACTIVE or INACTIVE
+     * @throws SQLException if the insert fails
+     */
+    private void insertBranch(Connection connection, UUID clientId, String code, String status)
+            throws SQLException {
+        try (PreparedStatement statement = connection.prepareStatement(
+                """
+                INSERT INTO client.tenant_branches (client_id, code, name, name_en, status)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT (client_id, code) DO UPDATE SET status = EXCLUDED.status
+                """)) {
+            statement.setObject(1, clientId);
+            statement.setString(2, code);
+            statement.setString(3, "Branch " + code);
+            statement.setString(4, "Branch " + code);
+            statement.setString(5, status);
+            statement.executeUpdate();
+        }
+    }
+
     private void insertUser(Connection connection, UUID clientId, String email, String role)
             throws SQLException {
         deleteUser(connection, clientId, email);
@@ -318,7 +354,7 @@ class InvitationControllerIT {
         String token = tokenFor(TENANT, "admin@bank.test");
 
         ResponseEntity<String> response = post("/dashboard/v1/auth/invitations",
-                "{\"email\":\"new.reviewer@bank.test\",\"role\":\"CHECKER\"}", token);
+                "{\"email\":\"new.reviewer@bank.test\",\"role\":\"CHECKER\",\"branchCode\":\"MAIN\"}", token);
 
         assertThat(response.getStatusCode()).isEqualTo(HttpStatus.OK);
 
@@ -350,7 +386,7 @@ class InvitationControllerIT {
         String token = tokenFor(TENANT, "maker@bank.test");
 
         ResponseEntity<String> response = post("/dashboard/v1/auth/invitations",
-                "{\"email\":\"new.reviewer@bank.test\",\"role\":\"CHECKER\"}", token);
+                "{\"email\":\"new.reviewer@bank.test\",\"role\":\"CHECKER\",\"branchCode\":\"MAIN\"}", token);
 
         assertThat(response.getStatusCode())
                 .as("a MAKER who could invite could create the second pair of eyes on a case "
@@ -370,7 +406,7 @@ class InvitationControllerIT {
         String token = tokenFor(TENANT, "norole@bank.test");
 
         ResponseEntity<String> response = post("/dashboard/v1/auth/invitations",
-                "{\"email\":\"new.reviewer@bank.test\",\"role\":\"CHECKER\"}", token);
+                "{\"email\":\"new.reviewer@bank.test\",\"role\":\"CHECKER\",\"branchCode\":\"MAIN\"}", token);
 
         assertThat(response.getStatusCode()).isEqualTo(HttpStatus.FORBIDDEN);
         assertThat(invitationRole(TENANT, "new.reviewer@bank.test")).isNull();
@@ -380,7 +416,7 @@ class InvitationControllerIT {
     @DisplayName("an invitation with NO staff token is 401")
     void anInvitationWithNoTokenIsUnauthorized() throws Exception {
         ResponseEntity<String> response = post("/dashboard/v1/auth/invitations",
-                "{\"email\":\"new.reviewer@bank.test\",\"role\":\"CHECKER\"}", null);
+                "{\"email\":\"new.reviewer@bank.test\",\"role\":\"CHECKER\",\"branchCode\":\"MAIN\"}", null);
 
         assertThat(response.getStatusCode()).isEqualTo(HttpStatus.UNAUTHORIZED);
         assertThat(invitationRole(TENANT, "new.reviewer@bank.test")).isNull();
@@ -392,7 +428,7 @@ class InvitationControllerIT {
         String token = tokenFor(OTHER_TENANT, "admin@bank.test");
 
         ResponseEntity<String> response = post("/dashboard/v1/auth/invitations",
-                "{\"email\":\"new.reviewer@bank.test\",\"role\":\"CHECKER\"}", token);
+                "{\"email\":\"new.reviewer@bank.test\",\"role\":\"CHECKER\",\"branchCode\":\"MAIN\"}", token);
 
         assertThat(response.getStatusCode()).isEqualTo(HttpStatus.OK);
 
@@ -437,7 +473,7 @@ class InvitationControllerIT {
         // A body with a password. The record has no field for it, so it is IGNORED — and
         // what matters is that no invitation row anywhere holds one.
         ResponseEntity<String> response = post("/dashboard/v1/auth/invitations",
-                "{\"email\":\"new.reviewer@bank.test\",\"role\":\"CHECKER\","
+                "{\"email\":\"new.reviewer@bank.test\",\"role\":\"CHECKER\",\"branchCode\":\"MAIN\","
                         + "\"password\":\"a-password-the-bank-chose\"}", token);
 
         assertThat(response.getStatusCode()).isEqualTo(HttpStatus.OK);
@@ -514,7 +550,7 @@ class InvitationControllerIT {
         String token = tokenFor(TENANT, "admin@bank.test");
 
         ResponseEntity<String> invited = post("/dashboard/v1/auth/invitations",
-                "{\"email\":\"new.checker@bank.test\",\"role\":\"CHECKER\"}", token);
+                "{\"email\":\"new.checker@bank.test\",\"role\":\"CHECKER\",\"branchCode\":\"MAIN\"}", token);
 
         assertThat(invited.getStatusCode()).isEqualTo(HttpStatus.OK);
 
@@ -554,13 +590,13 @@ class InvitationControllerIT {
         String token = tokenFor(TENANT, "admin@bank.test");
 
         ResponseEntity<String> first = post("/dashboard/v1/auth/invitations",
-                "{\"email\":\"new.reviewer@bank.test\",\"role\":\"MAKER\"}", token);
+                "{\"email\":\"new.reviewer@bank.test\",\"role\":\"MAKER\",\"branchCode\":\"MAIN\"}", token);
 
         assertThat(first.getStatusCode()).isEqualTo(HttpStatus.OK);
 
         // THE SAME ADDRESS, A DIFFERENT ROLE — which is how a bank corrects a mistake.
         ResponseEntity<String> second = post("/dashboard/v1/auth/invitations",
-                "{\"email\":\"new.reviewer@bank.test\",\"role\":\"CHECKER\"}", token);
+                "{\"email\":\"new.reviewer@bank.test\",\"role\":\"CHECKER\",\"branchCode\":\"MAIN\"}", token);
 
         assertThat(second.getStatusCode()).isEqualTo(HttpStatus.OK);
 
@@ -633,7 +669,7 @@ class InvitationControllerIT {
         String token = tokenFor(TENANT, "admin@bank.test");
 
         ResponseEntity<String> invited = post("/dashboard/v1/auth/invitations",
-                "{\"email\":\"new.reviewer@bank.test\",\"role\":\"MAKER\"}", token);
+                "{\"email\":\"new.reviewer@bank.test\",\"role\":\"MAKER\",\"branchCode\":\"MAIN\"}", token);
 
         String invitationToken = dataOf(invited).get("token").asText();
 
@@ -710,7 +746,7 @@ class InvitationControllerIT {
         String token = tokenFor(TENANT, "admin@bank.test");
 
         ResponseEntity<String> invited = post("/dashboard/v1/auth/invitations",
-                "{\"email\":\"new.reviewer@bank.test\",\"role\":\"MAKER\"}", token);
+                "{\"email\":\"new.reviewer@bank.test\",\"role\":\"MAKER\",\"branchCode\":\"MAIN\"}", token);
 
         String invitationToken = dataOf(invited).get("token").asText();
 

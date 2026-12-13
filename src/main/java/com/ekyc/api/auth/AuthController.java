@@ -346,7 +346,12 @@ public class AuthController {
 
         UserRole role = resolveRole(request.role());
 
-        String token = invitationService.invite(clientId, request.email(), role, userId);
+        // THE BRANCH COMES FROM THE REQUEST AND GOES TO THE SERVICE, WHICH DECIDES WHETHER
+        // IT IS ALLOWED. A maker with no branch is refused; a maker with a closed branch
+        // is refused; an administrator with a branch is refused. The rule needs both the
+        // role and the branch, so it lives where both are — not in a field annotation.
+        String token = invitationService.invite(clientId, request.email(), role, userId,
+                request.branchCode());
 
         InvitationResponse response = new InvitationResponse(
                 request.email(),

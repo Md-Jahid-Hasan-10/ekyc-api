@@ -314,6 +314,29 @@ WHERE payload #> '{stepConfig,BRANCH_DETAILS}' ? 'branches';
 --  This is ADDITIVE. No column's type, meaning or nullability changes;
 --  the constraint's allowed set grows by one value.
 --
+--  AND THE NEW LIST IS THE UNION OF EVERY VALUE THE PLATFORM WRITES —
+--  NOT A REPLACEMENT LIST. The constraint is dropped and re-added, so
+--  the list it is re-added with must contain EVERY value the code can
+--  write, not just the new one. A replacement list silently DROPS the
+--  others, and the symptom is not a migration failure: it is a write
+--  that fails at RUNTIME, in production, on the code path that uses the
+--  dropped value:
+--
+--      ERROR: new row for relation "client_change_audit" violates check
+--             constraint "client_change_audit_change_type_check"
+--
+--  That is exactly what happened when this migration first replaced the
+--  list with one that had `BRANCH_CHANGED` but not `RISK_MATRIX_CHANGED`
+--  — a value V14 had added and the risk service writes. The branch
+--  migration was applied to the live database on 2026-12-12, the risk
+--  module's own integration test failed with that error, and the list
+--  was the cause. It was invisible to the migration's own test, which
+--  never wrote a risk-matrix audit row.
+--
+--  So: when this constraint is widened again, take the union of the
+--  current list and the new value, and PROVE IT by writing one row of
+--  every kind.
+--
 --  AND THE DROP IS GUARDED, because Postgres has no `DROP CONSTRAINT IF
 --  EXISTS`. The constraint is dropped only when it is there, so the
 --  migration can run over a database where it has already been widened

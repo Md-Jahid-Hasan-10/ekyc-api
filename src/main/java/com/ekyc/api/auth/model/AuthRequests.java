@@ -142,11 +142,20 @@ public final class AuthRequests {
      * caller's token. A caller that could name its own tenant could invite staff into
      * another bank's tenant — and the invited staff would then be a reviewer there.
      *
-     * @param email the address to invite
-     * @param role  the role the invitee will hold
+     * <p><strong>AND THE BRANCH IS HERE, NULLABLE, BECAUSE THE RULE DEPENDS ON THE
+     * ROLE.</strong> A MAKER or a CHECKER must be hired at a branch — a queue with no
+     * branch is a queue nobody can be routed to. A TENANT_ADMIN must not have one: they
+     * administer every branch, so a branch on them would be a lie. A field-level
+     * annotation cannot see another field, so the rule is enforced where both values are
+     * — in the service.
+     *
+     * @param email      the address to invite
+     * @param role       the role the invitee will hold
+     * @param branchCode the branch they are hired at, or null for an administrator
      */
     public record Invite(
             @NotBlank @Email String email,
-            @NotBlank String role) {
+            @NotBlank String role,
+            String branchCode) {
     }
 }
