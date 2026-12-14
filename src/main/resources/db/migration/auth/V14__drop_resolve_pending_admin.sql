@@ -1,0 +1,63 @@
+-- =====================================================================
+--  db/migration/auth/V14__drop_resolve_pending_admin.sql
+--
+--  THE ADDRESS-ONLY TENANT-ADMINISTRATOR SIGN-UP IS GONE.
+--
+--  -------------------------------------------------------------------
+--  WHY THIS FUNCTION IS DROPPED
+--
+--  `auth.resolve_pending_admin` was the lookup behind
+--  POST /api/v1/auth/tenant-signup — the path where a bank
+--  administrator created their account with an EMAIL ADDRESS AND A
+--  PASSWORD, and no code.
+--
+--  That endpoint was a SECOND, WEAKER DOOR to an account the
+--  invitation token already opens:
+--
+--    POST /api/v1/auth/accept-invite   proof = the invitation token
+--    POST /api/v1/auth/tenant-signup    proof = knowledge of the address
+--
+--  The platform's model is that EVERYBODY IS INVITED. The platform
+--  administrator invites the tenant administrator; the tenant
+--  administrator invites the makers and the checkers. The platform
+--  console already issues the tenant administrator an invitation token
+--  and shows it ONCE, in person.
+--
+--  So the address-only path was a way in for anybody who knew a
+--  pending administrator's email address — and it contradicted the
+--  console's own instruction that the token is what the administrator
+--  is handed. The tenant administrator now accepts the invitation
+--  exactly like everybody else, and this is the one door.
+--
+--  -------------------------------------------------------------------
+--  WHY IT IS A NEW VERSION AND NOT AN EDIT TO V10
+--
+--  V10 created this function and V10 HAS BEEN APPLIED. Flyway records
+--  a checksum of every applied migration and validates it on every
+--  start — and the checksum covers COMMENTS, so even a comment-only
+--  rewrite of V10 would fail validation and stop the API from
+--  starting. A schema change is a NEW version. Always.
+--
+--  -------------------------------------------------------------------
+--  WHY THE GRANT GOES FIRST
+--
+--  `DROP FUNCTION` does not require the privilege to have been
+--  granted, but REVOKE first is the house discipline for a function
+--  that was handed to a role: it takes away the permission before it
+--  takes away the thing the permission was about.
+--
+--  -------------------------------------------------------------------
+--  AND WHAT IS NOT DROPPED
+--
+--  `auth.count_active_tenant_admins`, which V10 created alongside it,
+--  IS STILL USED — by `PlatformClientService`, to refuse deactivating
+--  the last administrator of a tenant. It stays.
+-- =====================================================================
+
+-- Take the permission away before the function goes.
+REVOKE EXECUTE ON FUNCTION auth.resolve_pending_admin(public.citext) FROM ekyc_auth_app;
+
+-- And the function itself. `IF EXISTS` because a database that was
+-- never migrated past V10 has nothing to drop, and the migration must
+-- not fail there.
+DROP FUNCTION IF EXISTS auth.resolve_pending_admin(public.citext);

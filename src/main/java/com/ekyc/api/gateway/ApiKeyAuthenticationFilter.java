@@ -120,23 +120,28 @@ public class ApiKeyAuthenticationFilter extends OncePerRequestFilter {
      *       sign in</li>
      *   <li>{@code /api/v1/auth/reset-password} — carries the reset token</li>
      *   <li>{@code /api/v1/auth/accept-invite} — carries the invitation token</li>
-     *   <li>{@code /api/v1/auth/tenant-signup} — the EMAIL ADDRESS IS THE CREDENTIAL on
-     *       this path (see below)</li>
      *   <li>{@code /api/v1/sessions/exchange} — exchanges a handoff code for a session
      *       token, so it carries its own credential</li>
      * </ul>
      *
-     * <p><strong>THE TENANT-ADMINISTRATOR SIGN-UP IS THE ONE ENDPOINT WHERE THE CALLER'S
-     * IDENTITY IS AN ADDRESS RATHER THAN A TOKEN.</strong> The platform administrator typed
-     * this person's address when the bank was created, and that registration is the whole
-     * proof — so the address identifies the bank, and the person proves they own it by
-     * choosing a password. There is no code to carry, so demanding a key would deadlock the
-     * path exactly as it deadlocked the login endpoint. What makes this safe is not the
-     * exemption: it is that the address must ALREADY be a PENDING ADMINISTRATOR at exactly
-     * one bank, and an address that is pending at two is refused rather than resolved.
-     * The address alone therefore reveals nothing to a caller who is not the registered
-     * administrator — the refusal is the same generic invalid-credentials error a wrong
-     * password produces.
+     * <p><strong>EVERY ONE OF THESE PATHS CARRIES ITS OWN CREDENTIAL IN THE REQUEST.</strong>
+     * A password, a token, a refresh token, a reset token, an invitation token, a handoff
+     * code. There is no path here where the CALLER'S IDENTITY IS AN ADDRESS rather than
+     * something they were given — because an address is not a secret. Knowledge of an
+     * address is something an attacker can obtain, and a secret is something only the
+     * legitimate holder has.
+     *
+     * <p><strong>AND THE ADDRESS-ONLY TENANT-ADMINISTRATOR SIGN-UP IS NOT HERE ANY MORE.</strong>
+     * There used to be an eighth exemption, {@code /api/v1/auth/tenant-signup}, whose
+     * credential WAS the address: knowing a pending administrator's email address was
+     * enough to create that administrator's account. The platform's own model is that
+     * EVERYBODY is invited — the platform invites the tenant administrator, and the tenant
+     * administrator invites the makers and the checkers — and the platform console issues
+     * the tenant administrator an invitation token and shows it ONCE. So the address-only
+     * path was a second, weaker door to an account the invitation token already opens, and
+     * it contradicted the console's own instruction that the token is the way in. The
+     * tenant administrator now accepts the invitation like everybody else, and this is the
+     * one door.
      *
      * <p><strong>NOTHING ELSE UNDER {@code /api/v1/} IS EXEMPT.</strong> Every other path
      * under the prefix still demands an API key, so the change-password endpoint on the
@@ -148,7 +153,7 @@ public class ApiKeyAuthenticationFilter extends OncePerRequestFilter {
      * key like any other. Only the EXCHANGE is exempt, because only the exchange is called
      * by the customer — who has no API key and must never have one.
      *
-     * <p>A test asserts both halves of this: that every exempted path is one of the eight
+     * <p>A test asserts both halves of this: that every exempted path is one of the seven
      * above, and that a path like {@code /api/v1/kyc-sessions} is still refused without a
      * key.
      */
@@ -159,7 +164,6 @@ public class ApiKeyAuthenticationFilter extends OncePerRequestFilter {
             "/api/v1/auth/forgot-password",
             "/api/v1/auth/reset-password",
             "/api/v1/auth/accept-invite",
-            "/api/v1/auth/tenant-signup",
             "/api/v1/sessions/exchange");
 
     private final ApiKeyResolver resolver;
