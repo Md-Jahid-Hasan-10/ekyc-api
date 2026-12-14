@@ -39,4 +39,31 @@ public enum UserRole {
     public String code() {
         return name();
     }
+
+    /**
+     * The name a person is called, in English.
+     *
+     * <p><strong>THE CODE IS FOR THE MACHINE AND THE LABEL IS FOR THE PERSON.</strong>
+     * {@code TENANT_ADMIN} is what the database stores and what the token carries; it is
+     * never what a bank administrator reads on their own screen. The label is the word the
+     * person recognises — "Bank Admin" — and it is what the console shows beside the bank
+     * name so that a maker knows which of the bank's queues they are looking at.
+     *
+     * <p><strong>AND IT IS ENGLISH, NOT A TRANSLATION, BECAUSE IT IS AN IDENTIFIER.</strong>
+     * The label names a role the way the console's own navigation names it, so that the
+     * same word appears in the header and in the menu. A translated label would be a
+     * different word in every language the console speaks, and a bank administrator
+     * reading their Bangla console would not recognise the English word their colleague
+     * used in a ticket.
+     *
+     * @return the label a person reads
+     */
+    public String label() {
+        return switch (this) {
+            case MAKER -> "Maker";
+            case CHECKER -> "Checker";
+            case TENANT_ADMIN -> "Bank Admin";
+            case PLATFORM_ADMIN -> "Platform Admin";
+        };
+    }
 }

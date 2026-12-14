@@ -144,7 +144,25 @@ public class ClientAuditService {
          * credential: a trail that stored it would store a secret in the one place a
          * reader does not expect to find one.
          */
-        SESSION_CREATED
+        SESSION_CREATED,
+
+        /**
+         * A staff member's branch assignment was changed.
+         *
+         * <p><strong>IT HAS ITS OWN TYPE, BECAUSE IT IS A CHANGE TO A PERSON AND NOT TO
+         * THE BANK.</strong> Every other kind of change in this trail is a change to the
+         * bank's own configuration — its steps, its risk rules, its branches. This one is
+         * a change to WHO WORKS WHERE, and a compliance reviewer asking "who decided that
+         * this maker may see the Rangpur queue?" needs to find that ONE kind of act and
+         * not read through the bank's configuration history to find it.
+         *
+         * <p><strong>THE OLD AND NEW VALUES ARE THE TWO BRANCH CODES.</strong> The trail
+         * answers "who moved, when, from where to where", and the codes are what the
+         * assignment itself is written in. A person who was moved from no branch at all
+         * has an old value of nothing, and the trail says so rather than claiming they
+         * were somewhere they never were.
+         */
+        STAFF_BRANCH_CHANGED
     }
 
     /**

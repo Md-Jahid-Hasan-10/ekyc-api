@@ -85,13 +85,16 @@ class PlatformClientServiceTest {
     @Mock
     private DefaultJourneySeeder defaultJourneySeeder;
 
+    @Mock
+    private BranchDisplayNames branchDisplayNames;
+
     private PlatformClientService service;
 
     @BeforeEach
     void setUp() {
         service = new PlatformClientService(clientJdbcTemplate, authJdbcTemplate,
                 mock(AuthTenantScope.class), mock(AuthService.class), invitationService,
-                emailUniqueness, defaultJourneySeeder);
+                emailUniqueness, defaultJourneySeeder, branchDisplayNames);
     }
 
     /**
@@ -291,7 +294,7 @@ class PlatformClientServiceTest {
 
         service = new PlatformClientService(clientJdbcTemplate, authJdbcTemplate,
                 scope, mock(AuthService.class), invitationService, emailUniqueness,
-                defaultJourneySeeder);
+                defaultJourneySeeder, branchDisplayNames);
 
         // THE ROWS THE QUERY WOULD RETURN. A maker on a branch, and an administrator on
         // none — the second row is the LEFT JOIN's whole reason.
@@ -335,7 +338,7 @@ class PlatformClientServiceTest {
 
         service = new PlatformClientService(clientJdbcTemplate, authJdbcTemplate,
                 scope, mock(AuthService.class), invitationService, emailUniqueness,
-                defaultJourneySeeder);
+                defaultJourneySeeder, branchDisplayNames);
 
         givenStaffRows(new StaffRow(MAKER_ID, "maker@example.com", "MAKER", BRANCH));
 
@@ -359,7 +362,7 @@ class PlatformClientServiceTest {
 
         service = new PlatformClientService(clientJdbcTemplate, authJdbcTemplate,
                 scope, mock(AuthService.class), invitationService, emailUniqueness,
-                defaultJourneySeeder);
+                defaultJourneySeeder, branchDisplayNames);
 
         // ONE USER, ONE ROLE, ONE BRANCH — ONE ROW. If the join fanned out, the grouping
         // would see the user twice and list them as two people.
