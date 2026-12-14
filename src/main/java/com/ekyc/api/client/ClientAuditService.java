@@ -129,7 +129,22 @@ public class ClientAuditService {
          * at, so it belongs in the same trail as the KYC steps and the risk matrix: those
          * are the three things a bank's compliance reviewer asks about.
          */
-        BRANCH_CHANGED
+        BRANCH_CHANGED,
+
+        /**
+         * A customer's verification was started from the bank's console.
+         *
+         * <p><strong>IT HAS ITS OWN TYPE, AND NOT A SHARE OF A GENERIC ONE.</strong> A
+         * caller asking "who started this customer's journey, and when?" needs to find
+         * that ONE kind of act — not every configuration change and then read each one.
+         *
+         * <p><strong>AND THE ROW CARRIES NO LINK AND NO HANDOFF CODE.</strong> The trail
+         * answers "who, when, and for which customer reference" — and that is all it
+         * answers. The handoff URL contains the handoff code, and the code is a live
+         * credential: a trail that stored it would store a secret in the one place a
+         * reader does not expect to find one.
+         */
+        SESSION_CREATED
     }
 
     /**

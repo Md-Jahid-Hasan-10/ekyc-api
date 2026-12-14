@@ -211,6 +211,31 @@ public class ClientExceptionHandler {
     }
 
     /**
+     * The address is already in use by another staff member.
+     *
+     * <p><strong>THE SAME ANSWER THE AUTH ADVICE GIVES, FOR THE SAME REASON.</strong> This
+     * advice covers the platform routes — creating a bank with its first administrator, and
+     * hiring staff into an existing bank — and the auth advice covers the tenant-side
+     * routes. A caller that handles one has to handle the other, so the code and the
+     * message are identical.
+     *
+     * <p>The message names no bank and no role. See
+     * {@link com.ekyc.api.auth.AuthExceptions.DuplicateEmail} for why.
+     */
+    @ExceptionHandler(com.ekyc.api.auth.AuthExceptions.DuplicateEmail.class)
+    public ResponseEntity<ApiResponse<Void>> handleDuplicateEmail(
+            com.ekyc.api.auth.AuthExceptions.DuplicateEmail exception,
+            HttpServletRequest request) {
+
+        log.info("Refused a staff invitation on {} {}: the address is already in use",
+                request.getMethod(), request.getRequestURI());
+
+        return error(HttpStatus.CONFLICT, "auth.duplicate_email",
+                com.ekyc.api.auth.AuthExceptions.DuplicateEmail.MESSAGE,
+                exception.getDetails());
+    }
+
+    /**
      * Builds the error response in the platform's one envelope.
      */
     private ResponseEntity<ApiResponse<Void>> error(HttpStatus status, String code,

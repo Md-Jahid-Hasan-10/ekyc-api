@@ -190,7 +190,11 @@ class InvitationControllerIT {
             insertUser(connection, TENANT, "norole@bank.test", null);
 
             // An administrator at ANOTHER tenant — the cross-tenant case.
-            insertUser(connection, OTHER_TENANT, "admin@bank.test", "TENANT_ADMIN");
+            //
+            // ITS OWN ADDRESS. A staff address is one person in the whole system, so the
+            // other tenant cannot hold this one; and the cross-tenant case is therefore
+            // "a DIFFERENT administrator at another bank", not "the same one".
+            insertUser(connection, OTHER_TENANT, "other.admin@bank.test", "TENANT_ADMIN");
         }
     }
 
@@ -425,7 +429,7 @@ class InvitationControllerIT {
     @Test
     @DisplayName("an invitation is issued at the CALLER's tenant, never another one")
     void anInvitationIsIssuedAtTheCallersTenant() throws Exception {
-        String token = tokenFor(OTHER_TENANT, "admin@bank.test");
+        String token = tokenFor(OTHER_TENANT, "other.admin@bank.test");
 
         ResponseEntity<String> response = post("/dashboard/v1/auth/invitations",
                 "{\"email\":\"new.reviewer@bank.test\",\"role\":\"CHECKER\",\"branchCode\":\"MAIN\"}", token);
@@ -700,7 +704,7 @@ class InvitationControllerIT {
     @DisplayName("the acceptance issues a session at the INVITED tenant, not another one")
     void theAcceptanceIssuesASessionAtTheInvitedTenant() throws Exception {
         // AN ADMINISTRATOR AT ANOTHER TENANT INVITES. The invitation names THEIR tenant.
-        String token = tokenFor(OTHER_TENANT, "admin@bank.test");
+        String token = tokenFor(OTHER_TENANT, "other.admin@bank.test");
 
         ResponseEntity<String> invited = post("/dashboard/v1/auth/invitations",
                 "{\"email\":\"new.admin@bank.test\",\"role\":\"TENANT_ADMIN\"}", token);

@@ -226,6 +226,32 @@ public class AuthExceptionHandler {
     }
 
     /**
+     * The address is already in use by another staff member.
+     *
+     * <p><strong>A 409, AND THE SAME ANSWER FROM EVERY ROUTE THAT CAN RAISE IT.</strong> The
+     * invitation can be issued from {@code /api/v1/auth/invitations} and from
+     * {@code /dashboard/v1/platform/tenants/{id}/staff/invitations}, and both must answer
+     * identically — a caller that handles one has to handle the other.
+     *
+     * <p><strong>THE RESPONSE SAYS NOTHING ABOUT WHO HOLDS THE ADDRESS.</strong> See the
+     * exception's own javadoc: naming the owning bank and role would turn this endpoint
+     * into a way of discovering the staff of every bank in the platform.
+     */
+    @ExceptionHandler(AuthExceptions.DuplicateEmail.class)
+    public ResponseEntity<ApiResponse<Void>> handleDuplicateEmail(
+            AuthExceptions.DuplicateEmail exception, HttpServletRequest request) {
+
+        // The refusal is logged — the operator needs to know which address was refused —
+        // but the address is NOT written to the log, because the log does not need it: the
+        // request that was refused carried it, and the operator has the request.
+        log.info("Refused a staff invitation on {} {}: the address is already in use",
+                request.getMethod(), request.getRequestURI());
+
+        return error(HttpStatus.CONFLICT, "auth.duplicate_email",
+                AuthExceptions.DuplicateEmail.MESSAGE, exception.getDetails());
+    }
+
+    /**
      * Builds the error response in the platform's one envelope.
      *
      * <p>Uses {@link CorrelationIdHolder} directly rather than the gateway's private helper,

@@ -3,6 +3,8 @@ package com.ekyc.api.client;
 import com.ekyc.api.auth.AuthService;
 import com.ekyc.api.auth.AuthTenantScope;
 import com.ekyc.api.auth.InvitationService;
+import com.ekyc.api.auth.StaffEmail;
+import com.ekyc.api.auth.StaffEmailUniquenessService;
 import com.ekyc.api.auth.model.UserRole;
 import com.ekyc.api.client.model.Client;
 import com.ekyc.contracts.envelope.Environment;
@@ -205,13 +207,23 @@ public class PlatformClientService {
             JdbcTemplate authJdbcTemplate,
             AuthTenantScope authTenantScope,
             AuthService authService,
-            InvitationService invitationService) {
+            InvitationService invitationService,
+            StaffEmailUniquenessService emailUniqueness) {
         this.clientJdbcTemplate = clientJdbcTemplate;
         this.authJdbcTemplate = authJdbcTemplate;
         this.authTenantScope = authTenantScope;
         this.authService = authService;
         this.invitationService = invitationService;
+        this.emailUniqueness = emailUniqueness;
     }
+
+    /**
+     * Whether a staff address is still free, ANYWHERE in the platform.
+     *
+     * <p>See {@link StaffEmailUniquenessService} for the rule and for why the answer must
+     * not name the bank that holds the address.
+     */
+    private final StaffEmailUniquenessService emailUniqueness;
 
     // -------------------------------------------------------------------------
     //  The platform tier
@@ -267,6 +279,27 @@ public class PlatformClientService {
             UUID invitedBy) {
 
         UUID clientId = UUID.randomUUID();
+
+        // THE ADMINISTRATOR'S ADDRESS IS CHECKED BEFORE THE BANK IS CREATED.
+        //
+        // The order matters, and it is the whole point of this check being here rather
+        // than only inside the invitation.
+        //
+        // The tenant is created by `client.create_client(...)` on the CLIENT pool, and the
+        // invitation is written by `InvitationService.invite` on the AUTH pool. TWO POOLS,
+        // TWO TRANSACTIONS — the `@Transactional` on this method binds to the CLIENT pool's
+        // transaction manager, and the invitation's own scope opens a transaction on the
+        // AUTH pool. So the two writes CANNOT be one atomic unit, and a `@Transactional`
+        // here would not make them so.
+        //
+        // That leaves the ordering as the guarantee. The address is checked FIRST, so a
+        // duplicate address is refused BEFORE anything exists: no bank, no invitation, no
+        // partial tenant left behind for the platform administrator to clean up.
+        //
+        // The invitation's own check remains, because between this one and the
+        // invitation the address could be claimed — and that race is exactly what the
+        // unique index exists to stop.
+        emailUniqueness.requireFree(StaffEmail.forStorage(adminEmail));
 
         clientJdbcTemplate.queryForObject(CREATE_SQL, String.class,
                 clientId, name, environment.name(), contactEmail);

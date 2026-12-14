@@ -76,6 +76,9 @@ class InvitationServiceTest {
     @Mock
     private BranchAvailability branchAvailability;
 
+    @Mock
+    private StaffEmailUniquenessService emailUniqueness;
+
     private PasswordService passwordService;
 
     private InvitationService service;
@@ -88,7 +91,7 @@ class InvitationServiceTest {
         passwordService = new PasswordService(properties);
 
         service = new InvitationService(authJdbcTemplate, passwordService, properties,
-                scope(), branchAvailability);
+                scope(), branchAvailability, emailUniqueness);
     }
 
     /**
