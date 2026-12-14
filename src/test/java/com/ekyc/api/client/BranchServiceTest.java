@@ -59,6 +59,14 @@ class BranchServiceTest {
     private BranchRepository repository;
 
     /**
+     * The reference data — the districts and the thanas.
+     *
+     * <p>Mocked, because this test is about the service's rules and not about the
+     * reference data. The reference data's own rules are proved against the database.
+     */
+    private LocationRepository locationRepository;
+
+    /**
      * The staff assignments — a SEPARATE repository, on the AUTH pool.
      *
      * <p>It is separate because the rows are in the {@code auth} schema, and the
@@ -74,12 +82,13 @@ class BranchServiceTest {
     @BeforeEach
     void setUp() {
         repository = mock(BranchRepository.class);
+        locationRepository = mock(LocationRepository.class);
         staffBranchRepository = mock(StaffBranchRepository.class);
         auditService = mock(ClientAuditService.class);
 
         ClientTenantScope tenantScope = mock(ClientTenantScope.class);
 
-        service = new BranchService(repository, staffBranchRepository,
+        service = new BranchService(repository, locationRepository, staffBranchRepository,
                 mock(AuthTenantScope.class), tenantScope, auditService,
                 mock(PlatformClientService.class));
     }
@@ -95,8 +104,26 @@ class BranchServiceTest {
         AuthTenantScope authScope = mock(AuthTenantScope.class);
         when(authScope.inScope(any(), any())).thenAnswer(invocation ->
                 ((java.util.function.Supplier<?>) invocation.getArgument(1)).get());
-        service = new BranchService(repository, staffBranchRepository, authScope,
-                tenantScope, auditService, mock(PlatformClientService.class));
+        service = new BranchService(repository, locationRepository, staffBranchRepository,
+                authScope, tenantScope, auditService, mock(PlatformClientService.class));
+    }
+
+    /**
+     * Makes the reference data answer as Bangladesh's does — a district exists, and a
+     * thana belongs to the district that was named.
+     *
+     * <p><strong>THE REFERENCE DATA IS STUBBED RATHER THAN READ.</strong> The unit test
+     * has no database, so the reference data's own facts are asserted against the real
+     * tables in the integration suite. What is asserted here is the service's USE of the
+     * reference data: that a thana is checked against the district it belongs to.
+     *
+     * @param district the district the thanas belong to
+     */
+    private void theReferenceDataHas(String district) {
+        when(locationRepository.districtExists(any())).thenReturn(true);
+        when(locationRepository.districtOfThana(any())).thenReturn(district);
+        when(locationRepository.nameOfDistrict(any())).thenReturn("ঢাকা");
+        when(locationRepository.nameOfThana(any())).thenReturn("ধানমন্ডি");
     }
 
     /**
@@ -104,7 +131,8 @@ class BranchServiceTest {
      */
     private Branch branch(String code, String status) {
         Instant now = Instant.now();
-        return new Branch(code, "ঢাকা বিভাগীয় শাখা", "Dhaka Division", "ঢাকা", status, now, now);
+        return new Branch(code, "ঢাকা বিভাগীয় শাখা", "Dhaka Division", "ঢাকা", "D01",
+                "ধানমন্ডি", "D01-0007", null, status, now, now);
     }
 
     @Test
@@ -114,13 +142,13 @@ class BranchServiceTest {
 
         when(repository.findState(CLIENT_ID, "BRANCH-001")).thenReturn(Optional.of(
                 new BranchRepository.BranchState("INACTIVE", "ঢাকা বিভাগীয় শাখা",
-                        "Dhaka Division", "ঢাকা")));
+                        "Dhaka Division", "ঢাকা", "D01", "D01-0007", "ধানমন্ডি", null)));
         when(repository.save(eq(CLIENT_ID), any())).thenReturn(branch("BRANCH-001", "INACTIVE"));
         when(repository.findByCode(CLIENT_ID, "BRANCH-001"))
                 .thenReturn(Optional.of(branch("BRANCH-001", "INACTIVE")));
 
         // The request renames the branch and says NOTHING about its status.
-        Branch saved = service.save(CLIENT_ID, "BRANCH-001", "নতুন নাম", null, null, null, ACTOR);
+        Branch saved = service.save(CLIENT_ID, "BRANCH-001", "নতুন নাম", null, null, null, null, null, ACTOR);
 
         // The branch is still closed. A rename is not a re-opening.
         assertThat(saved.status()).isEqualTo(Branch.STATUS_INACTIVE);
@@ -140,7 +168,7 @@ class BranchServiceTest {
         when(repository.findByCode(CLIENT_ID, "BRANCH-009"))
                 .thenReturn(Optional.of(branch("BRANCH-009", "ACTIVE")));
 
-        Branch saved = service.save(CLIENT_ID, "BRANCH-009", "নতুন শাখা", null, null, null, ACTOR);
+        Branch saved = service.save(CLIENT_ID, "BRANCH-009", "নতুন শাখা", null, null, null, null, null, ACTOR);
 
         assertThat(saved.status()).isEqualTo(Branch.STATUS_ACTIVE);
     }
@@ -152,7 +180,7 @@ class BranchServiceTest {
 
         when(repository.findState(CLIENT_ID, "BRANCH-001")).thenReturn(Optional.of(
                 new BranchRepository.BranchState("ACTIVE", "ঢাকা বিভাগীয় শাখা",
-                        "Dhaka Division", "ঢাকা")));
+                        "Dhaka Division", "ঢাকা", "D01", "D01-0007", "ধানমন্ডি", null)));
         when(staffBranchRepository.countAssignedStaff(CLIENT_ID, "BRANCH-001")).thenReturn(2);
 
         assertThatThrownBy(() -> service.close(CLIENT_ID, "BRANCH-001", ACTOR))
@@ -172,7 +200,7 @@ class BranchServiceTest {
 
         when(repository.findState(CLIENT_ID, "BRANCH-001")).thenReturn(Optional.of(
                 new BranchRepository.BranchState("ACTIVE", "ঢাকা বিভাগীয় শাখা",
-                        "Dhaka Division", "ঢাকা")));
+                        "Dhaka Division", "ঢাকা", "D01", "D01-0007", "ধানমন্ডি", null)));
         when(staffBranchRepository.countAssignedStaff(CLIENT_ID, "BRANCH-001")).thenReturn(0);
         when(repository.findByCode(CLIENT_ID, "BRANCH-001"))
                 .thenReturn(Optional.of(branch("BRANCH-001", "INACTIVE")));
@@ -195,7 +223,7 @@ class BranchServiceTest {
 
         when(repository.findState(CLIENT_ID, "BRANCH-001")).thenReturn(Optional.of(
                 new BranchRepository.BranchState("ACTIVE", "ঢাকা বিভাগীয় শাখা",
-                        "Dhaka Division", "ঢাকা")));
+                        "Dhaka Division", "ঢাকা", "D01", "D01-0007", "ধানমন্ডি", null)));
         when(staffBranchRepository.countAssignedStaff(CLIENT_ID, "BRANCH-001")).thenReturn(0);
         when(repository.findByCode(CLIENT_ID, "BRANCH-001"))
                 .thenReturn(Optional.of(branch("BRANCH-001", "INACTIVE")));
@@ -222,7 +250,7 @@ class BranchServiceTest {
         when(repository.findByCode(CLIENT_ID, "BRANCH-009"))
                 .thenReturn(Optional.of(branch("BRANCH-009", "ACTIVE")));
 
-        service.save(CLIENT_ID, "BRANCH-009", "নতুন শাখা", null, null, null, ACTOR);
+        service.save(CLIENT_ID, "BRANCH-009", "নতুন শাখা", null, null, null, null, null, ACTOR);
 
         // "There was no branch" is written as NULL. An empty string would say "there was a
         // branch with nothing in it", which is a different fact.
@@ -236,7 +264,7 @@ class BranchServiceTest {
     void aBlankCodeIsRefused() {
         scopeRunsInline();
 
-        assertThatThrownBy(() -> service.save(CLIENT_ID, "   ", "নাম", null, null, null, ACTOR))
+        assertThatThrownBy(() -> service.save(CLIENT_ID, "   ", "নাম", null, null, null, null, null, ACTOR))
                 .isInstanceOf(ClientExceptions.Unprocessable.class)
                 .satisfies(thrown -> assertThat(
                         ((ClientExceptions.Unprocessable) thrown).getCode())
@@ -251,7 +279,7 @@ class BranchServiceTest {
         scopeRunsInline();
 
         assertThatThrownBy(() -> service.save(CLIENT_ID, "BRANCH-009", "  ", null, null,
-                null, ACTOR))
+                null, null, null, ACTOR))
                 .isInstanceOf(ClientExceptions.Unprocessable.class)
                 .satisfies(thrown -> assertThat(
                         ((ClientExceptions.Unprocessable) thrown).getCode())
@@ -266,7 +294,7 @@ class BranchServiceTest {
         scopeRunsInline();
 
         assertThatThrownBy(() -> service.save(CLIENT_ID, "BRANCH-009", "নাম", null, null,
-                "CLOSED", ACTOR))
+                null, null, "CLOSED", ACTOR))
                 .isInstanceOf(ClientExceptions.Unprocessable.class);
 
         verify(repository, never()).save(any(), any());
@@ -292,7 +320,7 @@ class BranchServiceTest {
 
         when(repository.findState(CLIENT_ID, "BRANCH-001")).thenReturn(Optional.of(
                 new BranchRepository.BranchState("INACTIVE", "ঢাকা বিভাগীয় শাখা",
-                        "Dhaka Division", "ঢাকা")));
+                        "Dhaka Division", "ঢাকা", "D01", "D01-0007", "ধানমন্ডি", null)));
         when(repository.findByCode(CLIENT_ID, "BRANCH-001"))
                 .thenReturn(Optional.of(branch("BRANCH-001", "ACTIVE")));
 
@@ -396,7 +424,7 @@ class BranchServiceTest {
         when(repository.findByCode(CLIENT_ID, "BRANCH-001"))
                 .thenReturn(Optional.of(branch("BRANCH-001", "ACTIVE")));
 
-        service.save(CLIENT_ID, "  BRANCH-001  ", "নাম", null, null, null, ACTOR);
+        service.save(CLIENT_ID, "  BRANCH-001  ", "নাম", null, null, null, null, null, ACTOR);
 
         verify(repository).findState(CLIENT_ID, "BRANCH-001");
     }
@@ -408,7 +436,7 @@ class BranchServiceTest {
 
         String tooLong = "B".repeat(65);
 
-        assertThatThrownBy(() -> service.save(CLIENT_ID, tooLong, "নাম", null, null, null, ACTOR))
+        assertThatThrownBy(() -> service.save(CLIENT_ID, tooLong, "নাম", null, null, null, null, null, ACTOR))
                 .isInstanceOf(ClientExceptions.Unprocessable.class);
 
         verify(repository, never()).save(any(), any());
@@ -449,7 +477,7 @@ class BranchServiceTest {
 
         when(repository.findState(CLIENT_ID, "BRANCH-001")).thenReturn(Optional.of(
                 new BranchRepository.BranchState("ACTIVE", "ঢাকা বিভাগীয় শাখা",
-                        "Dhaka Division", "ঢাকা")));
+                        "Dhaka Division", "ঢাকা", "D01", "D01-0007", "ধানমন্ডি", null)));
         when(staffBranchRepository.countAssignedStaff(CLIENT_ID, "BRANCH-001")).thenReturn(1);
         when(repository.findByCode(CLIENT_ID, "BRANCH-001"))
                 .thenReturn(Optional.of(branch("BRANCH-001", "INACTIVE")));
@@ -460,6 +488,161 @@ class BranchServiceTest {
         // The count came from the AUTH repository. It did NOT come from the branch
         // repository — which cannot read the auth schema at all.
         verify(staffBranchRepository).countAssignedStaff(CLIENT_ID, "BRANCH-001");
+    }
+
+    // -------------------------------------------------------------------------
+    //  The location rules
+    //
+    //  These are the rules the ADMIN CONSOLE depends on: a thana must belong to the
+    //  district that was chosen with it, and two branches of one bank may not carry one
+    //  name in one thana.
+    // -------------------------------------------------------------------------
+
+    @Test
+    @DisplayName("BREAK: a THANa that is NOT in the chosen district is REFUSED")
+    void aThanaThatIsNotInTheChosenDistrictIsRefused() {
+        scopeRunsInline();
+        theReferenceDataHas("D17");
+
+        assertThatThrownBy(() -> service.save(CLIENT_ID, "BRANCH-NEW", "নতুন শাখা", null,
+                "D01", "D01-0005", null, null, ACTOR))
+                .isInstanceOf(ClientExceptions.Unprocessable.class)
+                .hasMessageContaining("thana");
+
+        verify(repository, never()).save(any(), any());
+    }
+
+    @Test
+    @DisplayName("BREAK: a THANa with NO district is REFUSED")
+    void aThanaWithNoDistrictIsRefused() {
+        scopeRunsInline();
+        theReferenceDataHas("D01");
+
+        assertThatThrownBy(() -> service.save(CLIENT_ID, "BRANCH-NEW", "নতুন শাখা", null,
+                null, "D01-0005", null, null, ACTOR))
+                .isInstanceOf(ClientExceptions.Unprocessable.class);
+
+        verify(repository, never()).save(any(), any());
+    }
+
+    @Test
+    @DisplayName("BREAK: a DISTRICT that is not one of the country's is REFUSED")
+    void anUnknownDistrictIsRefused() {
+        scopeRunsInline();
+        when(locationRepository.districtExists("D99")).thenReturn(false);
+
+        assertThatThrownBy(() -> service.save(CLIENT_ID, "BRANCH-NEW", "নতুন শাখা", null,
+                "D99", null, null, null, ACTOR))
+                .isInstanceOf(ClientExceptions.Unprocessable.class);
+
+        verify(repository, never()).save(any(), any());
+    }
+
+    @Test
+    @DisplayName("BREAK: the SAME name in the SAME thana is REFUSED")
+    void theSameNameInTheSameThanaIsRefused() {
+        scopeRunsInline();
+        theReferenceDataHas("D01");
+        when(repository.nameTakenInThana(CLIENT_ID, "D01-0005", "পরীক্ষা শাখা", "BRANCH-NEW"))
+                .thenReturn(true);
+
+        assertThatThrownBy(() -> service.save(CLIENT_ID, "BRANCH-NEW", "পরীক্ষা শাখা", null,
+                "D01", "D01-0005", null, null, ACTOR))
+                .isInstanceOf(ClientExceptions.Unprocessable.class);
+
+        verify(repository, never()).save(any(), any());
+    }
+
+    @Test
+    @DisplayName("BREAK: the SAME name in ANOTHER thana is ALLOWED")
+    void theSameNameInAnotherThanaIsAllowed() {
+        scopeRunsInline();
+        theReferenceDataHas("D01");
+        when(repository.nameTakenInThana(CLIENT_ID, "D01-0576", "পরীক্ষা শাখা", "BRANCH-NEW"))
+                .thenReturn(false);
+        when(repository.save(any(), any())).thenAnswer(invocation -> {
+            Branch written = invocation.getArgument(1);
+            return new Branch(written.code(), written.name(), written.nameEn(),
+                    written.district(), written.districtCode(), written.thana(),
+                    written.thanaCode(), written.address(), written.status(),
+                    written.createdAt(), written.updatedAt());
+        });
+
+        Branch saved = service.save(CLIENT_ID, "BRANCH-NEW", "পরীক্ষা শাখা", null,
+                "D01", "D01-0576", null, null, ACTOR);
+
+        assertThat(saved.thanaCode()).isEqualTo("D01-0576");
+    }
+
+    @Test
+    @DisplayName("BREAK: a LEGACY branch — one with no thana — is NOT name-checked")
+    void aLegacyBranchIsNotNameChecked() {
+        scopeRunsInline();
+        theReferenceDataHas("D01");
+        when(repository.save(any(), any())).thenAnswer(invocation -> {
+            Branch written = invocation.getArgument(1);
+            return new Branch(written.code(), written.name(), written.nameEn(),
+                    written.district(), written.districtCode(), written.thana(),
+                    written.thanaCode(), written.address(), written.status(),
+                    written.createdAt(), written.updatedAt());
+        });
+
+        service.save(CLIENT_ID, "BRANCH-001", "ঢাকা বিভাগীয় শাখা", null,
+                null, null, null, null, ACTOR);
+
+        verify(repository, never()).nameTakenInThana(any(), any(), any(), any());
+    }
+
+    @Test
+    @DisplayName("BREAK: a CLOSED branch is NOT a branch the bank takes applications at")
+    void aClosedBranchIsNotAnOpenBranch() {
+        scopeRunsInline();
+
+        when(repository.findByCode(CLIENT_ID, "BRANCH-001")).thenReturn(Optional.of(
+                branch("BRANCH-001", "INACTIVE")));
+
+        assertThat(service.isActiveBranch(CLIENT_ID, "BRANCH-001")).isFalse();
+        assertThat(service.isBranchInLocation(
+                CLIENT_ID, "BRANCH-001", "D01", "D01-0007")).isFalse();
+    }
+
+    @Test
+    @DisplayName("BREAK: a branch of ANOTHER tenant is NOT in this tenant's location")
+    void aBranchOfAnotherTenantIsNotInThisTenantsLocation() {
+        scopeRunsInline();
+
+        when(repository.findByCode(CLIENT_ID, "BRANCH-001")).thenReturn(Optional.empty());
+
+        assertThat(service.isBranchInLocation(
+                CLIENT_ID, "BRANCH-001", "D01", "D01-0007")).isFalse();
+    }
+
+    @Test
+    @DisplayName("BREAK: a branch whose district and thana DISAGREE with the choice is REFUSED")
+    void aBranchWhosePlaceDisagreesIsRefused() {
+        scopeRunsInline();
+
+        when(repository.findByCode(CLIENT_ID, "BRANCH-001"))
+                .thenReturn(Optional.of(branch("BRANCH-001", "ACTIVE")));
+
+        // The branch is in D01/D01-0007; the customer said D01/D01-0005.
+        assertThat(service.isBranchInLocation(
+                CLIENT_ID, "BRANCH-001", "D01", "D01-0005")).isFalse();
+        assertThat(service.isBranchInLocation(
+                CLIENT_ID, "BRANCH-001", "D01", "D01-0007")).isTrue();
+    }
+
+    @Test
+    @DisplayName("BREAK: a customer who named NO place does NOT match any branch")
+    void aCustomerWhoNamedNoPlaceMatchesNothing() {
+        scopeRunsInline();
+
+        when(repository.findByCode(CLIENT_ID, "BRANCH-001"))
+                .thenReturn(Optional.of(branch("BRANCH-001", "ACTIVE")));
+
+        assertThat(service.isBranchInLocation(CLIENT_ID, "BRANCH-001", null, null)).isFalse();
+        assertThat(service.isBranchInLocation(CLIENT_ID, "BRANCH-001", "D01", null)).isFalse();
+        assertThat(service.isBranchInLocation(CLIENT_ID, "BRANCH-001", null, "D01-0007")).isFalse();
     }
 
     /**

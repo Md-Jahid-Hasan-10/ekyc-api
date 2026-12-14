@@ -82,13 +82,16 @@ class PlatformClientServiceTest {
     @Mock
     private StaffEmailUniquenessService emailUniqueness;
 
+    @Mock
+    private DefaultJourneySeeder defaultJourneySeeder;
+
     private PlatformClientService service;
 
     @BeforeEach
     void setUp() {
         service = new PlatformClientService(clientJdbcTemplate, authJdbcTemplate,
                 mock(AuthTenantScope.class), mock(AuthService.class), invitationService,
-                emailUniqueness);
+                emailUniqueness, defaultJourneySeeder);
     }
 
     /**
@@ -287,7 +290,8 @@ class PlatformClientServiceTest {
                 ((java.util.function.Supplier<?>) invocation.getArgument(1)).get());
 
         service = new PlatformClientService(clientJdbcTemplate, authJdbcTemplate,
-                scope, mock(AuthService.class), invitationService, emailUniqueness);
+                scope, mock(AuthService.class), invitationService, emailUniqueness,
+                defaultJourneySeeder);
 
         // THE ROWS THE QUERY WOULD RETURN. A maker on a branch, and an administrator on
         // none — the second row is the LEFT JOIN's whole reason.
@@ -330,7 +334,8 @@ class PlatformClientServiceTest {
                 ((java.util.function.Supplier<?>) invocation.getArgument(1)).get());
 
         service = new PlatformClientService(clientJdbcTemplate, authJdbcTemplate,
-                scope, mock(AuthService.class), invitationService, emailUniqueness);
+                scope, mock(AuthService.class), invitationService, emailUniqueness,
+                defaultJourneySeeder);
 
         givenStaffRows(new StaffRow(MAKER_ID, "maker@example.com", "MAKER", BRANCH));
 
@@ -353,7 +358,8 @@ class PlatformClientServiceTest {
                 ((java.util.function.Supplier<?>) invocation.getArgument(1)).get());
 
         service = new PlatformClientService(clientJdbcTemplate, authJdbcTemplate,
-                scope, mock(AuthService.class), invitationService, emailUniqueness);
+                scope, mock(AuthService.class), invitationService, emailUniqueness,
+                defaultJourneySeeder);
 
         // ONE USER, ONE ROLE, ONE BRANCH — ONE ROW. If the join fanned out, the grouping
         // would see the user twice and list them as two people.

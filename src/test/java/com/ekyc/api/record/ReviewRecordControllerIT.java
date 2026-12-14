@@ -499,12 +499,19 @@ class ReviewRecordControllerIT {
         // client does not declare is a field the client silently ignores; a field the
         // client declares that the API does not return is a field the client reads as
         // `undefined`. Both are failures, and this assertion catches both.
+        //
+        // AND THE THREE BRANCH-PLACE FIELDS ARE PART OF IT NOW. `branchName`,
+        // `branchDistrict` and `branchThana` are what the reviewer reads to know WHERE
+        // the customer filed, so the client declares them, and the API resolves the name
+        // on the client pool and hands it over. A list that still carried only
+        // `branchCode` would be a list the client has already grown past.
         assertThat(fields)
                 .as("the staff route serves the same record the bank route serves — the "
                         + "client's ReviewRecord interface declares exactly these")
                 .containsExactly("recordId", "sessionId", "applicationId", "customerReference",
                         "status", "verdict", "decisionSource", "riskGrade", "riskScore",
-                        "branchCode", "completedSteps", "failedAtStep", "phoneMasked",
+                        "branchCode", "branchName", "branchDistrict", "branchThana",
+                        "completedSteps", "failedAtStep", "phoneMasked",
                         "customerEmailMasked", "questionnaireAnswers", "nidResult",
                         "customerInformation", "accountType", "accountInformation",
                         "nomineeInformation", "serviceEnrollment", "faceResult",

@@ -160,7 +160,7 @@ class AuditReadProjectionScenariosIT {
         // is why the trail is read by the role that owns it. So the record repository and
         // the record scope are not needed, and the merged-records half of the module is
         // not exercised by this file at all.
-        recordService = new RecordService(null, null, workflowRepository, workflowScope);
+        recordService = new RecordService(null, null, workflowRepository, workflowScope, null);
 
         ownerTemplate = new JdbcTemplate(poolFor(POSTGRES.getUsername(),
                 POSTGRES.getPassword()));

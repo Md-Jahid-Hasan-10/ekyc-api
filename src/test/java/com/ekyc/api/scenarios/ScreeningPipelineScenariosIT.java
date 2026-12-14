@@ -221,7 +221,7 @@ class ScreeningPipelineScenariosIT {
                 new RecordTenantScope(recordTemplate, gatewayProperties());
 
         recordService = new RecordService(recordRepository, recordScope,
-                repository, tenantScope);
+                repository, tenantScope, null);
 
         // THE WRITES GO THROUGH THE OWNER — they are FIXTURES, not the code under test.
         ownerTemplate = new JdbcTemplate(poolFor(POSTGRES.getUsername(),

@@ -60,13 +60,16 @@ class BranchControllerTest {
 
     private BranchService branchService;
 
+    private LocationRepository locationRepository;
+
     private BranchController controller;
 
     @BeforeEach
     void setUp() {
         branchService = mock(BranchService.class);
         authService = mock(AuthService.class);
-        controller = new BranchController(branchService, authService);
+        locationRepository = mock(LocationRepository.class);
+        controller = new BranchController(branchService, locationRepository, authService);
     }
 
     @AfterEach
@@ -109,6 +112,7 @@ class BranchControllerTest {
     private Branch branch() {
         Instant now = Instant.now();
         return new Branch("BRANCH-001", "ঢাকা বিভাগীয় শাখা", "Dhaka Division", "ঢাকা",
+                "D01", "D01-0007", "ধানমন্ডি", null,
                 Branch.STATUS_ACTIVE, now, now);
     }
 
@@ -132,12 +136,12 @@ class BranchControllerTest {
         authenticateAs(TENANT, ACTOR);
         when(authService.rolesOf(TENANT, ACTOR)).thenReturn(List.of("TENANT_ADMIN"));
         when(branchService.save(eq(TENANT), eq("BRANCH-001"), any(), any(), any(), any(),
-                eq(ACTOR))).thenReturn(branch());
+                any(), any(), eq(ACTOR))).thenReturn(branch());
 
         ResponseEntity<ApiResponse<Branch>> response = controller.saveBranch(
                 "BRANCH-001",
                 new BranchController.SaveBranchRequest("ঢাকা বিভাগীয় শাখা",
-                        "Dhaka Division", "ঢাকা", null));
+                        "Dhaka Division", "D01", "D01-0007", null, null));
 
         assertThat(response.getStatusCode()).isEqualTo(HttpStatus.OK);
     }
@@ -175,10 +179,12 @@ class BranchControllerTest {
 
         assertThatThrownBy(() -> controller.saveBranch(
                 "BRANCH-001",
-                new BranchController.SaveBranchRequest("নাম", null, null, null)))
+                new BranchController.SaveBranchRequest("নাম", null, "D01", "D01-0007",
+                        null, null)))
                 .isInstanceOf(AccessDeniedException.class);
 
-        verify(branchService, never()).save(any(), any(), any(), any(), any(), any(), any());
+        verify(branchService, never()).save(any(), any(), any(), any(), any(), any(), any(),
+                any(), any());
     }
 
     @Test

@@ -413,7 +413,7 @@ class SessionContractIT {
     }
 
     @Test
-    @DisplayName("the result payload is NOT on the wire — only the fields read from it")
+    @DisplayName("the attempt's OWN payload is not on the wire as a field of its own")
     void theResultPayloadIsNotOnTheWire() throws Exception {
         UUID tenant = seedTenant();
         UUID sessionId = createSession(tenant, "CUST-NOPAYLOADWIRE");
@@ -425,10 +425,84 @@ class SessionContractIT {
 
         Map<String, Object> body = serialise(attempt);
 
-        // The raw payload is the step handler's business, not the customer's. It is
-        // carried inside the engine and never serialised.
+        // The raw payload of the ATTEMPT is the step handler's business, not the
+        // customer's. It is carried inside the engine and never serialised.
         assertThat(body).doesNotContainKey("resultJson");
-        assertThat(body.toString()).doesNotContain("do-not-ship");
+    }
+
+    /**
+     * THE SAVED ANSWERS ARE ON THE WIRE, AND THAT IS DELIBERATE.
+     *
+     * <p><strong>THE RESPONSE CARRIES THE SAVED DATA SO ONE ROUND TRIP CAN SEED EVERY
+     * FORM.</strong> A customer who comes back to a journey is shown the steps they have
+     * already answered, filled in with what they answered — the branch they chose, the
+     * account type they picked. That answer is the customer's OWN input, so it is the
+     * customer's own business, and it is on the wire by design. The client reads it in
+     * {@code useContinueJourney} and puts it in the flow store, and the form is
+     * prefilled from there.
+     *
+     * <p><strong>AND THIS IS WHY THE ATTEMPT'S OWN PAYLOAD IS NOT A LEAK.</strong> The
+     * payload written to {@code session.step_results} is the customer's answer to that
+     * step, not a provider's raw response — the engine stores the payload the step
+     * handler was given, and that payload is the answer. So the answer that comes back
+     * through {@code savedData} is the same answer the customer gave.
+     *
+     * <p><strong>WHAT THE STEP'S OWN PAYLOAD MUST NEVER CARRY IS A CREDENTIAL.</strong>
+     * The phone step is the one whose payload is most likely to be one, so the platform
+     * stores a HASH of the code and a masked number — never the code. This test proves
+     * that shape, because it is the step whose saved answer the customer must not be
+     * able to read a code out of.
+     *
+     * <p><strong>AND THE SCOPE IS THE POINT OF THE FIX.</strong> This map used to come
+     * back EMPTY — the read happened on a connection with no tenant set, and
+     * {@code session.step_results} carries FORCE ROW LEVEL SECURITY, so the read
+     * returned nothing and the customer's form forgot everything. The read now opens its
+     * own scope, so the answers come back. That is the behaviour this test pins: not
+     * that the map is empty, but that it holds what the customer answered.
+     */
+    @Test
+    @DisplayName("the saved answers are on the wire, and the phone step's is a HASH and a MASK")
+    void theSavedAnswersAreOnTheWireAndThePhoneStepsIsAHashAndAMask() throws Exception {
+        UUID tenant = seedTenant();
+        UUID sessionId = createSession(tenant, "CUST-SAVEDDATAWIRE");
+
+        // THE PHONE STEP IS COMPLETED THE WAY THE PLATFORM COMPLETES IT — with a hash
+        // of the code and a masked number, because the code itself is a credential.
+        //
+        // AND THE MAP THAT COMES BACK IS READ OUT OF THE STORED RESULT, NOT OUT OF THE
+        // PAYLOAD THIS CALL WAS GIVEN. That is the whole point of the read being in its
+        // own scope: the answer is READ BACK from the row the attempt wrote, so what
+        // comes back is what the platform KEPT.
+        Map<String, Object> body = serialise(stepEngine.attempt(tenant, sessionId,
+                StepType.PHONE_OTP,
+                new StepEngine.StepOutcome(StepStatus.SUCCESS,
+                        "{\"hash\":\"577e95ce\",\"masked\":\"***1236\","
+                                + "\"channel\":\"PHONE\",\"phoneBound\":true}",
+                        "PLATFORM", "platform-1", null, null)));
+
+        assertThat(body).containsKey("savedData");
+
+        @SuppressWarnings("unchecked")
+        Map<String, Object> savedData = (Map<String, Object>) body.get("savedData");
+
+        assertThat(savedData)
+                .as("the customer's own answers are on the wire — the screen is seeded "
+                        + "from them")
+                .containsKey("PHONE_OTP");
+
+        @SuppressWarnings("unchecked")
+        Map<String, Object> phoneStep = (Map<String, Object>) savedData.get("PHONE_OTP");
+
+        assertThat(phoneStep)
+                .as("what comes back for the phone step is the hash and the mask the "
+                        + "platform stored")
+                .containsEntry("masked", "***1236")
+                .containsEntry("hash", "577e95ce");
+
+        assertThat(phoneStep.toString())
+                .as("the code itself is a credential and is never stored, so it cannot be "
+                        + "returned")
+                .doesNotContain("111111");
     }
 
     // -------------------------------------------------------------------------

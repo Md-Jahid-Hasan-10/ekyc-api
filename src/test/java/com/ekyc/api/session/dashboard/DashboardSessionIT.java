@@ -264,6 +264,34 @@ class DashboardSessionIT {
         }
     }
 
+    /**
+     * Takes a tenant's published journey AWAY.
+     *
+     * <p><strong>THIS IS HOW THE "NO JOURNEY" CONDITION IS REACHED NOW.</strong>
+     * Onboarding publishes the platform's default journey for a new tenant, so a tenant
+     * with nothing published cannot be produced by onboarding any more. The refusal is
+     * still live in the door — a tenant whose journey was withdrawn, or one created
+     * outside the onboarding flow, has no published version — so the test reaches it by
+     * removing the journey instead of by skipping the seed.
+     *
+     * <p><strong>THE MODULE ROWS GO FIRST.</strong> The module rows point at the version
+     * by id, so deleting the version first would leave them pointing at nothing.
+     */
+    private void deletePublishedConfig(Connection connection, UUID clientId) throws SQLException {
+        try (PreparedStatement statement = connection.prepareStatement("""
+                DELETE FROM client.module_config WHERE client_id = ?
+                """)) {
+            statement.setObject(1, clientId);
+            statement.executeUpdate();
+        }
+        try (PreparedStatement statement = connection.prepareStatement("""
+                DELETE FROM client.config_versions WHERE client_id = ?
+                """)) {
+            statement.setObject(1, clientId);
+            statement.executeUpdate();
+        }
+    }
+
     private void insertApiKey(Connection connection, UUID clientId, String plaintext)
             throws SQLException {
         try (PreparedStatement statement = connection.prepareStatement("""
@@ -451,6 +479,216 @@ class DashboardSessionIT {
 
         assertThat(response.getStatusCode()).isEqualTo(HttpStatus.UNPROCESSABLE_ENTITY);
         assertThat(errorCodeOf(response)).isEqualTo("session.invalid_customer_reference");
+    }
+
+    // -------------------------------------------------------------------------
+    //  The tenant that was just onboarded
+    // -------------------------------------------------------------------------
+
+    /**
+     * A TENANT WITH NO JOURNEY GETS A CLEAR REFUSAL, NOT A 500.
+     *
+     * <p><strong>THIS IS THE SCENARIO THE DEFECT WAS MEASURED IN.</strong> A bank is
+     * onboarded — the platform administrator creates it and invites its first
+     * administrator — and that administrator's FIRST action in the console is "Start
+     * session" → "Create link".
+     *
+     * <p><strong>AND A TENANT WITH NO PUBLISHED CONFIGURATION VERSION CANNOT START A
+     * SESSION AT ALL.</strong> The session pins the configuration it is verified under,
+     * so the door has nothing to pin and must refuse.
+     *
+     * <p><strong>BUT A NEWLY ONBOARDED BANK DOES NOT LAND HERE ANY MORE, AND THAT IS A
+     * DELIBERATE CHANGE, NOT A REGRESSION.</strong> Onboarding now publishes the
+     * platform's default journey for the tenant — see {@code DefaultJourneySeeder} — so
+     * the administrator's first click WORKS. That is the fix: the bank was onboarded and
+     * could do nothing with it, which is a gap in the ONBOARDING rather than in the
+     * tenant. So this test no longer proves the refusal by onboarding a bank; it proves
+     * it by taking the journey AWAY again, which is the only way to reach the condition
+     * at all.
+     *
+     * <p><strong>AND THE REFUSAL ITSELF MUST STILL BE PROVEN, BECAUSE THE DOOR STILL HAS
+     * IT.</strong> A tenant whose journey was withdrawn, or one created outside the
+     * onboarding flow, has no published version — and the answer must be a 422 that
+     * names the remedy, not a 500.
+     *
+     * <p><strong>BEFORE THE FIX, THAT CLICK ANSWERED 500.</strong> The console said "The
+     * link could not be created. An unexpected error occurred." — in front of somebody
+     * who had just been given a bank to run. After the fix it says 422 and names what
+     * to do.
+     */
+    @Test
+    @DisplayName("a tenant with no published journey gets a 422 that names what to do, not a 500")
+    void aTenantWithNoJourneyGetsAFourTwentyTwoNotAFiveHundred() throws Exception {
+        // THE TENANT IS CREATED THROUGH THE ONBOARDING FLOW — the platform
+        // administrator's own route, which is what actually happens when a bank joins.
+        JsonNode created = dataOf(post("/dashboard/v1/platform/tenants",
+                """
+                {"name":"Freshly Onboarded Bank",
+                 "environment":"SANDBOX",
+                 "contactEmail":"fresh@onboarded.test",
+                 "adminEmail":"fresh.admin@onboarded.test"}
+                """, platformToken()));
+
+        UUID newBank = UUID.fromString(created.get("tenant").get("id").asText());
+        String invitationToken = created.get("inviteToken").asText();
+
+        // THE INVITEE ACCEPTS, AND THAT IS WHAT MAKES THEM THE BANK'S ADMINISTRATOR.
+        ResponseEntity<String> accepted = post("/api/v1/auth/accept-invite",
+                "{\"invitationToken\":\"" + invitationToken + "\","
+                        + "\"password\":\"" + PASSWORD + "\"}", null);
+
+        assertThat(accepted.getStatusCode())
+                .as("the invitation must be accepted for this test to mean anything")
+                .isEqualTo(HttpStatus.OK);
+
+        String token = dataOf(accepted).get("accessToken").asText();
+
+        // ONBOARDING GAVE THE BANK THE PLATFORM'S DEFAULT JOURNEY, SO THE CLICK WORKS —
+        // and this is asserted in the test below. HERE THE JOURNEY IS TAKEN AWAY, so
+        // the door has nothing to pin and the refusal is reachable at all.
+        try (Connection connection = ownerConnection()) {
+            deletePublishedConfig(connection, newBank);
+        }
+
+        // AND NOW THE CLICK OF THE ADMINISTRATOR'S LIFE.
+        ResponseEntity<String> response = post("/dashboard/v1/kyc-sessions",
+                "{\"customerReference\":\"REF-ONBOARDED\"}", token);
+
+        assertThat(response.getStatusCode())
+                .as("a tenant with no journey has broken a RULE, and a rule is not a "
+                        + "platform fault")
+                .isEqualTo(HttpStatus.UNPROCESSABLE_ENTITY);
+
+        assertThat(errorCodeOf(response))
+                .isEqualTo("session.no_published_config_version");
+
+        assertThat(response.getBody())
+                .as("the message must name the remedy, because this administrator has never "
+                        + "seen the configuration editor and does not know that is what is "
+                        + "missing")
+                .contains("published configuration version")
+                .doesNotContain("An unexpected error occurred");
+    }
+
+    /**
+     * A NEWLY ONBOARDED BANK CAN START A SESSION IMMEDIATELY — NO CONFIGURATION FIRST.
+     *
+     * <p><strong>THIS IS THE FIX THAT LANDED AFTER THE DEFECT ABOVE WAS MEASURED.</strong>
+     * Onboarding publishes the platform's default journey, so the administrator's first
+     * click on "Create link" produces a link rather than a refusal. The bank was
+     * onboarded and could do nothing with it, which was a gap in the ONBOARDING.
+     *
+     * <p><strong>AND THE BANK STILL OWNS ITS JOURNEY.</strong> The default is written
+     * only for a tenant that has none, so this does not take the bank's own published
+     * configuration away.
+     */
+    @Test
+    @DisplayName("a bank onboarded just now can start a session WITHOUT configuring anything")
+    void aBankOnboardedJustNowCanStartASessionWithoutConfiguringAnything() throws Exception {
+        JsonNode created = dataOf(post("/dashboard/v1/platform/tenants",
+                """
+                {"name":"Onboarded And Ready Bank",
+                 "environment":"SANDBOX",
+                 "contactEmail":"ready@onboarded.test",
+                 "adminEmail":"ready.admin@onboarded.test"}
+                """, platformToken()));
+
+        UUID newBank = UUID.fromString(created.get("tenant").get("id").asText());
+        String invitationToken = created.get("inviteToken").asText();
+
+        ResponseEntity<String> accepted = post("/api/v1/auth/accept-invite",
+                "{\"invitationToken\":\"" + invitationToken + "\","
+                        + "\"password\":\"" + PASSWORD + "\"}", null);
+
+        String token = dataOf(accepted).get("accessToken").asText();
+
+        // NOTHING IS CONFIGURED BY HAND. The first click of the administrator's life.
+        ResponseEntity<String> response = post("/dashboard/v1/kyc-sessions",
+                "{\"customerReference\":\"REF-ONBOARDED-READY\"}", token);
+
+        assertThat(response.getStatusCode())
+                .as("the bank was onboarded and could do nothing with it — the first "
+                        + "click must work")
+                .isEqualTo(HttpStatus.CREATED);
+
+        assertThat(dataOf(response).get("handoffUrl").asText())
+                .as("the link is the customer's way in")
+                .contains("/flow/")
+                .contains("?code=");
+    }
+
+    /**
+     * A NEWLY ONBOARDED BANK GETS A LINK ONCE IT HAS PUBLISHED A CONFIGURATION.
+     *
+     * <p><strong>THE REFUSAL MUST NOT BE A DEAD END.</strong> The condition is about the
+     * bank not having published anything, so once it has, the same click must work — and
+     * with the same shape of answer as any other configured bank. A fix that made the
+     * unconfigured case a 422 and left the configured case broken would be a fix that
+     * traded one failure for another.
+     */
+    @Test
+    @DisplayName("a bank onboarded just now gets a link once it has published a journey")
+    void aBankOnboardedJustNowGetsALinkOnceItHasPublishedAJourney() throws Exception {
+        JsonNode created = dataOf(post("/dashboard/v1/platform/tenants",
+                """
+                {"name":"Onboarded Then Configured Bank",
+                 "environment":"SANDBOX",
+                 "contactEmail":"configured@onboarded.test",
+                 "adminEmail":"configured.admin@onboarded.test"}
+                """, platformToken()));
+
+        UUID newBank = UUID.fromString(created.get("tenant").get("id").asText());
+        String invitationToken = created.get("inviteToken").asText();
+
+        ResponseEntity<String> accepted = post("/api/v1/auth/accept-invite",
+                "{\"invitationToken\":\"" + invitationToken + "\","
+                        + "\"password\":\"" + PASSWORD + "\"}", null);
+
+        String token = dataOf(accepted).get("accessToken").asText();
+
+        // THE BANK CONFIGURES ITS JOURNEY. Publishing is what the platform's own console
+        // does, and it is the step the refusal told the administrator to take.
+        try (Connection connection = ownerConnection()) {
+            insertPublishedConfig(connection, newBank);
+        }
+
+        ResponseEntity<String> response = post("/dashboard/v1/kyc-sessions",
+                "{\"customerReference\":\"REF-ONBOARDED-OK\"}", token);
+
+        assertThat(response.getStatusCode())
+                .as("the same click, after the remedy, must work")
+                .isEqualTo(HttpStatus.CREATED);
+
+        JsonNode data = dataOf(response);
+
+        assertThat(data.get("handoffUrl").asText())
+                .as("the link is the customer's way in")
+                .contains("/flow/")
+                .contains("?code=");
+
+        assertThat(sessionOwner(newBank, data.get("sessionId").asText()))
+                .as("the session belongs to the bank that started it")
+                .isTrue();
+    }
+
+    /**
+     * The platform administrator's own token.
+     *
+     * <p><strong>THE ONBOARDING ROUTE IS A PLATFORM ROUTE.</strong> It is the one route
+     * that creates a bank, so it is the platform administrator's — and it is the way a
+     * bank actually joins.
+     */
+    private String platformToken() throws Exception {
+        ResponseEntity<String> response = post("/api/v1/auth/login",
+                "{\"clientId\":\"" + PLATFORM + "\","
+                        + "\"email\":\"" + PLATFORM_ADMIN + "\","
+                        + "\"password\":\"" + PASSWORD + "\"}", null);
+
+        assertThat(response.getStatusCode())
+                .as("the platform administrator must be able to onboard a bank")
+                .isEqualTo(HttpStatus.OK);
+
+        return dataOf(response).get("accessToken").asText();
     }
 
     // -------------------------------------------------------------------------
