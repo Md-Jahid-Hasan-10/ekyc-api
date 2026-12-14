@@ -78,6 +78,8 @@ public record KycApplication(
         java.math.BigDecimal riskScore,
         RiskGrade riskGrade,
         String branchCode,
+        String branchDistrict,
+        String branchThana,
         List<String> completedSteps,
         String failedAtStep,
         String questionnaireAnswers,

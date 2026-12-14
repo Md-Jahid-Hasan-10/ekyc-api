@@ -804,6 +804,21 @@ public class StepEngine {
      * the payload that was just stored. A payload that carries no fields yields an empty
      * list, and a step that is not a document step yields an empty list.
      *
+     * <p><strong>AND WHY THE SAVED DATA IS READ IN ITS OWN SCOPE.</strong> The
+     * enrichment happens AFTER the commit — outside the transaction that recorded the
+     * attempt — so there is no tenant setting on the connection it reads with. And
+     * {@code session.step_results} carries FORCE ROW LEVEL SECURITY keyed on
+     * {@code app.client_id}, so a read with no tenant set sees NO ROWS AT ALL: the
+     * saved answers come back empty, silently.
+     *
+     * <p>That emptiness is what a customer sees as a form that has forgotten
+     * everything: the client's own answer comes from this map, so an empty map means
+     * the customer's own branch is not prefilled when they come back to the step.
+     *
+     * <p>So the read opens its own scope — {@link #savedDataFor} — the same way
+     * {@link #progress} does. The scope is NOT nested in the attempt's transaction,
+     * because the enrichment runs after that transaction has committed.
+     *
      * @param clientId the tenant
      * @param sessionId the session
      * @param attempt  the recorded attempt
@@ -826,7 +841,7 @@ public class StepEngine {
                 ocrFields(attempt.resultJson()),
                 attempt.resultJson(),
                 attempt.alreadyCompleted(),
-                savedData(clientId, sessionId),
+                savedDataFor(clientId, sessionId),
                 attempt.existingSessionId(),
                 attempt.existingSessionToken());
     }
@@ -1281,13 +1296,144 @@ public class StepEngine {
             Map<StepType, Map<String, Object>> config = clientTenantScope.inScope(clientId,
                     () -> stepConfigRepository.stepConfig(clientId, configVersionId));
 
-            return withRiskOptions(clientId, withBranchList(clientId, config));
+            Map<StepType, Map<String, Object>> enriched =
+                    withRiskOptions(clientId, withBranchList(clientId, withDefaults(config)));
+            warnAboutEmptySteps(clientId, configVersionId, enriched);
+            return enriched;
         } catch (RuntimeException exception) {
             log.warn("The pinned config version {} could not be read for tenant {}, so the "
                     + "steps will render without their configuration",
                     configVersionId, clientId, exception);
             return Map.of();
         }
+    }
+
+    /**
+     * Says so, in the server's log, when a step will render with NOTHING to fill in.
+     *
+     * <p><strong>THE BANK LEARNS ABOUT IT FROM THE LOG, NOT FROM A CUSTOMER WHO GAVE
+     * UP.</strong> A step whose configuration names no fields renders its title and its
+     * sentence and no inputs — and the customer cannot tell a broken page from a page
+     * that is asking them nothing. The client tells the customer the step is unavailable
+     * and offers a way back, but the bank needs to know WHICH tenant and WHICH step, and
+     * the log is where it says so.
+     *
+     * <p><strong>AND ONLY THE STEPS THAT ASK QUESTIONS ARE CHECKED.</strong> The phone
+     * step, the identity step and the face step are photograph-and-code steps: they
+     * have no field list, and that is correct. So the check is for a step the platform
+     * has a default field list for, and whose configuration ends up with no fields at
+     * all.
+     *
+     * @param clientId        the tenant
+     * @param configVersionId the pinned config version
+     * @param config          the configuration the steps will render with
+     */
+    private void warnAboutEmptySteps(UUID clientId, UUID configVersionId,
+            Map<StepType, Map<String, Object>> config) {
+
+        for (Map.Entry<StepType, Map<String, Object>> entry : config.entrySet()) {
+            StepType stepType = entry.getKey();
+
+            // A STEP THE PLATFORM HAS NO FIELD LIST FOR IS NOT AN EMPTY STEP.
+            if (StepConfigCatalog.defaultConfig(stepType).isEmpty()) {
+                continue;
+            }
+
+            Object fields = entry.getValue().get(StepConfigCatalog.FIELDS_KEY);
+            if (fields instanceof List<?> list && !list.isEmpty()) {
+                continue;
+            }
+
+            // THE SERVICE AND CURRENCY STEPS CARRY THEIR CHOICES, NOT FIELDS.
+            if (entry.getValue().containsKey(StepConfigCatalog.SERVICES_KEY)
+                    || entry.getValue().containsKey(StepConfigCatalog.CURRENCIES_KEY)) {
+                continue;
+            }
+
+            log.warn("Tenant {} has no fields for the {} step in config version {}, so the "
+                    + "step will render with nothing for the customer to fill in",
+                    clientId, stepType, configVersionId);
+        }
+    }
+
+    /**
+     * Fills in the steps the tenant's configuration says NOTHING about.
+     *
+     * <p><strong>A STEP WITH NO CONFIGURATION IS A STEP THE CUSTOMER CANNOT ANSWER.</strong>
+     * The published configuration carries each step's own content — its fields, its
+     * choices — and the client renders what it finds there. So a step whose
+     * configuration is missing is a step that renders EMPTY: a customer-information step
+     * with no inputs, an account-information step whose currency dropdown opens onto
+     * nothing, a service-enrollment step with no radios so the customer cannot answer
+     * it at all.
+     *
+     * <p><strong>AND THAT IS EXACTLY WHAT HAPPENED TO EVERY TENANT ONBOARDED THROUGH THE
+     * PLATFORM'S OWN DEFAULT JOURNEY.</strong> The seeder wrote a {@code stepConfig} for
+     * two steps and none for the rest, and the tenant's own published version said
+     * nothing about them either — so the platform had no fields for a third of the
+     * journey. A published version is a record of what a customer was verified under, so
+     * it is never rewritten in place; the fallback is therefore applied at RENDER time,
+     * where it costs nothing and rewrites nothing.
+     *
+     * <p><strong>THE TENANT'S OWN CONFIGURATION ALWAYS WINS.</strong> A bank that
+     * configured its own field list keeps it, field for field. The default is used only
+     * where the tenant said nothing, and a step's configuration that is present but
+     * partial is MERGED with the default rather than replaced — so a bank that
+     * configured three of the fields gets the three it chose and the platform's
+     * defaults for the rest, which is what "the tenant said nothing about this one"
+     * means.
+     *
+     * @param config the configuration read from the pinned version
+     * @return the configuration, with the platform's defaults filled in
+     */
+    private Map<StepType, Map<String, Object>> withDefaults(
+            Map<StepType, Map<String, Object>> config) {
+
+        if (config == null) {
+            return Map.of();
+        }
+
+        Map<StepType, Map<String, Object>> result = new java.util.LinkedHashMap<>();
+
+        for (StepType stepType : StepType.values()) {
+            Map<String, Object> tenantConfig = config.get(stepType);
+            Map<String, Object> defaults = StepConfigCatalog.defaultConfig(stepType);
+
+            if (defaults.isEmpty()) {
+                if (tenantConfig != null) {
+                    result.put(stepType, tenantConfig);
+                }
+                continue;
+            }
+
+            if (tenantConfig == null || tenantConfig.isEmpty()) {
+                // THE TENANT SAID NOTHING ABOUT THIS STEP, AND THE PLATFORM'S DEFAULT
+                // IS WHAT THE CUSTOMER IS SHOWN.
+                result.put(stepType, defaults);
+                continue;
+            }
+
+            // THE TENANT SAID SOMETHING, AND THE PLATFORM'S DEFAULTS FILL THE GAPS.
+            //
+            // <p><strong>AND WHAT THE TENANT STORED IS REPAIRED FIRST.</strong> A tenant
+            // whose configuration was written before the service-enrollment step lost
+            // its three retired services and its terms box still HOLDS them — and the
+            // tenant's configuration wins over the default, so the customer would be
+            // shown five questions the server will not accept. The retired names are
+            // removed and the tenant's own labels and field list are kept.
+            Map<String, Object> repaired = StepConfigCatalog.reconcile(stepType, tenantConfig);
+            Map<String, Object> merged = new java.util.LinkedHashMap<>(defaults);
+            merged.putAll(repaired);
+            result.put(stepType, merged);
+        }
+
+        // A step the platform has no default for keeps the tenant's own configuration,
+        // and a step neither knows about is absent.
+        for (Map.Entry<StepType, Map<String, Object>> entry : config.entrySet()) {
+            result.putIfAbsent(entry.getKey(), entry.getValue());
+        }
+
+        return result;
     }
 
     /**
@@ -1315,6 +1461,21 @@ public class StepEngine {
      * is better served by a step that renders its fallback than by a 500 that ends their
      * journey. The bank learns about it from the server's log.
      *
+     * <p><strong>AND THE STEP IS BUILT EVEN WHEN THE PAYLOAD NAMES NO BRANCH STEP.</strong>
+     * This used to return the configuration untouched when the payload carried no
+     * {@code stepConfig.BRANCH_DETAILS} — and that was the bug. The tenant's published
+     * configuration is a DOCUMENT the tenant wrote, and a document with no branch step
+     * in it is not a statement that the customer does not choose a branch; it is a
+     * statement that nobody said anything. So the step was rendered with an empty
+     * configuration, the client fell back to "the bank assigns the branch", showed the
+     * customer "Your branch has already been assigned" and NO branch list, and submitted
+     * an empty branch id — which the server refused with "branchId — is required". The
+     * customer was stuck on a step they could neither complete nor see.
+     *
+     * <p>So the branch step is always built, with the mode the tenant published or, when
+     * the tenant named none, the mode that lets the customer choose. See
+     * {@link com.ekyc.api.client.BranchCatalog#branchStepConfig}.
+     *
      * @param clientId the tenant
      * @param config   the configuration read from the pinned version
      * @return the configuration, with the branch list added
@@ -1322,26 +1483,20 @@ public class StepEngine {
     private Map<StepType, Map<String, Object>> withBranchList(UUID clientId,
             Map<StepType, Map<String, Object>> config) {
 
-        if (branchCatalog == null || config.isEmpty()) {
+        if (branchCatalog == null) {
             return config;
         }
 
         Map<String, Object> branchStep = config.get(StepType.BRANCH_DETAILS);
-        if (branchStep == null) {
-            return config;
-        }
 
-        List<Map<String, Object>> branches;
+        Map<String, Object> enriched;
         try {
-            branches = branchCatalog.branchOptions(clientId);
+            enriched = branchCatalog.branchStepConfig(clientId, branchStep);
         } catch (RuntimeException exception) {
             log.warn("The branches of tenant {} could not be read, so the branch step will "
                     + "render without them", clientId, exception);
             return config;
         }
-
-        Map<String, Object> enriched = new java.util.LinkedHashMap<>(branchStep);
-        enriched.put(com.ekyc.api.client.BranchCatalog.BRANCHES_KEY, branches);
 
         Map<StepType, Map<String, Object>> result = new java.util.LinkedHashMap<>(config);
         result.put(StepType.BRANCH_DETAILS, enriched);

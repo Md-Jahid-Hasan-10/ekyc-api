@@ -38,7 +38,8 @@ public class RecordRepository {
      */
     private static final String RECORD_COLUMNS = """
             session_id, application_id, client_id, customer_reference, status,
-            failed_at_step, risk_score, risk_grade, branch_code, review_model,
+            failed_at_step, risk_score, risk_grade, branch_code,
+            branch_district, branch_thana, review_model,
             completed_steps, phone_masked, customer_email_masked,
             questionnaire_answers, nid_result,
             customer_information, account_type, account_information,
@@ -109,6 +110,9 @@ public class RecordRepository {
                 resultSet.getBigDecimal("risk_score"),
                 resultSet.getString("risk_grade"),
                 resultSet.getString("branch_code"),
+                null,
+                resultSet.getString("branch_district"),
+                resultSet.getString("branch_thana"),
                 resultSet.getString("review_model"),
                 readCompletedSteps(resultSet.getString("completed_steps")),
                 resultSet.getString("phone_masked"),

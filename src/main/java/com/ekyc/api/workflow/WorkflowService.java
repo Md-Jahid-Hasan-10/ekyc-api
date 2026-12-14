@@ -71,6 +71,8 @@ public class WorkflowService {
      * @param riskScore         the risk score, or null
      * @param riskGrade         the risk grade, or null
      * @param branchCode        the branch it was routed to, or null
+     * @param branchDistrict    the district the customer named, or null
+     * @param branchThana       the thana the customer named, or null
      * @param questionnaireAnswers the customer's questionnaire answers, as JSON, or null
      * @param nidResult            the NID verification's result, as JSON, or null
      * @param customerInformation  the customer's particulars, as JSON, or null
@@ -87,6 +89,8 @@ public class WorkflowService {
             BigDecimal riskScore,
             RiskGrade riskGrade,
             String branchCode,
+            String branchDistrict,
+            String branchThana,
             String questionnaireAnswers,
             String nidResult,
             String customerInformation,
@@ -112,7 +116,7 @@ public class WorkflowService {
                 RiskGrade riskGrade,
                 String branchCode) {
             this(customerReference, completedSteps, reviewModel, riskScore, riskGrade,
-                    branchCode, null, null, null, null, null, null, null, null);
+                    branchCode, null, null, null, null, null, null, null, null, null, null);
         }
 
         /**
@@ -133,8 +137,8 @@ public class WorkflowService {
                 String questionnaireAnswers,
                 String nidResult) {
             this(customerReference, completedSteps, reviewModel, riskScore, riskGrade,
-                    branchCode, questionnaireAnswers, nidResult, null, null, null, null, null,
-                    null);
+                    branchCode, null, null, questionnaireAnswers, nidResult, null, null, null,
+                    null, null, null);
         }
     }
 
@@ -192,6 +196,8 @@ public class WorkflowService {
                     submission.riskScore(),
                     submission.riskGrade(),
                     submission.branchCode(),
+                    submission.branchDistrict(),
+                    submission.branchThana(),
                     submission.completedSteps(),
                     null,
                     submission.questionnaireAnswers(),

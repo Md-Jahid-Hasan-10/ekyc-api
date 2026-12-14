@@ -7,6 +7,7 @@ import com.ekyc.api.workflow.model.KycApplication;
 import com.ekyc.contracts.api.PageMeta;
 import com.ekyc.contracts.domain.RiskGrade;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
 import org.slf4j.Logger;
@@ -64,21 +65,26 @@ public class RecordService {
 
     private final com.ekyc.api.workflow.WorkflowTenantScope workflowScope;
 
+    private final com.ekyc.api.client.BranchDisplayNames branchDisplayNames;
+
     /**
      * @param repository        the merged-records repository
      * @param recordScope       the record tenant scope
      * @param workflowRepository the workflow repository
      * @param workflowScope     the workflow tenant scope
+     * @param branchDisplayNames the resolver for a branch code's name
      */
     public RecordService(
             RecordRepository repository,
             RecordTenantScope recordScope,
             com.ekyc.api.workflow.WorkflowRepository workflowRepository,
-            com.ekyc.api.workflow.WorkflowTenantScope workflowScope) {
+            com.ekyc.api.workflow.WorkflowTenantScope workflowScope,
+            com.ekyc.api.client.BranchDisplayNames branchDisplayNames) {
         this.repository = repository;
         this.recordScope = recordScope;
         this.workflowRepository = workflowRepository;
         this.workflowScope = workflowScope;
+        this.branchDisplayNames = branchDisplayNames;
     }
 
     /**
@@ -204,7 +210,7 @@ public class RecordService {
                 recordScope.inScope(clientId, () -> repository.findRecords(
                         clientId, filters, safePage, safeSize));
 
-        return new RecordPage(found.records(),
+        return new RecordPage(withBranchNames(clientId, found.records()),
                 new PageMeta(safePage, safeSize, found.total()));
     }
 
@@ -227,10 +233,76 @@ public class RecordService {
                 () -> repository.findByApplication(clientId, id));
 
         if (byApplication.isPresent()) {
-            return byApplication;
+            return Optional.of(withBranchName(clientId, byApplication.get()));
         }
 
-        return recordScope.inScope(clientId, () -> repository.findBySession(clientId, id));
+        Optional<KycRecord> bySession = recordScope.inScope(clientId,
+                () -> repository.findBySession(clientId, id));
+
+        return bySession.map(record -> withBranchName(clientId, record));
+    }
+
+    /**
+     * Adds the branch's NAME to a record.
+     *
+     * <p><strong>THE NAME IS RESOLVED ON THE CLIENT POOL, BECAUSE THE RECORD POOL CANNOT
+     * READ IT.</strong> The branch's name is on {@code client.tenant_branches} and the
+     * record role holds no grant on the client schema. So the question is asked where the
+     * branch list is read, and the answer travels back as a plain value.
+     *
+     * <p><strong>AND A RECORD WITH NO BRANCH DOES NOT ASK THE QUESTION AT ALL.</strong> A
+     * record with no branch code has no branch, and asking for a name for nothing would
+     * be a query for an empty answer.
+     *
+     * @param clientId the tenant
+     * @param record   the record
+     * @return the record, with the branch's name
+     */
+    private KycRecord withBranchName(UUID clientId, KycRecord record) {
+        if (record.branchCode() == null || record.branchCode().isBlank()) {
+            return record;
+        }
+
+        Map<String, String> names = branchDisplayNames.namesOf(clientId,
+                List.of(record.branchCode()));
+
+        return record.withBranchName(names.get(record.branchCode()));
+    }
+
+    /**
+     * Adds the branch's NAME to every record of a page.
+     *
+     * <p><strong>THE WHOLE PAGE IS ASKED FOR IN ONE QUERY.</strong> A page of twenty
+     * records that names twenty branches must not be twenty queries against the branch
+     * table — so the page's codes are collected, deduplicated and asked for together, and
+     * the answers are matched in memory.
+     *
+     * @param clientId the tenant
+     * @param records  the records
+     * @return the records, with the branch's names
+     */
+    private List<KycRecord> withBranchNames(UUID clientId, List<KycRecord> records) {
+        if (records == null || records.isEmpty()) {
+            return List.of();
+        }
+
+        List<String> codes = records.stream()
+                .map(KycRecord::branchCode)
+                .filter(code -> code != null && !code.isBlank())
+                .distinct()
+                .toList();
+
+        if (codes.isEmpty()) {
+            return records;
+        }
+
+        Map<String, String> names = branchDisplayNames.namesOf(clientId, codes);
+
+        return records.stream()
+                .map(record -> record.branchCode() == null
+                        ? record
+                        : record.withBranchName(names.get(record.branchCode())))
+                .toList();
     }
 
     /**

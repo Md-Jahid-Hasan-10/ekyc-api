@@ -54,8 +54,35 @@ import org.springframework.web.bind.annotation.RestControllerAdvice;
  * ({@code ErrorMappingIT}) — a unit test of the handler methods could not have caught it,
  * because it proves the handler BUILDS a response and proves nothing about whether the
  * handler is ever REACHED.
+ *
+ * <p><strong>AND THE SCOPE LIST NAMES EVERY CONTROLLER THAT CREATES A SESSION.</strong>
+ * {@code assignableTypes} is not a filter — it is the advice's <strong>applicability</strong>.
+ * A controller that is not named here gets <strong>no advice at all</strong>, so its
+ * designed refusal falls through to the catch-all and comes back
+ * {@code 500 request.failed}.
+ *
+ * <p><strong>AND THAT WAS MEASURED, NOT INFERRED.</strong> The dashboard's session door —
+ * {@link com.ekyc.api.session.dashboard.DashboardSessionController}, the tenant
+ * administrator's "Create link" button — was NOT in this list. It calls
+ * {@link SessionService#create} directly, so it reaches
+ * {@link SessionExceptions.NoPublishedConfigVersion} for a tenant that has never published
+ * a configuration version, and that refusal was answered
+ * {@code 500 request.failed / "An unexpected error occurred. Quote the requestId when
+ * reporting this."} — a platform fault, in front of a bank administrator who had done
+ * nothing wrong but had not published their configuration yet.
+ *
+ * <p>The API-key route has always answered {@code 422 session.no_published_config_version}
+ * for the identical condition, because {@link SessionController} <em>is</em> in this list.
+ * One door told the truth and the other did not, and the one that lied was the one a
+ * person is looking at.
+ *
+ * <p>So {@code DashboardSessionController} is named here too. The two doors create the
+ * same session through the same service, so they must answer the same refusals the same
+ * way — a second implementation of "create a session" would be a second implementation to
+ * drift, and this one already drifted.
  */
-@RestControllerAdvice(assignableTypes = SessionController.class)
+@RestControllerAdvice(assignableTypes = {SessionController.class,
+        com.ekyc.api.session.dashboard.DashboardSessionController.class})
 @Order(Ordered.HIGHEST_PRECEDENCE + 100)
 public class SessionExceptionHandler {
 
@@ -73,6 +100,18 @@ public class SessionExceptionHandler {
      * The code for a tenant with no published configuration.
      */
     public static final String NO_PUBLISHED_CONFIG = "session.no_published_config_version";
+
+    /**
+     * The code for a published configuration version that has no steps in it.
+     *
+     * <p><strong>A SEPARATE CODE FROM {@link #NO_PUBLISHED_CONFIG}, BECAUSE THEY NEED
+     * SEPARATE FIXES.</strong> "You have no published configuration version" sends the
+     * bank to the publish button. "Your published configuration version has no steps in
+     * it" sends them to the configuration editor, to add the steps. One code for both
+     * would send half the callers to the wrong screen.
+     */
+    public static final String PUBLISHED_CONFIG_HAS_NO_MODULES =
+            "session.published_config_has_no_modules";
 
     /**
      * The code for a request that breaks a rule the platform enforces.
@@ -104,6 +143,33 @@ public class SessionExceptionHandler {
                 request.getRequestURI(), exception.getMessage());
 
         return error(HttpStatus.UNPROCESSABLE_ENTITY, NO_PUBLISHED_CONFIG,
+                exception.getMessage());
+    }
+
+    /**
+     * A published configuration version that has no steps in it.
+     *
+     * <p><strong>THIS HAD NO HANDLER ANYWHERE, AND THAT WAS A 500 ON BOTH DOORS.</strong>
+     * {@link SessionExceptions.PublishedConfigHasNoModules} is thrown by
+     * {@link SessionService} when a tenant's published version has an empty module set —
+     * a journey with no steps, which cannot start and cannot be completed. The publish-time
+     * validation refuses an empty module set already, so this is a second line of
+     * defence; but a second line of defence that answers "the platform is broken" is not
+     * a defence at all. It tells the bank to open a support ticket instead of telling
+     * them to add a step.
+     *
+     * <p>So it is answered {@code 422 session.published_config_has_no_modules}, with the
+     * same message that says what to do — and with its own code, because it needs a
+     * different fix from "you have no published configuration version".
+     */
+    @ExceptionHandler(SessionExceptions.PublishedConfigHasNoModules.class)
+    public ResponseEntity<ApiResponse<Void>> handlePublishedConfigHasNoModules(
+            SessionExceptions.PublishedConfigHasNoModules exception, HttpServletRequest request) {
+
+        log.info("Session creation refused on {} {}: {}", request.getMethod(),
+                request.getRequestURI(), exception.getMessage());
+
+        return error(HttpStatus.UNPROCESSABLE_ENTITY, PUBLISHED_CONFIG_HAS_NO_MODULES,
                 exception.getMessage());
     }
 

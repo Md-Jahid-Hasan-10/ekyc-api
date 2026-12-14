@@ -25,6 +25,9 @@ import java.util.UUID;
  * @param riskScore           the risk score, or null
  * @param riskGrade           the risk grade, or null
  * @param branchCode          the branch, or null
+ * @param branchName          the branch's name, or null
+ * @param branchDistrict      the district the customer named, or null
+ * @param branchThana         the thana the customer named, or null
  * @param reviewModel         the review model the case was admitted under, or null
  * @param completedSteps      the steps that completed successfully
  * @param phoneMasked         the phone, masked to its last four digits, or null
@@ -51,6 +54,9 @@ public record KycRecord(
         BigDecimal riskScore,
         String riskGrade,
         String branchCode,
+        String branchName,
+        String branchDistrict,
+        String branchThana,
         String reviewModel,
         List<String> completedSteps,
         String phoneMasked,
@@ -69,6 +75,55 @@ public record KycRecord(
 
     public KycRecord {
         completedSteps = completedSteps == null ? List.of() : List.copyOf(completedSteps);
+    }
+
+    /**
+     * This record with the branch's NAME filled in.
+     *
+     * <p><strong>THE NAME IS NOT IN THE VIEW, AND THAT IS WHY IT IS ADDED HERE.</strong>
+     * The branch's name lives on {@code client.tenant_branches}, and the record role
+     * holds no grant on the client schema — so the merged view cannot project it and the
+     * reader cannot select it. The name is resolved on the client pool, where the branch
+     * list is read, and added to the record here.
+     *
+     * <p><strong>AND A RECORD WITH NO BRANCH KEEPS NO NAME.</strong> A name for no branch
+     * would be a name for something, and there is no something.
+     *
+     * @param name the branch's name, or null
+     * @return the record, with the name
+     */
+    public KycRecord withBranchName(String name) {
+        if (name == null || name.isBlank()) {
+            return this;
+        }
+        return new KycRecord(
+                sessionId,
+                applicationId,
+                clientId,
+                customerReference,
+                status,
+                failedAtStep,
+                riskScore,
+                riskGrade,
+                branchCode,
+                name,
+                branchDistrict,
+                branchThana,
+                reviewModel,
+                completedSteps,
+                phoneMasked,
+                customerEmailMasked,
+                questionnaireAnswers,
+                nidResult,
+                customerInformation,
+                accountType,
+                accountInformation,
+                nomineeInformation,
+                serviceEnrollment,
+                faceResult,
+                submittedAt,
+                createdAt,
+                updatedAt);
     }
 
     /**

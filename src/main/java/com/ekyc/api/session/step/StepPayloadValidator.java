@@ -59,9 +59,15 @@ public class StepPayloadValidator {
     /**
      * The permitted account types. A bank may offer a different set through the step's
      * configuration; this is the platform's default and the floor.
+     *
+     * <p><strong>WHY IT IS READ FROM {@link AccountTypeCatalog} AND NOT WRITTEN HERE.</strong>
+     * The same list is what the platform WRITES into a seeded journey and what the
+     * customer is OFFERED. Three copies of one list is three chances for the server to
+     * refuse an answer the customer was given — which is exactly the shape of the defect
+     * the ACCOUNT_TYPE step had.
      */
     private static final Set<String> DEFAULT_ACCOUNT_TYPES =
-            Set.of("SAVINGS", "CURRENT", "STUDENT", "FIXED_DEPOSIT", "DPS");
+            Set.copyOf(com.ekyc.api.client.AccountTypeCatalog.DEFAULT_ACCOUNT_TYPES);
 
     /**
      * The permitted modes of operation.
@@ -124,7 +130,7 @@ public class StepPayloadValidator {
         }
 
         if (!errors.isEmpty()) {
-            throw refusal(errors);
+            throw refusal(errors, fieldLabels(config));
         }
     }
 
@@ -179,21 +185,139 @@ public class StepPayloadValidator {
             return;
         }
 
-        Set<String> offered = branchCodesFrom(config);
+        Map<String, String> offered = branchPlacesFrom(config);
 
-        // NO LIST, NO CHECK.
+        // NO LIST AT ALL, NO CHECK.
         //
-        // The list is the tenant's open branches, read live. If it could not be read,
-        // then there is nothing to check against, and refusing every submission would
-        // take down a journey because of a server-side read failure. The branch is still
-        // required — the customer did have to choose one.
-        if (offered.isEmpty()) {
+        // The list is the tenant's open branches, read live. If there is no list in the
+        // configuration at all, then the platform has nothing to check the choice
+        // against, and refusing every submission would take down a journey because of a
+        // server-side read failure. The branch is still required — the customer did have
+        // to choose one.
+        //
+        // <p><strong>AND "NO LIST" MEANS NO LIST — NOT "NO PLACEABLE BRANCHES".</strong>
+        // Those are two different states and they get two different answers. A bank whose
+        // branches are all LEGACY has a list, and every branch in it is unplaceable: the
+        // customer was shown a cascade with no branch in it, so the customer cannot have
+        // chosen any of them, and any branch they send is a branch they were never
+        // offered. That bank is refused, and the refusal says so.
+        if (!hasBranchList(config)) {
             return;
         }
 
-        if (!offered.contains(branch)) {
+        String place = offered.get(branch);
+        if (place == null) {
             errors.put("branchId", "is not a branch this bank currently takes applications at");
+            return;
         }
+
+        // THE DISTRICT AND THE THANa MUST AGREE WITH THE BRANCH.
+        //
+        // The customer chose a district, then a thana, then a branch — and the three have
+        // to be the same place. A branch that is not in the thana the customer named is a
+        // case whose branch contradicts its own address, and a maker reading the case
+        // would be told to route it to one branch while the customer said another.
+        //
+        // The customer who sent NO district and NO thana is not refused here: that is the
+        // shape the journey has always accepted, and the branch itself was already
+        // checked against the bank's live list above. The rule bites when the customer
+        // DID name a place and named the wrong one.
+        String district = optionalText(node, "districtCode");
+        String thana = optionalText(node, "thanaCode");
+
+        if (district == null && thana == null) {
+            return;
+        }
+
+        String expected = place;
+        String actual = (district == null ? "" : district) + "/" + (thana == null ? "" : thana);
+
+        if (!expected.equals(actual)) {
+            errors.put("districtCode", "does not match the branch that was chosen");
+        }
+    }
+
+    /**
+     * Whether the step's configuration carries a branch list at all.
+     *
+     * <p><strong>WHY THIS IS SEPARATE FROM THE PLACEABLE MAP.</strong> The map holds
+     * the branches the customer's cascade could offer, so a bank whose branches are all
+     * legacy has an EMPTY map. The list is a different question — did the platform
+     * manage to read the bank's branches — and the two must not be answered by the same
+     * value. An empty map with a non-empty list means the bank has branches the customer
+     * cannot choose; an empty list means the platform could not read them.
+     *
+     * @param config the step's configuration
+     * @return true when the configuration carries at least one branch
+     */
+    private boolean hasBranchList(Map<String, Object> config) {
+        if (config == null) {
+            return false;
+        }
+        Object offered = config.get(com.ekyc.api.client.BranchCatalog.BRANCHES_KEY);
+        return offered instanceof List<?> list && !list.isEmpty();
+    }
+
+    /**
+     * The branch codes the step's configuration offers, and the place each one is in.
+     *
+     * <p><strong>THE PLACE IS CARRIED ALONGSIDE THE CODE BECAUSE THE TWO HAVE TO BE
+     * CHECKED AGAINST EACH OTHER.</strong> The customer's answer names a district and a
+     * thana, and the branch names the district and thana it is in. The check is "do these
+     * two say the same place" — and a map from the branch to its place is what that
+     * comparison needs.
+     *
+     * <p><strong>AND A BRANCH WITH NO PLACE IS NOT IN THE MAP AT ALL.</strong> The
+     * configuration carries every OPEN branch, and among them are the LEGACY ones — the
+     * branches that predate the thana and that the administrator has not placed yet. The
+     * customer's cascade cannot offer those: the customer picks a district, then a thana
+     * of it, and the branch is offered from the branches OF that thana — so a branch with
+     * no thana is in no thana and is in no cascade.
+     *
+     * So a legacy branch is NOT an offered branch, and a customer who names one is
+     * refused. Leaving it in the map was a real hole: the customer's answer carried no
+     * district and no thana, the place check was skipped for that reason, and the branch
+     * was accepted — so a customer could file an application at a branch the screen never
+     * showed them, and a maker would be told to route it there.
+     *
+     * @param config the step's configuration
+     * @return each offered branch's place, as {@code districtCode/thanaCode}
+     */
+    private Map<String, String> branchPlacesFrom(Map<String, Object> config) {
+        Map<String, String> places = new LinkedHashMap<>();
+
+        if (config == null) {
+            return places;
+        }
+        Object offered = config.get(com.ekyc.api.client.BranchCatalog.BRANCHES_KEY);
+        if (!(offered instanceof List<?> list) || list.isEmpty()) {
+            return places;
+        }
+
+        for (Object entry : list) {
+            if (entry instanceof Map<?, ?> map) {
+                Object id = map.get("id");
+                if (id == null) {
+                    continue;
+                }
+                Object districtCode = map.get("districtCode");
+                Object thanaCode = map.get("thanaCode");
+
+                // A BRANCH WITH NO DISTRICT OR NO THANa IS IN NO CASCADE, SO IT IS NOT
+                // OFFERED. A district with no thana cannot be answered, and a thana with
+                // no district is not one of the country's thanas.
+                if (districtCode == null || String.valueOf(districtCode).isEmpty()
+                        || thanaCode == null || String.valueOf(thanaCode).isEmpty()) {
+                    continue;
+                }
+
+                places.put(String.valueOf(id),
+                        String.valueOf(districtCode) + "/" + String.valueOf(thanaCode));
+            } else if (entry != null) {
+                places.put(String.valueOf(entry), "/");
+            }
+        }
+        return places;
     }
 
     /**
@@ -485,8 +609,15 @@ public class StepPayloadValidator {
             // have its deposit, its mode or its statement preference checked — and a
             // customer could open an account with an invalid mode of operation simply
             // by leaving the currency out. The default is applied; the step goes on.
-        } else if (!currency.matches("^[A-Z]{3}$")) {
-            errors.put("currency", "must be a three-letter currency code");
+        } else if (!permittedCurrencies(config).contains(currency)) {
+            // THE CURRENCY MUST BE ONE THE BANK OFFERS.
+            //
+            // <p><strong>THE OLD RULE ACCEPTED ANY THREE LETTERS.</strong> A payload
+            // naming "XYZ" opened an account in a currency the bank does not offer, in a
+            // currency the customer was never shown — and a customer who could call the
+            // step endpoint directly could name any currency at all. The dropdown the
+            // customer picked from and the set the server accepts are now one list.
+            errors.put("currency", "is not a currency this bank offers");
         }
 
         JsonNode deposit = node.get("initialDeposit");
@@ -517,6 +648,45 @@ public class StepPayloadValidator {
         // before the removal still carries both values, and the dashboard still shows
         // them — that is the bank's record of what the customer said then. Nothing is
         // deleted and nothing is rewritten.
+    }
+
+    /**
+     * The currencies this bank offers.
+     *
+     * <p><strong>THE BANK'S OWN LIST, AND THE PLATFORM'S WHEN THE BANK NAMED NONE.</strong>
+     * A bank that operates in taka and dollars says so in its configuration, and the
+     * customer's dropdown and the server's check read that one list. A bank that named
+     * none gets the platform's — and the same list the customer was shown, because the
+     * renderer falls back to it too.
+     *
+     * <p><strong>AND THE LIST IS THE RECONCILED ONE.</strong> A configuration written
+     * before the platform settled on BDT and USD still names EUR, and a customer must
+     * not be able to open an account in a currency the dropdown never offered. So the
+     * same {@link StepConfigCatalog#reconcile} the renderer applies is applied here —
+     * one list, read the same way on both sides.
+     *
+     * @param config the step's configuration
+     * @return the permitted currency codes
+     */
+    private Set<String> permittedCurrencies(Map<String, Object> config) {
+        if (config != null) {
+            Map<String, Object> reconciled =
+                    StepConfigCatalog.reconcile(StepType.ACCOUNT_INFORMATION, config);
+            Object configured = reconciled.get(StepConfigCatalog.CURRENCIES_KEY);
+            if (configured instanceof List<?> list && !list.isEmpty()) {
+                Set<String> currencies = new java.util.LinkedHashSet<>();
+                for (Object entry : list) {
+                    if (entry instanceof String code && !code.isBlank()) {
+                        currencies.add(code.trim().toUpperCase(java.util.Locale.ROOT));
+                    }
+                }
+                if (!currencies.isEmpty()) {
+                    return currencies;
+                }
+            }
+        }
+
+        return Set.copyOf(StepConfigCatalog.DEFAULT_CURRENCIES);
     }
 
     // ---------------------------------------------------------------------
@@ -653,6 +823,12 @@ public class StepPayloadValidator {
      * <p><strong>AND THE SAME IS TRUE OF THE REMOVED SERVICES.</strong> Mobile banking,
      * SMS banking and the e-statement are not validated, so an old application carrying
      * them still loads.
+     *
+     * <p><strong>AND THE THREE QUESTIONS ARE THE PLATFORM'S, NOT A LIST WRITTEN HERE.</strong>
+     * The step asks for internet banking, a debit card and a cheque, and the platform's
+     * catalogue names them. Writing them out here would be a second list — and the second
+     * list is the one that drifted once already, when the step changed from five
+     * services to three and this method still asked for the old ones.
      */
     private void validateServiceEnrollment(String resultJson, Map<String, String> errors) {
 
@@ -661,9 +837,9 @@ public class StepPayloadValidator {
             return;
         }
 
-        requireBoolean(node, "internetBanking", errors);
-        requireBoolean(node, "debitCard", errors);
-        requireBoolean(node, "cheque", errors);
+        for (String service : StepConfigCatalog.DEFAULT_SERVICE_NAMES) {
+            requireBoolean(node, service, errors);
+        }
     }
 
     // ---------------------------------------------------------------------
@@ -884,21 +1060,36 @@ public class StepPayloadValidator {
      * names them, because a customer who is told "two fields are wrong" and sees which two
      * can fix them, and one who is told a long sentence has to find the fields themselves.
      *
-     * @param errors the violations, by field
+     * <p><strong>AND THE MESSAGE NAMES THE FIELD BY ITS LABEL, NEVER BY ITS NAME.</strong>
+     * The message used to say "3 fields are not valid: internetBanking, debitCard,
+     * cheque." Those are the platform's own keys — the plumbing. A customer reads "Please
+     * choose Yes or No for Internet banking", and a customer shown a camelCase key is
+     * shown the bank's internals instead of a question they can answer. The details still
+     * carry the field NAMES, because the form needs the key to know which control to put
+     * the message under; only the sentence a customer reads is rewritten.
+     *
+     * @param errors  the violations, by field
+     * @param labels  each field's label, by field name
      * @return the refusal to throw
      */
     private com.ekyc.api.session.SessionExceptions.Unprocessable refusal(
-            Map<String, String> errors) {
+            Map<String, String> errors, Map<String, String> labels) {
 
         List<String> fields = new ArrayList<>(errors.keySet());
 
+        List<String> named = new ArrayList<>();
+        for (String field : fields) {
+            String label = labels.get(field);
+            named.add(label == null || label.isBlank() ? field : label);
+        }
+
         String message;
         if (fields.size() == 1) {
-            message = "One field is not valid: " + fields.get(0) + " — "
+            message = "One field is not valid: " + named.get(0) + " — "
                     + errors.get(fields.get(0)) + ".";
         } else {
             message = fields.size() + " fields are not valid: "
-                    + String.join(", ", fields) + ".";
+                    + String.join(", ", named) + ".";
         }
 
         Map<String, Object> details = new LinkedHashMap<>();
@@ -907,5 +1098,77 @@ public class StepPayloadValidator {
 
         return new com.ekyc.api.session.SessionExceptions.Unprocessable(
                 STEP_PAYLOAD_INVALID, message, details);
+    }
+
+    /**
+     * Each field's label, as the step's configuration holds it.
+     *
+     * <p><strong>THE LABEL THE CUSTOMER WAS SHOWN, IN THE LANGUAGE THEY READ.</strong> The
+     * configuration carries both — {@code label} for Bangla and {@code labelEn} for
+     * English — and the message names the field in both, because the message is written
+     * once and read by a customer whose language the server does not know.
+     *
+     * <p><strong>AND A FIELD WITH NO LABEL IS NAMED BY ITS OWN NAME.</strong> A bank that
+     * configured a field without a label has given the platform nothing better, and a
+     * field named by its key is still better than a field the message does not mention.
+     *
+     * <p><strong>AND THE TWO LISTS ARE READ INDEPENDENTLY.</strong> A configuration with
+     * no field list still has a service list — the services step asks three questions and
+     * carries no fields at all — so a method that returned early on a missing field list
+     * would name every service by its own key. That is the sentence the customer read:
+     * "One field is not valid: cheque — is required."
+     *
+     * @param config the step's configuration
+     * @return each field's labels, by field name
+     */
+    private Map<String, String> fieldLabels(Map<String, Object> config) {
+        Map<String, String> labels = new LinkedHashMap<>();
+
+        if (config == null) {
+            return labels;
+        }
+
+        Object rawFields = config.get(StepConfigCatalog.FIELDS_KEY);
+        if (rawFields instanceof List<?> fields) {
+            for (Object entry : fields) {
+                if (!(entry instanceof Map<?, ?> raw)) {
+                    continue;
+                }
+                Object name = raw.get("name");
+                if (!(name instanceof String fieldName)) {
+                    continue;
+                }
+                Object label = raw.get("label");
+                Object labelEn = raw.get("labelEn");
+                if (label instanceof String bangla && !bangla.isBlank()) {
+                    labels.put(fieldName, bangla);
+                } else if (labelEn instanceof String english && !english.isBlank()) {
+                    labels.put(fieldName, english);
+                }
+            }
+        }
+
+        // THE SERVICES ARE NOT FIELDS — THEY ARE A LIST OF THEIR OWN.
+        Object rawServices = config.get(StepConfigCatalog.SERVICES_KEY);
+        if (rawServices instanceof List<?> services) {
+            for (Object entry : services) {
+                if (!(entry instanceof Map<?, ?> raw)) {
+                    continue;
+                }
+                Object name = raw.get("name");
+                if (!(name instanceof String serviceName)) {
+                    continue;
+                }
+                Object label = raw.get("label");
+                Object labelEn = raw.get("labelEn");
+                if (label instanceof String bangla && !bangla.isBlank()) {
+                    labels.put(serviceName, bangla);
+                } else if (labelEn instanceof String english && !english.isBlank()) {
+                    labels.put(serviceName, english);
+                }
+            }
+        }
+
+        return labels;
     }
 }

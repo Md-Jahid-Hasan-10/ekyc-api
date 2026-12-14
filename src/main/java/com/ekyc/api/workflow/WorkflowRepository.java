@@ -60,12 +60,13 @@ public class WorkflowRepository {
     private static final String INSERT_APPLICATION_SQL = """
             INSERT INTO workflow.kyc_applications
                 (client_id, session_id, customer_reference, status, review_model,
-                 risk_score, risk_grade, branch_code, completed_steps, failed_at_step,
+                 risk_score, risk_grade, branch_code, branch_district, branch_thana,
+                 completed_steps, failed_at_step,
                  questionnaire_answers, nid_result,
                  customer_information, account_type, account_information,
                  nominee_information, service_enrollment, face_result,
                  submitted_at, created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?::jsonb, ?, ?::jsonb, ?::jsonb,
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?::jsonb, ?, ?::jsonb, ?::jsonb,
                     ?::jsonb, ?::jsonb, ?::jsonb, ?::jsonb, ?::jsonb, ?::jsonb,
                     ?, now(), now())
             ON CONFLICT (session_id) DO NOTHING
@@ -83,7 +84,8 @@ public class WorkflowRepository {
      */
     private static final String FIND_APPLICATION_SQL = """
             SELECT id, client_id, session_id, customer_reference, status, review_model,
-                   risk_score, risk_grade, branch_code, completed_steps, failed_at_step,
+                   risk_score, risk_grade, branch_code, branch_district, branch_thana,
+                   completed_steps, failed_at_step,
                    questionnaire_answers, nid_result,
                    customer_information, account_type, account_information,
                    nominee_information, service_enrollment, face_result,
@@ -100,7 +102,8 @@ public class WorkflowRepository {
      */
     private static final String FIND_APPLICATION_BY_SESSION_SQL = """
             SELECT id, client_id, session_id, customer_reference, status, review_model,
-                   risk_score, risk_grade, branch_code, completed_steps, failed_at_step,
+                   risk_score, risk_grade, branch_code, branch_district, branch_thana,
+                   completed_steps, failed_at_step,
                    questionnaire_answers, nid_result,
                    customer_information, account_type, account_information,
                    nominee_information, service_enrollment, face_result,
@@ -460,6 +463,8 @@ public class WorkflowRepository {
                     resultSet.getString("risk_grade") == null
                             ? null : RiskGrade.valueOf(resultSet.getString("risk_grade")),
                     resultSet.getString("branch_code"),
+                    resultSet.getString("branch_district"),
+                    resultSet.getString("branch_thana"),
                     completedSteps(resultSet.getString("completed_steps")),
                     resultSet.getString("failed_at_step"),
                     resultSet.getString("questionnaire_answers"),
@@ -637,6 +642,8 @@ public class WorkflowRepository {
      * @param riskScore         the risk score, or null
      * @param riskGrade         the risk grade, or null
      * @param branchCode        the branch it was routed to, or null
+     * @param branchDistrict    the district the customer named, or null
+     * @param branchThana       the thana the customer named, or null
      * @param completedSteps    the steps that completed successfully
      * @param failedAtStep      the step it failed at, or null
      * @param questionnaireAnswers the customer's questionnaire answers, as JSON, or null
@@ -658,6 +665,8 @@ public class WorkflowRepository {
             BigDecimal riskScore,
             RiskGrade riskGrade,
             String branchCode,
+            String branchDistrict,
+            String branchThana,
             List<String> completedSteps,
             String failedAtStep,
             String questionnaireAnswers,
@@ -682,6 +691,8 @@ public class WorkflowRepository {
                 riskScore,
                 riskGrade == null ? null : riskGrade.name(),
                 branchCode,
+                branchDistrict,
+                branchThana,
                 toJsonArray(steps),
                 failedAtStep,
                 toJsonbOrNull(questionnaireAnswers),
