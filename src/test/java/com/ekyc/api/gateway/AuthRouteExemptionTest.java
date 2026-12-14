@@ -35,17 +35,18 @@ import org.junit.jupiter.api.Test;
  *       kind of change that widens by accident.</li>
  * </ul>
  *
- * <p><strong>THE SEVENTH ENTRY IS TASK 8.1's HANDOFF-CODE EXCHANGE</strong>, and it is
- * the same category as the other six: an endpoint whose caller has no credential yet. The
- * customer arrives with a handoff code and nothing else.
+ * <p><strong>EVERY EXEMPT ENDPOINT CARRIES ITS OWN CREDENTIAL IN THE REQUEST.</strong> A
+ * password, a token, a refresh token, a reset token, an invitation token, a handoff code.
  *
- * <p><strong>AND THE EIGHTH IS THE TENANT-ADMINISTRATOR SIGN-UP</strong>, the one endpoint
- * whose credential is an ADDRESS rather than a token. The platform administrator typed that
- * address when the bank was created, so it identifies the bank; the person proves they own
- * it by choosing a password. Exempting it does not create an enumeration oracle — an
- * address that is not a pending administrator, or one that is pending at two banks, is
- * refused with the SAME generic error a wrong password produces — but it does mean the
- * route has to be reachable without a key, or the first administrator could never exist.
+ * <p><strong>AND THE EIGHTH — THE TENANT-ADMINISTRATOR SIGN-UP — IS GONE.</strong> Its
+ * credential was an ADDRESS rather than a token, which made it the one exempt path where
+ * knowledge, not possession, was enough. The platform's model is that EVERYBODY is
+ * invited: the platform invites the tenant administrator, and the tenant administrator
+ * invites the makers and the checkers. The platform console already issues the tenant
+ * administrator an invitation token and shows it ONCE — so the address-only path was a
+ * second, weaker door to an account the token already opens, and it contradicted the
+ * console's own instruction. The tenant administrator now accepts the invitation like
+ * everybody else.
  */
 class AuthRouteExemptionTest {
 
@@ -68,13 +69,21 @@ class AuthRouteExemptionTest {
     }
 
     @Test
-    @DisplayName("the tenant-administrator sign-up is exempt — the address is the credential")
-    void theTenantAdministratorSignUpIsExempt() {
-        // The caller of this route holds NO token and NO key. They present an address that
-        // the platform administrator registered when the bank was created, and a password
-        // they are choosing for the first time. If the route demanded an API key, the first
-        // administrator of every bank would be uncreatable.
-        assertThat(ApiKeyAuthenticationFilter.isExempt("/api/v1/auth/tenant-signup")).isTrue();
+    @DisplayName("the address-only tenant-administrator sign-up is NOT exempt — it is GONE")
+    void theTenantAdministratorSignUpIsNotExempt() {
+        // THE DOOR THAT IS NOT THERE. This endpoint used to be exempt, because its
+        // credential was the address: knowing a pending administrator's email address was
+        // enough to create that administrator's account.
+        //
+        // That was a second, weaker door to an account the invitation token already opens,
+        // and it contradicted the platform console's own instruction that the token — shown
+        // ONCE — is what the administrator is handed.
+        //
+        // The endpoint has been removed, so the route is not exempt AND it does not exist.
+        // The exemption is asserted here because the exemption list is the API's map of
+        // "paths a caller may reach with no credential", and a path in that map is a
+        // promise the API makes about who can get in.
+        assertThat(ApiKeyAuthenticationFilter.isExempt("/api/v1/auth/tenant-signup")).isFalse();
     }
 
     @Test
@@ -117,13 +126,13 @@ class AuthRouteExemptionTest {
     }
 
     @Test
-    @DisplayName("the exempt list holds exactly eight endpoints and no more")
-    void theExemptListHoldsExactlyEightEndpoints() {
+    @DisplayName("the exempt list holds exactly seven endpoints and no more")
+    void theExemptListHoldsExactlySevenEndpoints() {
         // The count is the guard against the list widening by accident. A bare
         // "/api/v1/auth/" entry would exempt the whole auth namespace, and it would still
-        // be eight entries if a real one were dropped in its place — so the count AND the
+        // be seven entries if a real one were dropped in its place — so the count AND the
         // contents are both asserted.
-        assertThat(ApiKeyAuthenticationFilter.EXEMPT_PATH_PREFIXES).hasSize(8);
+        assertThat(ApiKeyAuthenticationFilter.EXEMPT_PATH_PREFIXES).hasSize(7);
         assertThat(ApiKeyAuthenticationFilter.EXEMPT_PATH_PREFIXES).containsExactlyInAnyOrder(
                 "/api/v1/auth/login",
                 "/api/v1/auth/refresh",
@@ -131,7 +140,6 @@ class AuthRouteExemptionTest {
                 "/api/v1/auth/forgot-password",
                 "/api/v1/auth/reset-password",
                 "/api/v1/auth/accept-invite",
-                "/api/v1/auth/tenant-signup",
                 "/api/v1/sessions/exchange");
     }
 
@@ -166,7 +174,6 @@ class AuthRouteExemptionTest {
                 "/api/v1/auth/forgot-password",
                 "/api/v1/auth/reset-password",
                 "/api/v1/auth/accept-invite",
-                "/api/v1/auth/tenant-signup",
                 "/api/v1/sessions/exchange");
 
         assertThat(ApiKeyAuthenticationFilter.EXEMPT_PATH_PREFIXES)
