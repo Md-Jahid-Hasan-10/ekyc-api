@@ -517,6 +517,112 @@ class ClientMigrationsIT {
                         .contains("client_change_audit_change_type_check"));
     }
 
+    @Test
+    @DisplayName("the audit trail's change-type list is NOT A REPLACEMENT LIST — it is a UNION")
+    void theAuditTrailChangeTypeListIsAUnionNotAReplacement() throws SQLException {
+        // THE DEFECT THIS WHOLE CLASS EXISTS TO CATCH, PROVED FROM THE OTHER SIDE.
+        //
+        // The test above asks "does the database accept every type the code writes?" — and
+        // on a database whose migrations were applied FROM THE CURRENT FILES it passes,
+        // because `client/V16`'s committed constraint carries the full list.
+        //
+        // But the live database had applied V16 in an EARLIER version of that file — one
+        // that re-created the constraint with only `BRANCH_CHANGED` and without
+        // `RISK_MATRIX_CHANGED`. The repair to the file came AFTER the apply, so the
+        // running database never got it, and saving the risk matrix failed with:
+        //
+        //     DataIntegrityViolationException: new row for relation "client_change_audit"
+        //     violates check constraint "client_change_audit_change_type_check"
+        //
+        // A database is not re-migrated when a file is corrected, so the file alone is not
+        // the guarantee. `client/V21__restore_risk_matrix_change_type.sql` is the guarantee
+        // for the databases that applied the broken V16 — and it exists precisely because
+        // editing an applied migration does not reach them.
+        //
+        // THIS TEST IS THE SHAPE OF THAT DEFECT, REPRODUCED. It drops the constraint and
+        // re-creates it the way the broken V16 did — with a REPLACEMENT list — and then
+        // asks whether the types the code writes are still accepted. It answers NO, and
+        // that NO is the whole point: it shows what the broken V16 produced, so the shape
+        // of the defect is on the record rather than only in a commit message.
+        //
+        // AND IT ENDS WITH THE REPAIR, because the test must leave the schema the way the
+        // migrations leave it — with the UNION list, which is what V21 puts in place.
+        Tenants tenants = tenants();
+        seed(tenants.a(), tenants.b());
+
+        // THE BROKEN V16's REPLACEMENT LIST — `BRANCH_CHANGED` added, `RISK_MATRIX_CHANGED`
+        // dropped. This is the defect, written out.
+        //
+        // AND THE ROWS THAT ALREADY CARRY THE DROPPED TYPE HAVE TO GO FIRST. A CHECK
+        // constraint is checked against the rows that exist when it is added, so a
+        // replacement list cannot even be INSTALLED over a table that holds a row the new
+        // list refuses. That is the same truth the live database tells: the broken V16
+        // could only have been applied to a table with no risk-matrix rows in it, which is
+        // why it went unnoticed until somebody tried to save a matrix.
+        //
+        // The rows are DELETED, not skipped around: this test is about the constraint's
+        // list, and the list is what is under test.
+        executeAsOwner("DELETE FROM client.client_change_audit WHERE change_type = "
+                + "'RISK_MATRIX_CHANGED'");
+
+        executeAsOwner("ALTER TABLE client.client_change_audit "
+                + "DROP CONSTRAINT client_change_audit_change_type_check");
+        executeAsOwner("ALTER TABLE client.client_change_audit "
+                + "ADD CONSTRAINT client_change_audit_change_type_check CHECK (change_type IN ("
+                + "'CONFIG_VERSION_PUBLISHED',"
+                + "'NOTIFY_CUSTOMER_ON_DECISION_CHANGED',"
+                + "'NOTIFY_BANK_ON_DECISION_CHANGED',"
+                + "'DECISION_EMAIL_ENABLED_CHANGED',"
+                + "'DECISION_SMS_ENABLED_CHANGED',"
+                + "'COMPLIANCE_POLICY_CHANGED',"
+                + "'RETENTION_CHANGED',"
+                + "'KYC_STEPS_CHANGED',"
+                + "'BRANCH_CHANGED'))");
+
+        // AND THE RISK MATRIX'S OWN AUDIT ROW IS REFUSED.
+        assertThatThrownBy(() -> executeAsAppRole(
+                "INSERT INTO client.client_change_audit ("
+                        + "client_id, change_type, old_value, new_value, actor_type, "
+                        + "correlation_id) VALUES ('"
+                        + tenants.a() + "', 'RISK_MATRIX_CHANGED', NULL, 'v', 'SYSTEM', "
+                        + "'corr-replacement')"))
+                .as("the replacement list MUST refuse the risk matrix's type — that refusal "
+                        + "IS the defect, and this test proves the defect is real")
+                .isInstanceOf(SQLException.class);
+
+        // AND THE REPAIR — THE UNION LIST, WHICH IS WHAT V21 PUTS IN PLACE — ACCEPTS IT.
+        executeAsOwner("ALTER TABLE client.client_change_audit "
+                + "DROP CONSTRAINT client_change_audit_change_type_check");
+        executeAsOwner("ALTER TABLE client.client_change_audit "
+                + "ADD CONSTRAINT client_change_audit_change_type_check CHECK (change_type IN ("
+                + "'CONFIG_VERSION_PUBLISHED',"
+                + "'NOTIFY_CUSTOMER_ON_DECISION_CHANGED',"
+                + "'NOTIFY_BANK_ON_DECISION_CHANGED',"
+                + "'DECISION_EMAIL_ENABLED_CHANGED',"
+                + "'DECISION_SMS_ENABLED_CHANGED',"
+                + "'COMPLIANCE_POLICY_CHANGED',"
+                + "'RETENTION_CHANGED',"
+                + "'KYC_STEPS_CHANGED',"
+                + "'RISK_MATRIX_CHANGED',"
+                + "'BRANCH_CHANGED'))");
+
+        executeAsAppRole("INSERT INTO client.client_change_audit ("
+                + "client_id, change_type, old_value, new_value, actor_type, "
+                + "correlation_id) VALUES ('"
+                + tenants.a() + "', 'RISK_MATRIX_CHANGED', NULL, 'v', 'SYSTEM', "
+                + "'corr-union')");
+
+        // AND EVERY OTHER TYPE IS STILL ACCEPTED, SO THE REPAIR WIDENED THE LIST AND DID
+        // NOT NARROW IT.
+        for (ClientAuditService.ChangeType type : ClientAuditService.ChangeType.values()) {
+            executeAsAppRole("INSERT INTO client.client_change_audit ("
+                    + "client_id, change_type, old_value, new_value, actor_type, "
+                    + "correlation_id) VALUES ('"
+                    + tenants.a() + "', '" + type.name() + "', NULL, 'v', 'SYSTEM', 'corr-union-"
+                    + type.name() + "')");
+        }
+    }
+
     // -------------------------------------------------------------------------
     //  Helpers
     // -------------------------------------------------------------------------
@@ -561,6 +667,20 @@ class ClientMigrationsIT {
     private static Connection ownerConnection() throws SQLException {
         return DriverManager.getConnection(
                 POSTGRES.getJdbcUrl(), POSTGRES.getUsername(), POSTGRES.getPassword());
+    }
+
+    /**
+     * Runs a DDL statement as the OWNER.
+     *
+     * <p>DDL on a table cannot be done by the app role — altering a constraint is the
+     * owner's business. So the constraint-replacement tests speak to the schema through
+     * this.
+     */
+    private static void executeAsOwner(String sql) throws SQLException {
+        try (Connection connection = ownerConnection();
+                Statement statement = connection.createStatement()) {
+            statement.execute(sql);
+        }
     }
 
     /**
