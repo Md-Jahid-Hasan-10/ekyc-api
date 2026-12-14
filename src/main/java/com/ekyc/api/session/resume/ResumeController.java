@@ -5,6 +5,7 @@ import com.ekyc.api.session.step.StepEngine;
 import com.ekyc.contracts.api.ApiResponse;
 import jakarta.validation.Valid;
 import java.time.Instant;
+import java.util.List;
 import java.util.UUID;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -221,6 +222,92 @@ public class ResumeController {
     }
 
     /**
+     * Asks which banks a number has an application that could be picked up.
+     *
+     * <p><strong>THE CODE IS VERIFIED FIRST, AND THAT IS THE WHOLE POINT OF THIS ROUTE.</strong>
+     * The answer names the banks a phone number is known to — so without the code it would
+     * be an oracle: anybody who knew a customer's number could learn which banks that
+     * customer had applied to. The code is the proof that the caller is the customer, and
+     * the route is unreachable without it.
+     *
+     * <p><strong>AND THE ROUTE IS EXEMPT FROM THE SESSION TOKEN, FOR THE SAME REASON THE
+     * RESUME ROUTE IS.</strong> The customer who needs this route is the one who no longer
+     * has a token. The exemption list is a prefix list, so
+     * {@code /verify/v1/resume/continue/choices} is covered by the
+     * {@code /verify/v1/resume} entry in
+     * {@link com.ekyc.api.gateway.JwtAuthenticationFilter#VERIFY_EXEMPT_PATH_PREFIXES}.
+     *
+     * <p><strong>AND ONLY THE BANKS THE NUMBER HAS SOMETHING IN ARE NAMED.</strong> The
+     * list is built from the journeys the number resolves to, so a bank the customer has
+     * nothing in was never asked about. The names are read through a function that answers
+     * only for the ids it is given.
+     *
+     * @param request the number, and the code that proves it is theirs
+     * @return the banks, each with its id and its display name
+     */
+    @PostMapping("/resume/continue/choices")
+    public ResponseEntity<ApiResponse<ResumeController.ResumeChoicesResponse>> continuationChoices(
+            @Valid @RequestBody ResumeRequests.RequestResumeChoices request) {
+
+        // THE SAME PROOF AS THE CONTINUATION ITSELF, AND THE SAME VERIFICATION. The
+        // customer's code is verified against their number before the platform says
+        // anything about the banks behind it.
+        resumeService.verifyContinuationOtp(request.phoneNumber(), request.code());
+
+        List<ResumeContinuationService.BankChoice> choices =
+                continuationService.choicesFor(request.phoneNumber());
+
+        List<ResumeController.BankChoiceView> views = new java.util.ArrayList<>();
+
+        for (ResumeContinuationService.BankChoice choice : choices) {
+            views.add(new BankChoiceView(choice.clientId(), choice.displayName()));
+        }
+
+        return ResponseEntity.ok(ApiResponse.success(
+                new ResumeChoicesResponse(List.copyOf(views)),
+                CorrelationIdHolder.getOrCreate()));
+    }
+
+    /**
+     * Continues a journey in a bank the customer chose.
+     *
+     * <p><strong>THIS IS THE CONTINUATION ROUTE WITH A CHOICE ATTACHED.</strong> The
+     * customer verified their number, was offered the banks they have an application in,
+     * and picked one. So the continuation is made IN THAT BANK — and the bank narrows the
+     * search over the number's OWN journeys, rather than widening it.
+     *
+     * @param request the number, the code, and the chosen bank
+     * @return the journey, and what the customer may do with it
+     */
+    @PostMapping("/resume/continue/bank")
+    public ResponseEntity<ApiResponse<ResumeController.ContinuationResponse>> continueInBank(
+            @Valid @RequestBody ResumeRequests.ContinueInBank request) {
+
+        resumeService.verifyContinuationOtp(request.phoneNumber(), request.code());
+
+        ResumeContinuationService.Continuation continuation =
+                continuationService.findByPhone(request.phoneNumber(), request.clientId());
+
+        if (continuation.submitted()) {
+            throw new com.ekyc.api.session.SessionExceptions.Unprocessable(
+                    ResumeContinuationService.RESUME_ALREADY_SUBMITTED,
+                    "This application has already been submitted, so it cannot be opened "
+                            + "again. Its status is " + continuation.status() + ".",
+                    java.util.Map.of("status", String.valueOf(continuation.status())));
+        }
+
+        if (!continuation.resumable()) {
+            throw new com.ekyc.api.session.SessionExceptions.Unprocessable(
+                    ResumeContinuationService.RESUME_NOT_RESUMABLE,
+                    "This journey cannot be opened again. Start a new one to continue.",
+                    java.util.Map.of());
+        }
+
+        return ResponseEntity.ok(ApiResponse.success(
+                toContinuationResponse(continuation), CorrelationIdHolder.getOrCreate()));
+    }
+
+    /**
      * Builds the response to a continued journey.
      *
      * <p><strong>THE PROGRESS IS THE SAME SHAPE AS {@code GET /verify/v1/session}'S.</strong>
@@ -283,6 +370,38 @@ public class ResumeController {
      * @param ttlSeconds  how many seconds it is valid for
      */
     public record ResumeCodeIssuedResponse(Instant expiresAt, long ttlSeconds) {
+    }
+
+    /**
+     * The banks a number has an application that could be picked up.
+     *
+     * <p><strong>THE LIST MAY BE EMPTY, AND THAT IS NOT AN ERROR.</strong> A number with
+     * nothing to pick up has no banks to choose between, and the customer is told the same
+     * thing they would be told if the list were refused. The empty list is the honest
+     * answer; an error would tell a caller that something went wrong, which is not what
+     * happened.
+     *
+     * @param banks the banks, each with its id and its display name
+     */
+    public record ResumeChoicesResponse(List<BankChoiceView> banks) {
+        public ResumeChoicesResponse {
+            banks = banks == null ? List.of() : List.copyOf(banks);
+        }
+    }
+
+    /**
+     * One bank, in the customer's choice list.
+     *
+     * <p><strong>ONLY THE ID AND THE DISPLAY NAME.</strong> The id is what the customer
+     * chooses BY — it comes back in the next call. The name is what they read. There is no
+     * status, no contact address, no count of applications, no session id and no customer
+     * reference: the customer is choosing a bank to continue in, and nothing else about the
+     * bank or the application is offered.
+     *
+     * @param clientId    the tenant
+     * @param displayName the bank's display name
+     */
+    public record BankChoiceView(UUID clientId, String displayName) {
     }
 
     /**

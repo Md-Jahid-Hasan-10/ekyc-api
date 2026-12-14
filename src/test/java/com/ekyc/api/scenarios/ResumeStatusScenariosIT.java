@@ -265,7 +265,8 @@ class ResumeStatusScenariosIT {
                 stepEngine,
                 sessionScope,
                 applicationStatusRepository,
-                recordScope);
+                recordScope,
+                new com.ekyc.api.session.resume.ResumeClientNamesRepository(sessionTemplate));
 
         // THE BANK'S SIDE — the real decision path.
         JdbcTemplate workflowTemplate = new JdbcTemplate(workflowDataSource);

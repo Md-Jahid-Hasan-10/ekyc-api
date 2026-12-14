@@ -761,7 +761,7 @@ public class StepEngine {
                     recorded.get().attempts(), definition.maxAttempts(), outcome.reasonCode(),
                     outcome.providerName(), outcome.modelVersion(),
                     outcome.status().isPassed(), null, List.of(), List.of(), "",
-                    alreadyCompleted, Map.of()),
+                    alreadyCompleted, Map.of(), null, null),
                     outcome.resultJson());
         });
 
@@ -826,7 +826,9 @@ public class StepEngine {
                 ocrFields(attempt.resultJson()),
                 attempt.resultJson(),
                 attempt.alreadyCompleted(),
-                savedData(clientId, sessionId));
+                savedData(clientId, sessionId),
+                attempt.existingSessionId(),
+                attempt.existingSessionToken());
     }
 
     /**
@@ -1761,6 +1763,10 @@ public class StepEngine {
      * @param alreadyCompleted whether the step had ALREADY been completed and this
      *                          submission overwrote it — false for an ordinary attempt
      * @param savedData     the saved answers, keyed by step type
+     * @param existingSessionId the session this number's live journey already lives in, or
+     *                          null when there is none
+     * @param existingSessionToken the fresh credential for that live journey, or null when
+     *                             there is none
      */
     public record StepAttempt(
             StepType stepType,
@@ -1776,7 +1782,9 @@ public class StepEngine {
             List<OcrField> ocrFields,
             @com.fasterxml.jackson.annotation.JsonIgnore String resultJson,
             boolean alreadyCompleted,
-            Map<String, Object> savedData) {
+            Map<String, Object> savedData,
+            java.util.UUID existingSessionId,
+            String existingSessionToken) {
 
         public StepAttempt {
             completedSteps = completedSteps == null ? List.of() : List.copyOf(completedSteps);
@@ -1794,7 +1802,8 @@ public class StepEngine {
         public StepAttempt withResultJson(String resultJson) {
             return new StepAttempt(stepType, status, attempts, maxAttempts, reasonCode,
                     providerName, modelVersion, passed, nextStep, completedSteps, ocrFields,
-                    resultJson, alreadyCompleted, savedData);
+                    resultJson, alreadyCompleted, savedData, existingSessionId,
+                    existingSessionToken);
         }
     }
 

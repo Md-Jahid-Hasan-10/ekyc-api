@@ -100,11 +100,32 @@ import org.springframework.web.bind.annotation.RestControllerAdvice;
  * missing resources, not platform faults: a tenant administrator who closed a branch
  * twice was told the platform had an internal error, and the console could not tell a
  * rule from a fault.
+ *
+ * <p><strong>AND SO ARE THE TWO CONTROLLERS THAT ANSWER "WHICH BANK IS THIS?" AND
+ * "START A CUSTOMER'S JOURNEY".</strong> {@link TenantIdentityController} refuses a
+ * request with no staff token, and {@link DashboardSessionController} refuses a request
+ * with no staff token and a customer reference it cannot accept. Both are rules, and both
+ * would have been answered {@code 500 internal.error} — telling a bank employee the
+ * platform had an internal fault when the truth was that their token was missing.
+ *
+ * <p><strong>THE SECOND ONE IS OUTSIDE THIS PACKAGE, AND THAT IS WHY IT WAS MISSED.</strong>
+ * The dashboard's session door lives in {@code session/dashboard}, so a scan of this
+ * package alone would never have found it. The check that finds these now searches the
+ * WHOLE source tree, not this package.
+ *
+ * <p><strong>AND THE WIDER SCAN FOUND A THIRD, WHICH WAS NOT PART OF ANY CHANGE.</strong>
+ * The risk-option administrator refuses a change that breaks a risk rule by name, and
+ * it was answering {@code 500 internal.error} — telling a tenant administrator the
+ * platform had an internal fault when the truth was that their risk option was wrong.
+ * It had been that way since it was written; the narrow scan simply could not see it.
  */
 @RestControllerAdvice(assignableTypes = {ClientController.class, PlatformClientController.class,
         KycStepsController.class, BranchController.class,
         com.ekyc.api.risk.RiskMatrixController.class,
-        com.ekyc.api.risk.RiskScoreController.class})
+        com.ekyc.api.risk.RiskScoreController.class,
+        com.ekyc.api.risk.RiskOptionAdminController.class,
+        TenantIdentityController.class,
+        com.ekyc.api.session.dashboard.DashboardSessionController.class})
 @Order(Ordered.HIGHEST_PRECEDENCE + 100)
 public class ClientExceptionHandler {
 

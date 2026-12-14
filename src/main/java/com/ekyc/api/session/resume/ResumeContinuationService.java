@@ -148,15 +148,25 @@ public class ResumeContinuationService {
      */
     private final RecordTenantScope recordTenantScope;
 
+    /**
+     * The banks' display names, for the customer who may choose between two of them.
+     *
+     * <p><strong>THE NAMES COME FROM THE OTHER SIDE OF THE SCHEMA BOUNDARY, THROUGH A
+     * ONE-FUNCTION-WIDE DOOR.</strong> See {@link ResumeClientNamesRepository}.
+     */
+    private final ResumeClientNamesRepository clientNamesRepository;
+
     public ResumeContinuationService(ResumeRepository repository, StepEngine stepEngine,
             SessionTenantScope tenantScope,
             ApplicationStatusRepository applicationStatusRepository,
-            RecordTenantScope recordTenantScope) {
+            RecordTenantScope recordTenantScope,
+            ResumeClientNamesRepository clientNamesRepository) {
         this.repository = repository;
         this.stepEngine = stepEngine;
         this.tenantScope = tenantScope;
         this.applicationStatusRepository = applicationStatusRepository;
         this.recordTenantScope = recordTenantScope;
+        this.clientNamesRepository = clientNamesRepository;
     }
 
     /**
@@ -172,6 +182,32 @@ public class ResumeContinuationService {
      * @return the journey, and what the customer may do with it
      */
     public Continuation findByPhone(String phone) {
+        return findByPhone(phone, null);
+    }
+
+    /**
+     * Finds the journey a verified phone number belongs to, and says what can be done
+     * with it.
+     *
+     * <p><strong>AND THE CUSTOMER MAY HAVE SAID WHICH BANK.</strong> A phone number can be
+     * bound to an unfinished application in more than one bank — the same person may be
+     * opening an account at two of them. When that is the case, the platform does not pick
+     * for the customer: it offers the choice, and the customer chooses. So this method takes
+     * the bank the customer chose, and when there is no choice to make the chosen bank is
+     * {@code null} and the newest live journey wins.
+     *
+     * <p><strong>AND A CHOSEN BANK THAT THE NUMBER HAS NOTHING IN IS REFUSED, NOT HONOURED.</strong>
+     * The chosen tenant is not a tenant the caller may reach into — it narrows a search over
+     * the journeys THIS number is bound to, and it cannot make the search reach a journey it
+     * would not otherwise have reached. So naming a bank the number has nothing in finds
+     * nothing, and the customer is told the same thing they would be told if they had named
+     * no bank at all.
+     *
+     * @param phone     the number, as the customer typed it
+     * @param chosenClientId the bank the customer chose, or null when there was no choice
+     * @return the journey, and what the customer may do with it
+     */
+    public Continuation findByPhone(String phone, UUID chosenClientId) {
         String normalised = normalisePhone(phone);
         String phoneHash = FieldEncryptionService.hash(normalised);
 
@@ -198,7 +234,15 @@ public class ResumeContinuationService {
         // older ones are history. So the loop takes the FIRST resumable candidate and
         // stops; it does not take the last, because the last is the oldest and the
         // oldest is not what the customer came back for.
+        //
+        // AND THE CHOSEN BANK NARROWS THE LOOP, IT DOES NOT WIDEN IT. A candidate in
+        // another bank is skipped rather than picked, so the customer's choice is honoured
+        // without the choice ever reaching a journey it could not have reached anyway.
         for (ResumeRepository.PhoneSession candidate : candidates) {
+            if (chosenClientId != null && !chosenClientId.equals(candidate.clientId())) {
+                continue;
+            }
+
             Optional<Continuation> outcome = examine(candidate);
 
             if (outcome.isPresent()) {
@@ -212,6 +256,10 @@ public class ResumeContinuationService {
         //
         // So the DECIDED candidates are reported, and the message names the status.
         for (ResumeRepository.PhoneSession candidate : candidates) {
+            if (chosenClientId != null && !chosenClientId.equals(candidate.clientId())) {
+                continue;
+            }
+
             if (!isDecided(candidate.status())) {
                 continue;
             }
@@ -234,6 +282,10 @@ public class ResumeContinuationService {
         // window has closed, because that is the more common of the two and the more
         // actionable.
         for (ResumeRepository.PhoneSession candidate : candidates) {
+            if (chosenClientId != null && !chosenClientId.equals(candidate.clientId())) {
+                continue;
+            }
+
             if (isExpired(candidate, Instant.now())) {
                 log.info("A continuation was refused — session {} has expired.",
                         candidate.sessionId());
@@ -244,6 +296,117 @@ public class ResumeContinuationService {
         log.info("A continuation was refused — the bound journey is not in a resumable "
                 + "state.");
         return Continuation.notResumable();
+    }
+
+    /**
+     * The banks where this number has an application that could be picked up.
+     *
+     * <p><strong>ONLY THE BANKS WHERE THE NUMBER HAS AN UNFINISHED APPLICATION ARE NAMED.</strong>
+     * A bank the number has nothing in is not named, not shown, and not counted — so the
+     * customer is never offered a choice between banks that are not theirs. That is
+     * structural: the list is built from the journeys the number resolves to, so a bank that
+     * appears in it is a bank the number is already at.
+     *
+     * <p><strong>AND IT IS CALLED AFTER THE CUSTOMER HAS PROVED THE NUMBER IS THEIRS.</strong>
+     * The caller has verified a code sent to that number. Before that proof, this method
+     * would be an oracle — it would say which banks a number is known to — so it is not
+     * reachable before it.
+     *
+     * <p><strong>ONE ENTRY PER BANK, NOT ONE PER JOURNEY.</strong> A number may be bound to
+     * several journeys in one bank over time; the customer chooses a BANK, so the bank
+     * appears once. The newest live journey in it is the one that will be continued.
+     *
+     * @param phone the number, as the customer typed it
+     * @return the banks, each with its id and its display name
+     */
+    public List<BankChoice> choicesFor(String phone) {
+        String normalised = normalisePhone(phone);
+        String phoneHash = FieldEncryptionService.hash(normalised);
+
+        List<ResumeRepository.PhoneSession> candidates =
+                repository.findSessionsByPhoneHashAllStatuses(phoneHash);
+
+        if (candidates.isEmpty()) {
+            return List.of();
+        }
+
+        // THE NEWEST LIVE JOURNEY PER BANK.
+        //
+        // The candidates arrive newest first, so the first live one for a bank is that
+        // bank's current journey, and the older ones are its history. A bank with no live
+        // journey is not a choice — there is nothing to pick up there — so it is skipped
+        // rather than offered and then refused.
+        java.util.Map<UUID, ResumeRepository.PhoneSession> livePerBank =
+                new java.util.LinkedHashMap<>();
+
+        for (ResumeRepository.PhoneSession candidate : candidates) {
+            if (!isResumable(candidate.status())) {
+                continue;
+            }
+
+            if (isExpired(candidate, Instant.now())) {
+                continue;
+            }
+
+            livePerBank.putIfAbsent(candidate.clientId(), candidate);
+        }
+
+        if (livePerBank.isEmpty()) {
+            return List.of();
+        }
+
+        // THE NAMES ARE READ FOR THE BANKS THE NUMBER RESOLVED TO, AND FOR NO OTHERS.
+        //
+        // The ids are handed to the function as they are — the function answers only for
+        // the ids it is given, so a bank the customer has nothing in is never even asked
+        // about.
+        java.util.Map<UUID, String> names = clientNamesRepository.namesFor(
+                List.copyOf(livePerBank.keySet()));
+
+        List<BankChoice> choices = new java.util.ArrayList<>();
+
+        for (java.util.Map.Entry<UUID, ResumeRepository.PhoneSession> entry
+                : livePerBank.entrySet()) {
+
+            String displayName = names.get(entry.getKey());
+
+            if (displayName == null || displayName.isBlank()) {
+                // A BANK WITHOUT A NAME IS NOT A CHOICE. The customer cannot choose
+                // between a bank they cannot see, and a nameless entry would be a row
+                // with a uuid in it. So the bank is skipped.
+                log.info("A continuation choice was skipped — the bank {} has no display name.",
+                        entry.getKey());
+                continue;
+            }
+
+            choices.add(new BankChoice(entry.getKey(), displayName));
+        }
+
+        // THE BANKS ARE ALPHABETICAL, AND THAT IS THE CUSTOMER'S ONLY GUIDE.
+        //
+        // The newest-first order would be the platform's order, and it means nothing to a
+        // person choosing between two banks. The display name is what they recognise, so
+        // the list is sorted by it.
+        choices.sort(java.util.Comparator.comparing(BankChoice::displayName));
+
+        log.info("A continuation was asked for and {} bank(s) could be picked up.",
+                choices.size());
+
+        return List.copyOf(choices);
+    }
+
+    /**
+     * A bank the customer may pick up their application in.
+     *
+     * <p><strong>ONLY THE DISPLAY NAME, AND THE TENANT'S ID.</strong> The id is what the
+     * customer chooses BY — it comes back in the next call to narrow the search. The name is
+     * what they read. Nothing else about the bank is offered: not its status, not its
+     * contact address, not how many applications it holds.
+     *
+     * @param clientId    the tenant
+     * @param displayName the bank's display name
+     */
+    public record BankChoice(UUID clientId, String displayName) {
     }
 
     /**

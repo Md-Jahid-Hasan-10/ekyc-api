@@ -247,13 +247,24 @@ class ErrorMappingIT {
     @Test
     @DisplayName("every controller that throws a client exception is in the advice's scope list")
     void everyControllerThatThrowsAClientExceptionIsInTheScopeList() throws Exception {
-        Path sourceRoot = Path.of("src/main/java/com/ekyc/api/client");
+        // THE WHOLE SOURCE TREE, NOT ONE PACKAGE.
+        //
+        // The scan used to read only `com/ekyc/api/client`, which meant a controller
+        // OUTSIDE that package could throw a client exception and never be found. The
+        // dashboard's session door does exactly that — it lives in `session/dashboard` and
+        // refuses a missing staff token and an unacceptable customer reference by name —
+        // and it was answered `500 internal.error` rather than the 422 it was designed
+        // for, with nothing in the suite to notice.
+        //
+        // A scan that only covers the package the advice happens to live in is a scan
+        // with a hole in it the shape of the package boundary.
+        Path sourceRoot = Path.of("src/main/java/com/ekyc/api");
         assertThat(Files.isDirectory(sourceRoot))
                 .as("the source root must be reachable for this check to mean anything")
                 .isTrue();
 
         List<String> throwingControllers = new ArrayList<>();
-        try (Stream<Path> files = Files.list(sourceRoot)) {
+        try (Stream<Path> files = Files.walk(sourceRoot)) {
             for (Path file : files.filter(p -> p.getFileName().toString().endsWith("Controller.java"))
                     .toList()) {
                 String source = Files.readString(file);

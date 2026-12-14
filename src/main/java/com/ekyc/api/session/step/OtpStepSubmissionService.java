@@ -208,7 +208,9 @@ public class OtpStepSubmissionService {
                 List.of(),
                 "",
                 alreadyCompleted,
-                saved);
+                saved,
+                outcome.existingSessionId(),
+                outcome.existingSessionToken());
     }
 
     /**

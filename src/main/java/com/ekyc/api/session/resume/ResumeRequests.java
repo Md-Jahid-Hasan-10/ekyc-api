@@ -2,6 +2,7 @@ package com.ekyc.api.session.resume;
 
 import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.Size;
+import java.util.UUID;
 
 /**
  * The resume endpoint's request bodies.
@@ -87,5 +88,48 @@ public final class ResumeRequests {
             @NotBlank(message = "token is required")
             @Size(max = 128, message = "token must be at most 128 characters")
             String token) {
+    }
+
+    /**
+     * The request that asks which banks a number has an application in.
+     *
+     * <p><strong>IT CARRIES A CODE, AND THE CODE IS THE PROOF.</strong> This request asks
+     * the platform to name the banks a number is known to — and that answer is an oracle if
+     * it is given to anyone who merely knows the number. So the number alone is not enough:
+     * the caller must also present the code that was sent to that number.
+     *
+     * @param phoneNumber the number, as the customer typed it
+     * @param code        the code, as the customer typed it
+     */
+    public record RequestResumeChoices(
+            @NotBlank(message = "phoneNumber is required")
+            @Size(max = 32, message = "phoneNumber must be at most 32 characters")
+            String phoneNumber,
+            @NotBlank(message = "code is required")
+            @Size(max = 32, message = "code must be at most 32 characters")
+            String code) {
+    }
+
+    /**
+     * The request that continues a journey in a bank the customer chose.
+     *
+     * <p><strong>THE CHOSEN BANK IS OPTIONAL, AND IT NARROWS RATHER THAN WIDENS.</strong> A
+     * number with one live application needs no choice, so the field may be absent — and
+     * the platform then continues the newest live journey. When it is present it selects
+     * WHICH of the number's own applications is continued; it cannot reach an application
+     * the number was not already bound to.
+     *
+     * @param phoneNumber the number, as the customer typed it
+     * @param code        the code, as the customer typed it
+     * @param clientId    the bank the customer chose, or null when there was no choice
+     */
+    public record ContinueInBank(
+            @NotBlank(message = "phoneNumber is required")
+            @Size(max = 32, message = "phoneNumber must be at most 32 characters")
+            String phoneNumber,
+            @NotBlank(message = "code is required")
+            @Size(max = 32, message = "code must be at most 32 characters")
+            String code,
+            UUID clientId) {
     }
 }

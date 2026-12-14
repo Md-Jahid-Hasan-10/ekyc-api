@@ -443,9 +443,7 @@ class StepPayloadValidatorTest {
                     {
                       "currency": "BDT",
                       "initialDeposit": 5000,
-                      "modeOfOperation": "SINGLE",
-                      "statementPreference": "E_STATEMENT",
-                      "smsAlert": true
+                      "modeOfOperation": "SINGLE"
                     }
                     """);
         }
@@ -456,9 +454,7 @@ class StepPayloadValidatorTest {
             assertAccepted(StepType.ACCOUNT_INFORMATION, """
                     {
                       "initialDeposit": 5000,
-                      "modeOfOperation": "SINGLE",
-                      "statementPreference": "PAPER",
-                      "smsAlert": false
+                      "modeOfOperation": "SINGLE"
                     }
                     """);
         }
@@ -498,16 +494,22 @@ class StepPayloadValidatorTest {
         }
 
         @Test
-        @DisplayName("refuses a statement preference that is neither electronic nor paper")
-        void refusesABadStatementPreference() {
-            assertRefused(StepType.ACCOUNT_INFORMATION,
-                    "{\"statementPreference\": \"EMAIL\"}", "statementPreference");
-        }
-
-        @Test
-        @DisplayName("refuses an SMS alert that is neither yes nor no")
-        void refusesANonBooleanAlert() {
-            assertRefused(StepType.ACCOUNT_INFORMATION, "{\"smsAlert\": \"maybe\"}", "smsAlert");
+        @DisplayName("does not validate the questions the step no longer asks")
+        void doesNotValidateTheRemovedQuestions() {
+            // THE STATEMENT PREFERENCE AND THE SMS ALERT ARE NOT ASKED ANY MORE.
+            //
+            // <p><strong>THE PLATFORM DOES NOT VALIDATE THEM.</strong> The step does not
+            // pose the questions, so a submission carrying them is carrying an answer the
+            // customer was never asked to give — and refusing a payload for a question
+            // the platform no longer poses would be refusing the platform's own customer.
+            //
+            // <p><strong>AND THE OLD ANSWERS STILL LOAD.</strong> An application answered
+            // before the removal still carries both values, and the dashboard still shows
+            // them — that is the bank's record of what the customer said then. Nothing is
+            // deleted and nothing is rewritten, so a payload carrying them is ACCEPTED
+            // rather than refused.
+            assertAccepted(StepType.ACCOUNT_INFORMATION,
+                    "{\"statementPreference\": \"EMAIL\", \"smsAlert\": \"maybe\"}");
         }
     }
 
@@ -644,41 +646,19 @@ class StepPayloadValidatorTest {
     // ---------------------------------------------------------------------
 
     @Nested
-    @DisplayName("the services and the terms")
+    @DisplayName("the three services")
     class ServiceEnrollment {
 
         @Test
-        @DisplayName("accepts a full set of choices with the terms accepted")
+        @DisplayName("accepts the three services, each answered either way")
         void acceptsAFullSet() {
             assertAccepted(StepType.SERVICE_ENROLLMENT, """
                     {
                       "internetBanking": true,
-                      "mobileBanking": true,
                       "debitCard": true,
-                      "smsBanking": false,
-                      "eStatement": true,
-                      "termsAccepted": true
+                      "cheque": false
                     }
                     """);
-        }
-
-        @Test
-        @DisplayName("refuses the whole set when the terms were not accepted")
-        void refusesUnacceptedTerms() {
-            // THE TICK IS WHAT THE BANK HOLDS AS THE CUSTOMER'S AGREEMENT, AND A
-            // PRE-TICKED BOX IS NOT AN AGREEMENT.
-            Map<String, String> errors = errorsFor(StepType.SERVICE_ENROLLMENT, """
-                    {
-                      "internetBanking": true,
-                      "mobileBanking": true,
-                      "debitCard": true,
-                      "smsBanking": false,
-                      "eStatement": true,
-                      "termsAccepted": false
-                    }
-                    """, Map.of());
-
-            assertThat(errors).containsKey("termsAccepted");
         }
 
         @Test
@@ -689,14 +669,11 @@ class StepPayloadValidatorTest {
             Map<String, String> errors = errorsFor(StepType.SERVICE_ENROLLMENT, """
                     {
                       "internetBanking": true,
-                      "mobileBanking": true,
-                      "debitCard": true,
-                      "smsBanking": false,
-                      "eStatement": true
+                      "debitCard": true
                     }
                     """, Map.of());
 
-            assertThat(errors).containsKey("termsAccepted");
+            assertThat(errors).containsKey("cheque");
         }
 
         @Test
@@ -705,13 +682,29 @@ class StepPayloadValidatorTest {
             assertRefused(StepType.SERVICE_ENROLLMENT, """
                     {
                       "internetBanking": "yes please",
-                      "mobileBanking": true,
                       "debitCard": true,
+                      "cheque": false
+                    }
+                    """, "internetBanking");
+        }
+
+        @Test
+        @DisplayName("does NOT validate the removed questions")
+        void doesNotValidateTheRemovedQuestions() {
+            // THE REMOVED QUESTIONS ARE NOT REFUSED — THEY ARE IGNORED. AN APPLICATION
+            // ANSWERED BEFORE THE REMOVAL CARRIES THEM, AND THE PLATFORM MUST NOT
+            // REFUSE A CUSTOMER'S OWN EARLIER ANSWERS.
+            assertAccepted(StepType.SERVICE_ENROLLMENT, """
+                    {
+                      "internetBanking": true,
+                      "debitCard": true,
+                      "cheque": false,
+                      "mobileBanking": true,
                       "smsBanking": false,
                       "eStatement": true,
                       "termsAccepted": true
                     }
-                    """, "internetBanking");
+                    """);
         }
     }
 
@@ -887,6 +880,6 @@ class StepPayloadValidatorTest {
                 () -> validator.validate(StepType.SERVICE_ENROLLMENT,
                         "{\"internetBanking\": \"maybe\"}", new HashMap<>()));
 
-        assertThat(refusal.getMessage()).contains("termsAccepted");
+        assertThat(refusal.getMessage()).contains("cheque");
     }
 }

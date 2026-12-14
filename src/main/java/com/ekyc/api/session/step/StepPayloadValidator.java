@@ -69,11 +69,6 @@ public class StepPayloadValidator {
     private static final Set<String> MODE_OF_OPERATION = Set.of("SINGLE", "JOINT");
 
     /**
-     * The permitted statement preferences.
-     */
-    private static final Set<String> STATEMENT_PREFERENCES = Set.of("E_STATEMENT", "PAPER");
-
-    /**
      * The permitted genders.
      */
     private static final Set<String> GENDERS = Set.of("MALE", "FEMALE", "OTHER");
@@ -510,14 +505,18 @@ public class StepPayloadValidator {
             errors.put("modeOfOperation", "must be either SINGLE or JOINT");
         }
 
-        String statement = optionalText(node, "statementPreference");
-        if (statement != null && !STATEMENT_PREFERENCES.contains(statement.toUpperCase())) {
-            errors.put("statementPreference", "must be either E_STATEMENT or PAPER");
-        }
-
-        if (node.has("smsAlert")) {
-            requireBoolean(node, "smsAlert", errors);
-        }
+        // THE STATEMENT PREFERENCE AND THE SMS ALERT ARE NOT ASKED ANY MORE.
+        //
+        // <p><strong>THEY WERE REMOVED FROM THE STEP, SO THE PLATFORM DOES NOT VALIDATE
+        // THEM.</strong> The step does not ask the customer for them, so a submission
+        // carrying them is carrying an answer the customer was never asked to give — and
+        // validating it would make the platform refuse a payload for a question it no
+        // longer poses.
+        //
+        // <p><strong>AND THE OLD ANSWERS STAY READABLE.</strong> An application answered
+        // before the removal still carries both values, and the dashboard still shows
+        // them — that is the bank's record of what the customer said then. Nothing is
+        // deleted and nothing is rewritten.
     }
 
     // ---------------------------------------------------------------------
@@ -639,9 +638,21 @@ public class StepPayloadValidator {
     /**
      * Validates the service choices.
      *
-     * <p><strong>THE TERMS MUST BE ACCEPTED.</strong> Not "the terms must be read" — the
-     * customer has to tick the box, because the tick is what the bank holds as the
-     * customer's agreement, and a pre-ticked box is not an agreement.
+     * <p><strong>THE STEP ASKS THREE QUESTIONS, AND THIS IS THE WHOLE OF IT.</strong>
+     * Internet banking, debit card and cheque — each answered either way. The customer
+     * may want internet banking but not a debit card, so each is a boolean rather than a
+     * box that may be left empty, and each is REQUIRED: a service left unanswered is a
+     * service the platform does not know about.
+     *
+     * <p><strong>AND THE TERMS ARE NOT ASKED ANY MORE.</strong> The terms box was
+     * removed from the step, so the platform does not require it — and it does not
+     * REFUSE a payload that carries one either. An application answered before the
+     * removal still carries the value, and that is the bank's record of what the
+     * customer said then: nothing is deleted and nothing is rewritten.
+     *
+     * <p><strong>AND THE SAME IS TRUE OF THE REMOVED SERVICES.</strong> Mobile banking,
+     * SMS banking and the e-statement are not validated, so an old application carrying
+     * them still loads.
      */
     private void validateServiceEnrollment(String resultJson, Map<String, String> errors) {
 
@@ -651,19 +662,8 @@ public class StepPayloadValidator {
         }
 
         requireBoolean(node, "internetBanking", errors);
-        requireBoolean(node, "mobileBanking", errors);
         requireBoolean(node, "debitCard", errors);
-        requireBoolean(node, "smsBanking", errors);
-        requireBoolean(node, "eStatement", errors);
-
-        JsonNode terms = node.get("termsAccepted");
-        if (terms == null || terms.isNull()) {
-            errors.put("termsAccepted", "is required");
-        } else if (!terms.isBoolean()) {
-            errors.put("termsAccepted", "must be true or false");
-        } else if (!terms.asBoolean()) {
-            errors.put("termsAccepted", "must be accepted before the application can be sent");
-        }
+        requireBoolean(node, "cheque", errors);
     }
 
     // ---------------------------------------------------------------------

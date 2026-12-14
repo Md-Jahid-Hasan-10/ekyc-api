@@ -3,6 +3,7 @@ package com.ekyc.api.session.otp;
 import com.ekyc.api.session.FieldEncryptionService;
 import com.ekyc.api.session.SessionExceptions;
 import com.ekyc.api.session.SessionTenantScope;
+import com.ekyc.api.session.duplicate.NationalPhoneNormaliser;
 import com.ekyc.api.session.step.SessionStepRepository;
 import com.ekyc.api.session.step.StepOutcomeParser;
 import com.ekyc.api.session.step.StepStatus;
@@ -137,6 +138,17 @@ public class OtpService {
     private final SessionStepRepository stepRepository;
 
     /**
+     * The one-KYC-per-bank rule.
+     *
+     * <p><strong>IT IS NULLABLE, AND NULL MEANS THE RULE IS NOT ENFORCED HERE.</strong>
+     * The rule is a property of the customer journey, and this service is also the
+     * EMAIL channel's service — and an email address is not a mobile number, and the
+     * rule is about mobile numbers. So the check is made only for the phone channel, and
+     * only when the rule is present.
+     */
+    private final com.ekyc.api.session.duplicate.DuplicateKycService duplicateKyc;
+
+    /**
      * The session's events, written to the outbox.
      *
      * <p><strong>THE OTP STEP COMPLETES A STEP, SO IT PUBLISHES A STEP EVENT.</strong>
@@ -181,7 +193,7 @@ public class OtpService {
             SessionTenantScope tenantScope,
             SessionStepRepository stepRepository) {
         this(repository, sender, codeGenerator, properties, encryption, tenantScope,
-                stepRepository, null);
+                stepRepository, null, null);
     }
 
     /**
@@ -202,6 +214,31 @@ public class OtpService {
             SessionTenantScope tenantScope,
             SessionStepRepository stepRepository,
             com.ekyc.api.session.SessionOutboxWriter outboxWriter) {
+        this(repository, sender, codeGenerator, properties, encryption, tenantScope,
+                stepRepository, outboxWriter, null);
+    }
+
+    /**
+     * Creates an OTP service that enforces the one-KYC-per-bank rule.
+     *
+     * <p>This is the constructor Spring uses when the rule is enabled. The rule is a
+     * separate bean so that a service built without it — the unit tests, and the paths
+     * that are not about a customer's phone — is not silently given the rule by a
+     * half-initialised dependency.
+     *
+     * @param outboxWriter      the outbox writer
+     * @param duplicateKyc      the one-KYC-per-bank rule
+     */
+    public OtpService(
+            OtpRepository repository,
+            OtpSender sender,
+            OtpCodeGenerator codeGenerator,
+            OtpProperties properties,
+            FieldEncryptionService encryption,
+            SessionTenantScope tenantScope,
+            SessionStepRepository stepRepository,
+            com.ekyc.api.session.SessionOutboxWriter outboxWriter,
+            com.ekyc.api.session.duplicate.DuplicateKycService duplicateKyc) {
         this.repository = repository;
         this.sender = sender;
         this.codeGenerator = codeGenerator;
@@ -210,6 +247,7 @@ public class OtpService {
         this.tenantScope = tenantScope;
         this.stepRepository = stepRepository;
         this.outboxWriter = outboxWriter;
+        this.duplicateKyc = duplicateKyc;
     }
 
     /**
@@ -349,15 +387,19 @@ public class OtpService {
             // THE ADDRESS IS RECORDED ON THE SESSION.
             //
             // The platform has to be able to SEND to this address, and the only record of
-            // what was sent to is the address that was sent to. The three columns say
-            // what each one is for: the hash for lookup, the ciphertext for sending, the
-            // masked form for showing.
-            // THE ADDRESS IS RECORDED ON THE SESSION.
-            //
-            // The platform has to be able to SEND to this address, and the only record of
             // what was sent to is the address that was sent to. The three forms are what
             // each column is for: the hash for lookup, the ciphertext for sending, the
             // masked form for showing.
+            //
+            // AND THE NATIONAL FORM IS NOT RECORDED HERE.
+            //
+            // The national form answers a different question — "is this the same
+            // person?" — and the one-KYC-per-bank rule is enforced on it. But it is
+            // written to the BINDING TABLE, and only after the customer has PROVED the
+            // number. Writing it here, on the session row, meant the rule's unique
+            // constraint fired at ISSUE time — before the platform is allowed to decide
+            // anything — and a customer who was going to be told "you already have a KYC
+            // here" got a database exception instead.
             repository.recordAddress(clientId, sessionId, channel, normalised,
                     FieldEncryptionService.hash(normalised),
                     encryption.encrypt(normalised),
@@ -546,7 +588,7 @@ public class OtpService {
             return new OtpOutcome(channel, null, null, false,
                     new SessionExceptions.Unprocessable(OTP_INVALID,
                             "That code is not correct. Check it and try again.",
-                            Map.of("channel", channel.purpose())));
+                            Map.of("channel", channel.purpose())), null, null);
         }
 
         Instant now = Instant.now();
@@ -568,7 +610,7 @@ public class OtpService {
                 decide(clientId, sessionId, channel, codeHash, code.trim(), now));
 
         if (outcome.refusal() != null) {
-            return new OtpOutcome(channel, null, null, false, outcome.refusal());
+            return new OtpOutcome(channel, null, null, false, outcome.refusal(), null, null);
         }
 
         if (outcome.alreadyConfirmed()) {
@@ -576,14 +618,16 @@ public class OtpService {
                     + "submitted code was the right one, so the contact stands.", sessionId,
                     channel);
             return new OtpOutcome(channel, outcome.verified().masked(),
-                    outcome.verified().hash(), true, null);
+                    outcome.verified().hash(), true, null, outcome.existingSessionId(),
+                    outcome.existingSessionToken());
         }
 
         log.info("OTP verified for session {} on the {} channel — the contact is confirmed.",
                 sessionId, channel);
 
         return new OtpOutcome(channel, outcome.verified().masked(),
-                outcome.verified().hash(), false, null);
+                outcome.verified().hash(), false, null, outcome.existingSessionId(),
+                outcome.existingSessionToken());
     }
 
     /**
@@ -725,7 +769,9 @@ public class OtpService {
                         new OtpVerified(channel, confirmed.get().masked(),
                                 confirmed.get().hash()),
                         null,
-                        true);
+                        true,
+                        null,
+                        null);
             }
 
             if (!current.expiresAt().isAfter(now)) {
@@ -837,6 +883,109 @@ public class OtpService {
         int attemptNumber = repository.nextAttemptNumber(sessionId, channel);
         repository.recordAttempt(clientId, sessionId, channel, attemptNumber, true);
 
+        // THE LIVE JOURNEY THIS NUMBER ALREADY BELONGS TO, IF ANY.
+        //
+        // <p><strong>IT IS NULL UNTIL THE RULE FINDS ONE.</strong> The rule runs below,
+        // and it is the only thing that knows about another journey. So this is a local
+        // that the rule fills in, and the outcome carries it out.
+        UUID existingSessionId = null;
+
+        // THE FRESH CREDENTIAL FOR THAT JOURNEY, IF ONE WAS HANDED OVER.
+        String existingSessionToken = null;
+
+        // THE ONE-KYC-PER-BANK RULE, AND IT IS DECIDED HERE.
+        //
+        // <p><strong>WHY HERE AND NOT AT SESSION CREATION.</strong> The rule is about a
+        // MOBILE NUMBER, and the platform does not know the number until the customer has
+        // given it — and does not know it is THEIRS until the customer has proved it.
+        // Deciding the rule before the proof would mean asking "does this number have an
+        // application here?" about a number the caller has not proved they own, which is
+        // a phone-number enumeration oracle: anybody who knew a customer's number could
+        // learn that the customer banks here.
+        //
+        // <p><strong>SO THE CHECK RUNS AFTER THE CODE IS ACCEPTED.</strong> The code IS
+        // the proof, and the check happens the moment the proof is in.
+        //
+        // <p><strong>AND IT IS BEFORE THE STEP IS COMPLETED.</strong> The step's
+        // completion is what makes the journey continuable, so a refusal here leaves the
+        // journey NOT started — which is right: the customer is not going to continue it.
+        //
+        // <p><strong>AND ONLY FOR THE PHONE CHANNEL.</strong> An email address is not a
+        // mobile number, and the rule is about mobile numbers.
+        if (channel == OtpChannel.PHONE && duplicateKyc != null) {
+            // THE NATIONAL FORM, COMPUTED FROM THE NUMBER THE PLATFORM SENT TO.
+            //
+            // The number itself is decrypted from the session row for exactly this
+            // moment. It is not logged, and it is not stored in this form — only its
+            // hash is, and only after the rule has decided.
+            String nationalForm = NationalPhoneNormaliser.toNationalForm(
+                    encryption.decrypt(binding.get().ciphertext()));
+
+            String nationalHash = FieldEncryptionService.hash(nationalForm);
+
+            com.ekyc.api.session.duplicate.DuplicateKycService.Decision decision =
+                    duplicateKyc.decide(clientId, nationalHash, sessionId, now);
+
+            if (decision.isBlocked()) {
+                // THE BANK ALREADY HOLDS AN APPLICATION FOR THIS NUMBER. The customer is
+                // not started again, and the application is not reopened.
+                //
+                // <p><strong>THE REFUSAL IS THROWN OUTSIDE THE SCOPE.</strong> The scope
+                // commits and the refusal is raised afterwards, so the attempt counter and
+                // the attempt log survive it — a customer who proved their number is not
+                // a customer who guessed a code, and the budget is for guessing.
+                return refused(com.ekyc.api.session.duplicate.DuplicateKycService
+                        .alreadyCompleted(decision.blocked().orElse(null)));
+            }
+
+            if (decision.hasResumable()) {
+                // THE NUMBER ALREADY HAS AN UNFINISHED KYC AT THIS BANK. The customer
+                // continues THAT one, and this session — which has no progress of its own
+                // — is marked SUPERSEDED so no duplicate is left behind.
+                //
+                // <p><strong>THE LIVE JOURNEY IS HANDED OVER, WITH A FRESH CREDENTIAL.</strong>
+                // The customer arrived through a fresh dashboard link and is now holding a
+                // session token for a shell. The live journey holds their answers. So the
+                // live journey's credential is replaced with a fresh one — the old one stops
+                // working — and the id and the token travel back with the outcome, so the
+                // client moves the customer THERE rather than continuing in the shell.
+                //
+                // <p><strong>ALL OF THESE WRITES ARE IN THIS SCOPE.</strong> The supersede,
+                // the token replacement and the binding move all write to the session
+                // schema, and the tenant setting is transaction-scoped — so a second scope
+                // would be a second connection whose tenant setting does not reach the
+                // statement, and the UPDATE would match ZERO ROWS and write nothing,
+                // silently.
+                UUID liveSessionId = decision.resumable().orElseThrow().sessionId();
+
+                duplicateKyc.supersede(clientId, sessionId, now);
+
+                existingSessionToken = duplicateKyc.handOver(clientId, nationalHash,
+                        liveSessionId, now);
+
+                if (existingSessionToken != null) {
+                    existingSessionId = liveSessionId;
+                }
+
+                log.info("Session {} was superseded — this number already has an "
+                        + "unfinished KYC at this bank, in session {}.", sessionId,
+                        liveSessionId);
+            } else {
+                // THE NUMBER IS BOUND TO THIS SESSION, NOW.
+                //
+                // The customer has proved the number, the rule has found nothing that
+                // contradicts it, and this session is the journey the number belongs to.
+                //
+                // <p><strong>AND THE BINDING IS WRITTEN HERE, AFTER THE PROOF.</strong>
+                // That is the whole reason the binding lives in its own table: this write
+                // is the one the rule's unique constraint guards, and it happens at the
+                // only moment the platform is allowed to know who the customer is. A
+                // concurrent second binding for the same number at the same bank is
+                // refused by the database.
+                duplicateKyc.bind(clientId, nationalHash, sessionId, now);
+            }
+        }
+
         // THE STEP IS COMPLETED. THIS IS WHAT MAKES THE JOURNEY CONTINUABLE.
         //
         // The step engine's prerequisite gate reads `session_steps.status = 'SUCCESS'`.
@@ -882,7 +1031,7 @@ public class OtpService {
 
         return new Verification(
                 new OtpVerified(channel, binding.get().masked(), binding.get().hash()), null,
-                false);
+                false, existingSessionId, existingSessionToken);
     }
 
     /**
@@ -998,7 +1147,7 @@ public class OtpService {
      * @return the decision
      */
     private Verification refused(SessionExceptions.Unprocessable refusal) {
-        return new Verification(null, refusal, false);
+        return new Verification(null, refusal, false, null, null);
     }
 
     /**
@@ -1008,10 +1157,16 @@ public class OtpService {
      * @param refusal  what the customer is told, or null if the code was right
      * @param alreadyConfirmed whether the contact had ALREADY been confirmed and the
      *                         submitted code was the right one again
+     * @param existingSessionId the session this number's live journey already lives in, or
+     *                          null when there is none
+     * @param existingSessionToken the fresh credential for that live journey, or null when
+     *                             there is none
      */
     private record Verification(OtpVerified verified,
             SessionExceptions.Unprocessable refusal,
-            boolean alreadyConfirmed) {
+            boolean alreadyConfirmed,
+            UUID existingSessionId,
+            String existingSessionToken) {
     }
 
     /**
@@ -1098,13 +1253,19 @@ public class OtpService {
      * @param hash             the confirmed contact's hash, or null if the code was refused
      * @param alreadyConfirmed whether the contact had already been confirmed
      * @param refusal          what the customer is told, or null if the code was right
+     * @param existingSessionId the session this number's live journey already lives in, or
+     *                          null when there is none
+     * @param existingSessionToken the fresh credential for that live journey, or null when
+     *                             there is none
      */
     public record OtpOutcome(
             OtpChannel channel,
             String masked,
             String hash,
             boolean alreadyConfirmed,
-            SessionExceptions.Unprocessable refusal) {
+            SessionExceptions.Unprocessable refusal,
+            UUID existingSessionId,
+            String existingSessionToken) {
 
         /**
          * The confirmation, when there is one.

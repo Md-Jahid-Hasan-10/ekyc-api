@@ -397,7 +397,7 @@ class EightStepJourneyIT {
         saveStepResult(sessionId, "NOMINEE_INFORMATION",
                 "{\"nominees\":[{\"fullName\":\"Karim Rahman\",\"sharePercentage\":100}]}");
         saveStepResult(sessionId, "SERVICE_ENROLLMENT",
-                "{\"internetBanking\":true,\"termsAccepted\":true}");
+                "{\"internetBanking\":true,\"debitCard\":true,\"cheque\":false}");
 
         submissionService.submit(tenant, sessionId);
 
@@ -540,7 +540,7 @@ class EightStepJourneyIT {
         saveStepResult(sessionId, "NOMINEE_INFORMATION",
                 "{\"nominees\":[{\"fullName\":\"Karim Rahman\",\"sharePercentage\":100}]}");
         saveStepResult(sessionId, "SERVICE_ENROLLMENT",
-                "{\"internetBanking\":true,\"termsAccepted\":true}");
+                "{\"internetBanking\":true,\"debitCard\":true,\"cheque\":false}");
 
         Map<String, Object> saved = stepEngine.savedDataFor(tenant, sessionId);
 
