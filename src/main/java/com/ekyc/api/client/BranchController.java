@@ -67,11 +67,21 @@ public class BranchController {
 
     private final BranchService branchService;
 
+    /**
+     * The reference data — the districts and the thanas.
+     *
+     * <p>Used to put the NAMES on the customer's cascade, because a branch carries the
+     * CODES of its place and a customer reads a name.
+     */
+    private final LocationRepository locationRepository;
+
     private final com.ekyc.api.auth.AuthService authService;
 
     public BranchController(BranchService branchService,
+            LocationRepository locationRepository,
             com.ekyc.api.auth.AuthService authService) {
         this.branchService = branchService;
+        this.locationRepository = locationRepository;
         this.authService = authService;
     }
 
@@ -120,7 +130,9 @@ public class BranchController {
                 code,
                 request.name(),
                 request.nameEn(),
-                request.district(),
+                request.districtCode(),
+                request.thanaCode(),
+                request.address(),
                 request.status(),
                 caller.actorId());
 
@@ -181,6 +193,39 @@ public class BranchController {
     public ResponseEntity<ApiResponse<List<Branch>>> listCustomerBranches() {
         return ResponseEntity.ok(ApiResponse.success(
                 branchService.listActive(currentClientId()),
+                CorrelationIdHolder.getOrCreate()));
+    }
+
+    // -------------------------------------------------------------------------
+    //  The customer's cascade — /verify/v1/branches/places
+    //
+    //  The customer finds a branch by asking where they are: which district,
+    //  which thana of that district, and then which branch. This endpoint
+    //  answers all three questions in ONE shape, so the customer is never
+    //  handed a list of branches and asked to work out the geography.
+    // -------------------------------------------------------------------------
+
+    /**
+     * The customer's bank, arranged by district and thana.
+     *
+     * <p><strong>ONLY THIS BANK'S OWN BRANCHES ARE IN IT, AND ONLY THE ONES THE PLATFORM
+     * CAN PLACE.</strong> A branch of another bank is never in it — the tenant comes from
+     * the credential, so the query is already scoped. And a branch with no thana is not in
+     * it either, because the cascade offers the bank's branches IN a thana, and a branch
+     * with no thana is in none of them.
+     *
+     * <p><strong>AND A DISTRICT WITH NO BRANCH IS NOT IN THE ANSWER AT ALL.</strong> The
+     * customer is asked to choose a district; a district in which this bank has no branch
+     * would be a dead end — the next question could not be answered. So the districts are
+     * the districts this bank has a branch in, and nothing else.
+     *
+     * @return the places the customer may choose from
+     */
+    @GetMapping("/verify/v1/branches/places")
+    public ResponseEntity<ApiResponse<List<BranchPlace.District>>> listCustomerPlaces() {
+        return ResponseEntity.ok(ApiResponse.success(
+                BranchPlace.of(branchService.listPlaceable(currentClientId()),
+                        locationRepository),
                 CorrelationIdHolder.getOrCreate()));
     }
 
@@ -283,15 +328,19 @@ public class BranchController {
      * the branch, so it belongs where an identifier belongs — and a body that carried it
      * too would have two places to disagree.
      *
-     * @param name     the branch's name, in Bangla
-     * @param nameEn   the branch's English name, or null
-     * @param district the district, or null
-     * @param status   the status to set, or null to leave it as it is
+     * @param name         the branch's name, in Bangla
+     * @param nameEn       the branch's English name, or null
+     * @param districtCode the district's code, or null
+     * @param thanaCode    the thana's code, or null
+     * @param address      the branch's address, or null
+     * @param status       the status to set, or null to leave it as it is
      */
     public record SaveBranchRequest(
             @NotBlank String name,
             String nameEn,
-            String district,
+            String districtCode,
+            String thanaCode,
+            String address,
             String status) {
     }
 }

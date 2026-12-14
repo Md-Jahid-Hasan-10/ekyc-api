@@ -200,6 +200,8 @@ public class PlatformClientService {
 
     private final InvitationService invitationService;
 
+    private final DefaultJourneySeeder defaultJourneySeeder;
+
     public PlatformClientService(
             @org.springframework.beans.factory.annotation.Qualifier("clientJdbcTemplate")
             JdbcTemplate clientJdbcTemplate,
@@ -208,13 +210,15 @@ public class PlatformClientService {
             AuthTenantScope authTenantScope,
             AuthService authService,
             InvitationService invitationService,
-            StaffEmailUniquenessService emailUniqueness) {
+            StaffEmailUniquenessService emailUniqueness,
+            DefaultJourneySeeder defaultJourneySeeder) {
         this.clientJdbcTemplate = clientJdbcTemplate;
         this.authJdbcTemplate = authJdbcTemplate;
         this.authTenantScope = authTenantScope;
         this.authService = authService;
         this.invitationService = invitationService;
         this.emailUniqueness = emailUniqueness;
+        this.defaultJourneySeeder = defaultJourneySeeder;
     }
 
     /**
@@ -305,6 +309,27 @@ public class PlatformClientService {
                 clientId, name, environment.name(), contactEmail);
 
         log.info("Tenant {} created with name {}", clientId, name);
+
+        // THE TENANT IS GIVEN THE PLATFORM'S DEFAULT JOURNEY, SO IT CAN START ONE.
+        //
+        // **WHY THIS IS HERE AND NOT LEFT TO THE BANK.** A session pins the published
+        // configuration version it is verified under, so a tenant with no published
+        // version cannot start a journey at all. The only route that publishes a version
+        // is `/api/v1/client/config-versions` — the BANK'S OWN SERVER calling in, which
+        // needs an API key the tenant does not have until it has been onboarded AND
+        // configured. So a tenant that has just been onboarded sits in a gap: the thing
+        // that would give it a journey is not yet reachable.
+        //
+        // **AND THE CONSEQUENCE OF THE GAP WAS A BROKEN BUTTON.** The tenant
+        // administrator's console offers "Create link", and the steps toggle is on the
+        // page too — so the administrator could switch every step on and still be told
+        // the platform was broken when they pressed the button. The bank was onboarded
+        // and could do nothing with it.
+        //
+        // **THE BANK STILL OWNS ITS JOURNEY.** This writes the DEFAULT, and only for a
+        // tenant that has none. A tenant that publishes its own version keeps it, and the
+        // bank's server can publish a new one at any time.
+        defaultJourneySeeder.seedIfAbsent(clientId);
 
         // The invitation is scoped to the NEW tenant by `InvitationService.invite` itself,
         // which opens the AUTH scope around its own INSERT — the table has a WITH CHECK
