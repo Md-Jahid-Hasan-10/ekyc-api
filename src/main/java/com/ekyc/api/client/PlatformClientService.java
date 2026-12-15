@@ -101,9 +101,16 @@ public class PlatformClientService {
      * <p>A call to the SECURITY DEFINER function. A plain SELECT would return zero rows
      * under the tenant's own policy — silently — and a platform admin would see an empty
      * list and conclude there were no tenants.
+     *
+     * <p><strong>THE MARKER IS IN THE COLUMN LIST, NOT ONLY IN THE SINGLE-TENANT
+     * READ.</strong> The console's row mapper reads {@code is_platform} for every tenant
+     * it lists — that is how the platform tenant's row is told apart from a bank's. A
+     * listing that omitted the column would make the mapper fail on the first row, and
+     * the platform administrator would see a 500 on the directory instead of a list.
      */
     private static final String LIST_ALL_SQL = """
-            SELECT id, name, environment, status, contact_email, created_at, updated_at
+            SELECT id, name, environment, status, contact_email, created_at, updated_at,
+                   is_platform
             FROM client.list_all_clients()
             """;
 

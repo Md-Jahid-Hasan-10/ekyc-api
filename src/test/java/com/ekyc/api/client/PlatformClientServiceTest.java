@@ -30,6 +30,7 @@ import org.mockito.junit.jupiter.MockitoSettings;
 import org.mockito.quality.Strictness;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.core.RowCallbackHandler;
+import org.springframework.jdbc.core.RowMapper;
 
 /**
  * The bank administrator's staff hiring — and the branch each new hire is hired at.
@@ -68,6 +69,16 @@ class PlatformClientServiceTest {
 
     private static final UUID ADMIN_ID = UUID.fromString("55555555-5555-5555-5555-555555555555");
 
+    /**
+     * The platform tenant's own id.
+     *
+     * <p><strong>IT IS NOT THE ACTOR'S TENANT, AND THAT IS THE POINT.</strong> The audit row
+     * recording an erasure is written under the PLATFORM's tenant, because the deleted
+     * bank's own id is destroyed by the erasure's cascade.
+     */
+    private static final UUID PLATFORM_CLIENT_ID =
+            UUID.fromString("66666666-6666-6666-6666-666666666666");
+
     private static final String BRANCH = "BRANCH-001";
 
     @Mock
@@ -88,13 +99,44 @@ class PlatformClientServiceTest {
     @Mock
     private BranchDisplayNames branchDisplayNames;
 
+    @Mock
+    private ClientTenantScope clientTenantScope;
+
+    @Mock
+    private ClientAuditService auditService;
+
+    @Mock
+    private AuthService authService;
+
     private PlatformClientService service;
 
     @BeforeEach
     void setUp() {
+        // THE CLIENT SCOPE RUNS THE WORK INLINE.
+        //
+        // **WITHOUT THIS, THE MOCK RETURNS NULL AND THE TEST PROVES NOTHING.** The scope
+        // is the mechanism that lets a cross-tenant write happen at all, so a mock that
+        // swallowed the work would leave the code under test unexercised — and the test
+        // would pass against a service that had written nothing. This is the same trap the
+        // branch assignment service fell into: the scope was not opened, the defect was
+        // found by RUNNING the endpoint.
+        when(clientTenantScope.inScope(any(), any())).thenAnswer(invocation ->
+                ((java.util.function.Supplier<?>) invocation.getArgument(1)).get());
+
+        // THE CALLER IS A PLATFORM ADMINISTRATOR.
+        //
+        // The erasure is the most consequential act the console can perform, so the
+        // platform-admin check is the FIRST thing it makes — and a mock that answers
+        // "false" would refuse every erasure before any of the erasure's own rules were
+        // ever reached. Every test below is about what happens AFTER the authorisation,
+        // so the authorisation is stubbed to succeed here and the refusal itself is
+        // covered by the integration test, which uses a real caller with a real role.
+        when(authService.isPlatformAdmin(any())).thenReturn(true);
+
         service = new PlatformClientService(clientJdbcTemplate, authJdbcTemplate,
-                mock(AuthTenantScope.class), mock(AuthService.class), invitationService,
-                emailUniqueness, defaultJourneySeeder, branchDisplayNames);
+                mock(AuthTenantScope.class), authService, invitationService,
+                emailUniqueness, defaultJourneySeeder, branchDisplayNames,
+                clientTenantScope, auditService);
     }
 
     /**
@@ -294,7 +336,8 @@ class PlatformClientServiceTest {
 
         service = new PlatformClientService(clientJdbcTemplate, authJdbcTemplate,
                 scope, mock(AuthService.class), invitationService, emailUniqueness,
-                defaultJourneySeeder, branchDisplayNames);
+                defaultJourneySeeder, branchDisplayNames,
+                clientTenantScope, auditService);
 
         // THE ROWS THE QUERY WOULD RETURN. A maker on a branch, and an administrator on
         // none — the second row is the LEFT JOIN's whole reason.
@@ -338,7 +381,8 @@ class PlatformClientServiceTest {
 
         service = new PlatformClientService(clientJdbcTemplate, authJdbcTemplate,
                 scope, mock(AuthService.class), invitationService, emailUniqueness,
-                defaultJourneySeeder, branchDisplayNames);
+                defaultJourneySeeder, branchDisplayNames,
+                clientTenantScope, auditService);
 
         givenStaffRows(new StaffRow(MAKER_ID, "maker@example.com", "MAKER", BRANCH));
 
@@ -362,7 +406,8 @@ class PlatformClientServiceTest {
 
         service = new PlatformClientService(clientJdbcTemplate, authJdbcTemplate,
                 scope, mock(AuthService.class), invitationService, emailUniqueness,
-                defaultJourneySeeder, branchDisplayNames);
+                defaultJourneySeeder, branchDisplayNames,
+                clientTenantScope, auditService);
 
         // ONE USER, ONE ROLE, ONE BRANCH — ONE ROW. If the join fanned out, the grouping
         // would see the user twice and list them as two people.
@@ -371,6 +416,370 @@ class PlatformClientServiceTest {
         List<PlatformClientService.StaffMember> staff = service.listStaff(CLIENT_ID);
 
         assertThat(staff).hasSize(1);
+    }
+
+    // -------------------------------------------------------------------------
+    //  The tenant's standing: activation and deactivation
+    // -------------------------------------------------------------------------
+
+    @Test
+    @DisplayName("BREAK: DEACTIVATING a bank calls the status function with SUSPENDED")
+    void deactivatingABankCallsTheStatusFunctionWithSuspended() {
+        givenTheTenantExists(CLIENT_ID, "ACTIVE");
+        givenTheStatusFunctionReturns("ACTIVE");
+
+        service.deactivateTenant(CLIENT_ID, ACTOR);
+
+        ArgumentCaptor<String> sql = ArgumentCaptor.forClass(String.class);
+        verify(clientJdbcTemplate).queryForObject(sql.capture(), eq(String.class),
+                eq(CLIENT_ID), eq("SUSPENDED"));
+
+        assertThat(sql.getValue())
+                .as("the change must go through the SECURITY DEFINER function — a plain "
+                        + "UPDATE matches zero rows under the tenant-isolation policy")
+                .contains("client.set_client_status");
+    }
+
+    @Test
+    @DisplayName("BREAK: ACTIVATING a bank calls the status function with ACTIVE")
+    void activatingABankCallsTheStatusFunctionWithActive() {
+        givenTheTenantExists(CLIENT_ID, "SUSPENDED");
+        givenTheStatusFunctionReturns("SUSPENDED");
+
+        service.activateTenant(CLIENT_ID, ACTOR);
+
+        verify(clientJdbcTemplate).queryForObject(anyString(), eq(String.class),
+                eq(CLIENT_ID), eq("ACTIVE"));
+    }
+
+    @Test
+    @DisplayName("BREAK: DEACTIVATING a bank writes a TENANT_DEACTIVATED audit row")
+    void deactivatingABankWritesATenantDeactivatedAuditRow() {
+        givenTheTenantExists(CLIENT_ID, "ACTIVE");
+        givenTheStatusFunctionReturns("ACTIVE");
+
+        service.deactivateTenant(CLIENT_ID, ACTOR);
+
+        // THE OLD VALUE AND THE NEW VALUE ARE BOTH RECORDED. A reviewer asking "was this
+        // bank ever deactivated, and by whom?" needs the before AND the after.
+        verify(auditService).record(eq(CLIENT_ID),
+                eq(ClientAuditService.ChangeType.TENANT_DEACTIVATED),
+                eq("ACTIVE"), eq("SUSPENDED"), eq(ACTOR));
+    }
+
+    @Test
+    @DisplayName("BREAK: ACTIVATING a bank writes a TENANT_ACTIVATED audit row")
+    void activatingABankWritesATenantActivatedAuditRow() {
+        givenTheTenantExists(CLIENT_ID, "SUSPENDED");
+        givenTheStatusFunctionReturns("SUSPENDED");
+
+        service.activateTenant(CLIENT_ID, ACTOR);
+
+        verify(auditService).record(eq(CLIENT_ID),
+                eq(ClientAuditService.ChangeType.TENANT_ACTIVATED),
+                eq("SUSPENDED"), eq("ACTIVE"), eq(ACTOR));
+    }
+
+    @Test
+    @DisplayName("BREAK: the audit row is written INSIDE the TARGET bank's scope")
+    void theAuditRowIsWrittenInsideTheTargetBanksScope() {
+        givenTheTenantExists(CLIENT_ID, "ACTIVE");
+        givenTheStatusFunctionReturns("ACTIVE");
+
+        service.deactivateTenant(CLIENT_ID, ACTOR);
+
+        // THE SCOPE IS THE TARGET TENANT'S, NOT THE CALLER'S.
+        //
+        // The audit table's policy is keyed on the session VARIABLE, not on the caller's
+        // identity — so opening the TARGET's scope is what satisfies it. Opening the
+        // caller's own scope would match zero rows and the audit row would be silently
+        // dropped: the deactivation would happen and leave no trace.
+        verify(clientTenantScope).inScope(eq(CLIENT_ID), any());
+
+        // AND THE WORK ACTUALLY RAN INSIDE IT. A scope that was opened but whose body was
+        // skipped would pass the assertion above and write nothing.
+        verify(auditService).record(eq(CLIENT_ID),
+                eq(ClientAuditService.ChangeType.TENANT_DEACTIVATED),
+                eq("ACTIVE"), eq("SUSPENDED"), eq(ACTOR));
+    }
+
+    @Test
+    @DisplayName("BREAK: the scope is opened with the TARGET's id, never the caller's")
+    void theScopeIsOpenedWithTheTargetsIdNeverTheCallers() {
+        givenTheTenantExists(CLIENT_ID, "ACTIVE");
+        givenTheStatusFunctionReturns("ACTIVE");
+
+        service.deactivateTenant(CLIENT_ID, ACTOR);
+
+        ArgumentCaptor<UUID> opened = ArgumentCaptor.forClass(UUID.class);
+        verify(clientTenantScope).inScope(opened.capture(), any());
+
+        assertThat(opened.getValue())
+                .as("the scope must be the target bank's — the actor is the caller's own "
+                        + "tenant and would write the audit row into the wrong place")
+                .isEqualTo(CLIENT_ID)
+                .isNotEqualTo(ACTOR);
+    }
+
+    @Test
+    @DisplayName("BREAK: deactivating a bank that DOES NOT EXIST is a 404")
+    void deactivatingABankThatDoesNotExistIsA404() {
+        givenNoTenantExists();
+
+        assertThatThrownBy(() -> service.deactivateTenant(CLIENT_ID, ACTOR))
+                .isInstanceOf(ClientExceptions.NotFound.class);
+
+        // NOTHING WAS WRITTEN. A missing tenant is a missing resource, not a rule
+        // violation, and no audit row may be written for a change that did not happen.
+        verify(auditService, never()).record(any(), any(), any(), any(), any());
+        verify(clientJdbcTemplate, never()).queryForObject(anyString(), eq(String.class),
+                any(), any());
+    }
+
+    @Test
+    @DisplayName("BREAK: deactivating an ALREADY deactivated bank succeeds and writes NO audit row")
+    void deactivatingAnAlreadyDeactivatedBankSucceedsAndWritesNoAuditRow() {
+        givenTheTenantExists(CLIENT_ID, "SUSPENDED");
+        givenTheStatusFunctionReturns("SUSPENDED");
+
+        // A HUMAN WILL DOUBLE-CLICK. The second click must not fail, and it must not write
+        // a second audit row claiming a change that did not happen.
+        assertThat(service.deactivateTenant(CLIENT_ID, ACTOR))
+                .as("an idempotent no-op is a SUCCESS, not an error")
+                .isNotNull();
+
+        verify(auditService, never()).record(any(), any(), any(), any(), any());
+    }
+
+    @Test
+    @DisplayName("BREAK: the audit row is NOT written when the status did NOT change")
+    void theAuditRowIsNotWrittenWhenTheStatusDidNotChange() {
+        givenTheTenantExists(CLIENT_ID, "ACTIVE");
+        givenTheStatusFunctionReturns("ACTIVE");
+
+        service.activateTenant(CLIENT_ID, ACTOR);
+
+        verify(auditService, never()).record(any(), any(), any(), any(), any());
+    }
+
+    /**
+     * Makes the cross-tenant read find the tenant.
+     *
+     * <p><strong>THE READ GOES THROUGH {@code client.list_all_clients()}.</strong> A plain
+     * SELECT would return zero rows under the tenant-isolation policy — silently — and the
+     * service would answer "no such tenant" for a bank that exists.
+     *
+     * <p><strong>THE {@code RowMapper} OVERLOAD, NOT THE {@code RowCallbackHandler} ONE.</strong>
+     * The two have different signatures, so a stub on the callback overload never fires
+     * against the mapper one — and the read would silently find nothing.
+     *
+     * @param clientId the tenant's id
+     * @param status   the status the row carries
+     */
+    private void givenTheTenantExists(UUID clientId, String status) {
+        givenTheTenantExists(clientId, status, false);
+    }
+
+    /**
+     * Makes the cross-tenant read find the tenant, with or without the platform marker.
+     *
+     * @param clientId   the tenant's id
+     * @param status     the status the row carries
+     * @param isPlatform whether the row is the platform tenant
+     */
+    private void givenTheTenantExists(UUID clientId, String status, boolean isPlatform) {
+        when(clientJdbcTemplate.query(anyString(), any(RowMapper.class), any(Object.class)))
+                .thenReturn(List.of(new com.ekyc.api.client.model.Client(
+                        clientId,
+                        "Bank",
+                        com.ekyc.contracts.envelope.Environment.SANDBOX,
+                        status,
+                        "bank@example.com",
+                        Instant.now(),
+                        Instant.now(),
+                        isPlatform)));
+    }
+
+    /**
+     * Makes the cross-tenant read find nothing.
+     */
+    private void givenNoTenantExists() {
+        when(clientJdbcTemplate.query(anyString(), any(RowMapper.class), any(Object.class)))
+                .thenReturn(List.of());
+    }
+
+    // -------------------------------------------------------------------------
+    //  The permanent erasure
+    //
+    //  EVERY TEST HERE NAMES THE BREAK IT GUARDS. The breaks are the ones that
+    //  would let an irreversible erasure happen when it should not, or leave the
+    //  platform with no record that it happened at all.
+    // -------------------------------------------------------------------------
+
+    @Test
+    @DisplayName("BREAK: ERASING a bank calls the delete function with the tenant's id")
+    void erasingABankCallsTheDeleteFunctionWithTheTenantsId() {
+        givenTheTenantExists(CLIENT_ID, "ACTIVE");
+        givenTheDeleteFunctionReturns("Bank");
+        givenThePlatformClientIdIsKnown();
+
+        service.deleteTenant(CLIENT_ID, ACTOR, "Bank");
+
+        ArgumentCaptor<String> sql = ArgumentCaptor.forClass(String.class);
+        verify(clientJdbcTemplate).queryForObject(sql.capture(), eq(String.class),
+                eq(CLIENT_ID));
+
+        assertThat(sql.getValue())
+                .as("the erasure must go through the SECURITY DEFINER function — a loop of "
+                        + "plain DELETEs is five transactions and cannot roll back")
+                .contains("client.delete_client");
+    }
+
+    @Test
+    @DisplayName("BREAK: a WRONG typed name is REFUSED BEFORE the delete function is called")
+    void aWrongTypedNameIsRefusedBeforeTheDeleteFunctionIsCalled() {
+        givenTheTenantExists(CLIENT_ID, "ACTIVE");
+
+        assertThatThrownBy(() -> service.deleteTenant(CLIENT_ID, ACTOR, "Not The Bank"))
+                .isInstanceOf(ClientExceptions.Unprocessable.class)
+                .satisfies(thrown -> assertThat(
+                        ((ClientExceptions.Unprocessable) thrown).getCode())
+                        .isEqualTo("client.tenant_name_mismatch"));
+
+        // THE ERASURE NEVER RAN. A refusal that had already begun the erasure would be
+        // worse than no refusal at all.
+        verify(clientJdbcTemplate, never()).queryForObject(anyString(), eq(String.class),
+                any());
+        verify(auditService, never()).record(any(), any(), any(), any(), any());
+    }
+
+    @Test
+    @DisplayName("BREAK: a MISSING typed name is REFUSED")
+    void aMissingTypedNameIsRefused() {
+        givenTheTenantExists(CLIENT_ID, "ACTIVE");
+
+        assertThatThrownBy(() -> service.deleteTenant(CLIENT_ID, ACTOR, null))
+                .isInstanceOf(ClientExceptions.Unprocessable.class)
+                .satisfies(thrown -> assertThat(
+                        ((ClientExceptions.Unprocessable) thrown).getCode())
+                        .isEqualTo("client.tenant_name_mismatch"));
+
+        verify(clientJdbcTemplate, never()).queryForObject(anyString(), eq(String.class),
+                any());
+    }
+
+    @Test
+    @DisplayName("BREAK: the PLATFORM tenant is REFUSED before the delete function is called")
+    void thePlatformTenantIsRefusedBeforeTheDeleteFunctionIsCalled() {
+        givenTheTenantExists(CLIENT_ID, "ACTIVE", true);
+
+        assertThatThrownBy(() -> service.deleteTenant(CLIENT_ID, ACTOR, "Bank"))
+                .isInstanceOf(ClientExceptions.Unprocessable.class)
+                .satisfies(thrown -> assertThat(
+                        ((ClientExceptions.Unprocessable) thrown).getCode())
+                        .isEqualTo("client.platform_tenant_protected"));
+
+        // THE ERASURE NEVER RAN. The platform tenant holds the platform administrator's
+        // OWN account — erasing it would leave nobody able to erase anything, ever.
+        verify(clientJdbcTemplate, never()).queryForObject(anyString(), eq(String.class),
+                any());
+        verify(auditService, never()).record(any(), any(), any(), any(), any());
+    }
+
+    @Test
+    @DisplayName("BREAK: the audit row is written under the PLATFORM's client id, NOT the deleted bank's")
+    void theAuditRowIsWrittenUnderThePlatformsClientIdNotTheDeletedBanks() {
+        givenTheTenantExists(CLIENT_ID, "ACTIVE");
+        givenTheDeleteFunctionReturns("Bank");
+        givenThePlatformClientIdIsKnown();
+
+        service.deleteTenant(CLIENT_ID, ACTOR, "Bank");
+
+        // THE DELETED BANK'S OWN ID WOULD BE CASCADED AWAY.
+        //
+        // `client.client_change_audit.client_id` references `client.clients(id)` with
+        // ON DELETE CASCADE — so a row written under the deleted bank's id would be
+        // destroyed by the very cascade that deleted the bank, and the platform would
+        // be left with NO trace of the erasure at all.
+        ArgumentCaptor<UUID> audited = ArgumentCaptor.forClass(UUID.class);
+        verify(auditService).record(audited.capture(),
+                eq(ClientAuditService.ChangeType.TENANT_DELETED),
+                eq("ACTIVE"), eq("DELETED"), eq(ACTOR));
+
+        assertThat(audited.getValue())
+                .as("the audit row must be written under the PLATFORM's tenant — the deleted "
+                        + "bank's own id is destroyed by the erasure's cascade")
+                .isEqualTo(PLATFORM_CLIENT_ID)
+                .isNotEqualTo(CLIENT_ID);
+    }
+
+    @Test
+    @DisplayName("BREAK: the erasure's audit row is written INSIDE the PLATFORM's scope")
+    void theErasuresAuditRowIsWrittenInsideThePlatformsScope() {
+        givenTheTenantExists(CLIENT_ID, "ACTIVE");
+        givenTheDeleteFunctionReturns("Bank");
+        givenThePlatformClientIdIsKnown();
+
+        service.deleteTenant(CLIENT_ID, ACTOR, "Bank");
+
+        verify(clientTenantScope).inScope(eq(PLATFORM_CLIENT_ID), any());
+    }
+
+    @Test
+    @DisplayName("BREAK: erasing a bank that DOES NOT EXIST is a 404 and erases nothing")
+    void erasingABankThatDoesNotExistIsA404() {
+        givenNoTenantExists();
+
+        assertThatThrownBy(() -> service.deleteTenant(CLIENT_ID, ACTOR, "Bank"))
+                .isInstanceOf(ClientExceptions.NotFound.class);
+
+        verify(clientJdbcTemplate, never()).queryForObject(anyString(), eq(String.class),
+                any());
+        verify(auditService, never()).record(any(), any(), any(), any(), any());
+    }
+
+    @Test
+    @DisplayName("BREAK: erasing a bank that VANISHED mid-flight is a 404 and writes NO audit row")
+    void erasingABankThatVanishedMidFlightIsA404() {
+        // THE RACE. The read proved the bank existed; another administrator erased it
+        // between that read and the call. The function answers NULL, and the truth is
+        // that the bank is not there — so it is a 404, and no audit row may claim a
+        // deletion that somebody else performed.
+        givenTheTenantExists(CLIENT_ID, "ACTIVE");
+        givenTheDeleteFunctionReturns(null);
+
+        assertThatThrownBy(() -> service.deleteTenant(CLIENT_ID, ACTOR, "Bank"))
+                .isInstanceOf(ClientExceptions.NotFound.class);
+
+        verify(auditService, never()).record(any(), any(), any(), any(), any());
+    }
+
+    /**
+     * Makes the erase function answer with the deleted tenant's name.
+     *
+     * @param name the name, or null when the tenant was not there
+     */
+    private void givenTheDeleteFunctionReturns(String name) {
+        when(clientJdbcTemplate.queryForObject(anyString(), eq(String.class), any()))
+                .thenReturn(name);
+    }
+
+    /**
+     * Makes the platform tenant's id discoverable.
+     */
+    private void givenThePlatformClientIdIsKnown() {
+        when(clientJdbcTemplate.queryForObject(anyString(), eq(UUID.class)))
+                .thenReturn(PLATFORM_CLIENT_ID);
+    }
+
+    /**
+     * Makes the status function answer with the tenant's PREVIOUS status.
+     *
+     * @param previous the status the tenant was in before the change
+     */
+    private void givenTheStatusFunctionReturns(String previous) {
+        when(clientJdbcTemplate.queryForObject(anyString(), eq(String.class), any(), any()))
+                .thenReturn(previous);
     }
 
     /**
