@@ -118,6 +118,22 @@ import org.springframework.web.bind.annotation.RestControllerAdvice;
  * it was answering {@code 500 internal.error} — telling a tenant administrator the
  * platform had an internal fault when the truth was that their risk option was wrong.
  * It had been that way since it was written; the narrow scan simply could not see it.
+ *
+ * <p><strong>AND SO IS THE TENANT ADMINISTRATOR'S WEBHOOK CONFIGURATION.</strong> It
+ * refuses a URL that points inside the platform's own network by name
+ * ({@code client.webhook_url_*}), it refuses to rotate a secret for a tenant that has
+ * no endpoint ({@code client.webhook_not_configured}), and it refuses to retry a
+ * delivery that does not belong to the caller ({@code client.not_found}). All three
+ * are rules and missing resources, not platform faults — and all three would have been
+ * answered {@code 500 internal.error}, which is what a tenant administrator would then
+ * have reported: "the webhook page is broken".
+ *
+ * <p><strong>AND IT IS A FOURTH, FOR THE SAME REASON.</strong> The controller was
+ * written AFTER the scan that produced this list, so the scan could not have found it.
+ * That is the trap in this list's own shape: {@code assignableTypes} is a WHITELIST, and
+ * a whitelist only holds what somebody added to it. A controller written tomorrow is
+ * outside it until somebody remembers — and the failure is a 500, which is the one
+ * status that says "the platform is broken" and names no rule.
  */
 @RestControllerAdvice(assignableTypes = {ClientController.class, PlatformClientController.class,
         KycStepsController.class, BranchController.class,
@@ -125,6 +141,7 @@ import org.springframework.web.bind.annotation.RestControllerAdvice;
         com.ekyc.api.risk.RiskScoreController.class,
         com.ekyc.api.risk.RiskOptionAdminController.class,
         TenantIdentityController.class,
+        TenantWebhookConfigController.class,
         com.ekyc.api.session.dashboard.DashboardSessionController.class})
 @Order(Ordered.HIGHEST_PRECEDENCE + 100)
 public class ClientExceptionHandler {

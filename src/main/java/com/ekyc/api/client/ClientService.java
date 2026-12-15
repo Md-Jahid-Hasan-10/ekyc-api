@@ -54,7 +54,8 @@ public class ClientService {
     public Client read(UUID clientId) {
         return tenantScope.inScope(clientId, () -> {
             List<Client> rows = clientJdbcTemplate.query("""
-                    SELECT id, name, environment, status, contact_email, created_at, updated_at
+                    SELECT id, name, environment, status, contact_email, created_at, updated_at,
+                           is_platform
                     FROM client.clients
                     WHERE id = ?
                     """, (resultSet, rowNum) -> new Client(
@@ -64,7 +65,8 @@ public class ClientService {
                             resultSet.getString("status"),
                             resultSet.getString("contact_email"),
                             resultSet.getTimestamp("created_at").toInstant(),
-                            resultSet.getTimestamp("updated_at").toInstant()),
+                            resultSet.getTimestamp("updated_at").toInstant(),
+                            resultSet.getBoolean("is_platform")),
                     clientId);
 
             if (rows.isEmpty()) {

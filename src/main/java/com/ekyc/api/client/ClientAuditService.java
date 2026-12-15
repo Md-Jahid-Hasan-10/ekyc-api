@@ -162,7 +162,95 @@ public class ClientAuditService {
          * has an old value of nothing, and the trail says so rather than claiming they
          * were somewhere they never were.
          */
-        STAFF_BRANCH_CHANGED
+        STAFF_BRANCH_CHANGED,
+
+        /**
+         * The bank was taken out of service by the platform.
+         *
+         * <p><strong>IT HAS ITS OWN TYPE, BECAUSE A BANK'S STANDING IS NOT A CHANGE TO
+         * ITS CONFIGURATION.</strong> Every other kind of change in this trail changes
+         * what the bank's customers are asked for. This one changes whether the bank may
+         * start a customer's verification at all — and a compliance reviewer asking "was
+         * this bank ever deactivated, and by whom?" needs to find that ONE kind of act.
+         *
+         * <p><strong>AND IT IS SEPARATE FROM {@link #TENANT_ACTIVATED}.</strong> The two
+         * are one act in two directions, but a reader must be able to filter on one of
+         * them — a question answered by reading every row of both kinds and comparing two
+         * columns is a question that gets answered wrong.
+         *
+         * <p><strong>THE OLD AND NEW VALUES ARE THE TWO STATUSES.</strong> The trail
+         * answers "who took this bank out of service, and when", and it answers it
+         * without the trail having to hold any of the bank's data.
+         */
+        TENANT_DEACTIVATED,
+
+        /**
+         * The bank was put back into service by the platform.
+         *
+         * <p><strong>IT HAS ITS OWN TYPE, FOR THE SAME REASON {@link #TENANT_DEACTIVATED}
+         * HAS ONE.</strong> A reviewer asking "when was this bank put back?" must be able
+         * to filter on this act alone.
+         *
+         * <p><strong>AND ACTIVATION CREATES NOTHING.</strong> Nothing was deleted when the
+         * bank was deactivated, so nothing was recreated when it was activated. The old
+         * and new values are the two statuses, and that is the whole of it.
+         */
+        TENANT_ACTIVATED,
+
+        /**
+         * The bank was permanently ERASED by the platform.
+         *
+         * <p><strong>IT HAS ITS OWN TYPE, BECAUSE ERASURE IS NOT A CHANGE OF STANDING.</strong>
+         * Deactivation and activation move a bank between two states and leave every byte
+         * of the bank in place. Erasure removes the bank and everything it owned. A
+         * reviewer asking "was this bank ever deleted, by whom?" must be able to filter on
+         * that ONE act, and must not have to tell it apart from a deactivation by reading
+         * two columns.
+         *
+         * <p><strong>THE OLD VALUE IS THE BANK'S LAST STANDING AND THE NEW VALUE IS
+         * {@code DELETED}.</strong> The trail answers "who erased this bank, and what was
+         * it doing when they did?" — and the old standing is the only trace of the bank
+         * that survives the erasure, because the bank itself does not.
+         *
+         * <p><strong>AND THE ROW LIVES UNDER THE PLATFORM TENANT, NOT UNDER THE DELETED
+         * ONE.</strong> {@code client.client_change_audit.client_id} references
+         * {@code client.clients(id)} with ON DELETE CASCADE — so a row written under the
+         * deleted bank's own id would be destroyed by the cascade that deleted it, and
+         * the platform would be left with no trace of the act at all. The platform tenant
+         * is a DIFFERENT tenant, so a row written under its id survives the erasure.
+         */
+        TENANT_DELETED,
+
+        /**
+         * The tenant's webhook configuration was changed.
+         *
+         * <p><strong>IT HAS ITS OWN TYPE, BECAUSE A WEBHOOK IS WHERE CUSTOMER DATA
+         * GOES.</strong> Every other kind of change in this trail changes what the bank's
+         * customers are ASKED. This one changes where the answers are SENT — and a
+         * compliance reviewer asking "when did this bank start sending customer records
+         * to a new endpoint, and who changed it?" needs to find that ONE kind of act.
+         *
+         * <p><strong>AND THE ROW NEVER CARRIES THE SECRET.</strong> The old and new
+         * values are the endpoint's URL and whether the webhook was on. The signing secret
+         * is not in the trail — a trail is read by people, and a secret in a trail is a
+         * secret that reaches an audience the tenant did not choose.
+         */
+        WEBHOOK_CONFIG_CHANGED,
+
+        /**
+         * The tenant's webhook signing secret was rotated.
+         *
+         * <p><strong>IT IS SEPARATE FROM {@link #WEBHOOK_CONFIG_CHANGED}.</strong> The two
+         * are one act in two directions — one changes where data goes, the other changes
+         * the key that proves the data came from the platform — and a reader asking "was
+         * the signing key ever rotated?" must be able to filter on that ONE kind of act.
+         *
+         * <p><strong>AND THE ROW CARRIES NO SECRET, NEITHER THE OLD ONE NOR THE NEW
+         * ONE.</strong> A rotation is exactly the moment a secret would be most likely to
+         * be written down somewhere, and the trail is exactly the somewhere it would end
+         * up. So the row says only that a rotation happened.
+         */
+        WEBHOOK_SECRET_ROTATED
     }
 
     /**

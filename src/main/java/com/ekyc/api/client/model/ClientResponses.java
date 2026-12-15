@@ -108,6 +108,115 @@ public final class ClientResponses {
     }
 
     /**
+     * The tenant administrator's webhook configuration.
+     *
+     * <p><strong>THERE IS NO SECRET FIELD, AND THERE IS NO PLACE FOR ONE TO GO.</strong>
+     * The stored secret is encrypted at rest and is never returned. What the screen shows
+     * is {@code secretConfigured} — a boolean — and the mask, which is a constant. A
+     * response that carried a "masked secret" field would be a field somebody would
+     * eventually put a real secret in, because the mask and the secret would be the same
+     * field with different content.
+     *
+     * @param enabled          whether the webhook is on
+     * @param url              the endpoint URL, or null when there is none
+     * @param endpointId       the endpoint the configuration points at, or null
+     * @param endpointStatus   the endpoint's status, or null
+     * @param secretConfigured whether a signing secret is stored
+     * @param subscribedEvent  the event this configuration subscribes to
+     * @param lastSuccessAt    when a delivery last succeeded, or null
+     * @param lastFailureAt    when a delivery last failed, or null
+     * @param successCount     how many deliveries succeeded, or null when none have
+     * @param failureCount     how many deliveries failed, or null when none have
+     */
+    public record TenantWebhookConfigView(
+            boolean enabled,
+            String url,
+            UUID endpointId,
+            String endpointStatus,
+            boolean secretConfigured,
+            String subscribedEvent,
+            java.time.Instant lastSuccessAt,
+            java.time.Instant lastFailureAt,
+            Integer successCount,
+            Integer failureCount) {
+    }
+
+    /**
+     * The result of a secret rotation — the new secret, shown ONCE.
+     *
+     * <p><strong>THIS IS THE ONLY RESPONSE IN THE PLATFORM THAT CARRIES A WEBHOOK SECRET
+     * IN THE CLEAR, AND IT IS A DIFFERENT TYPE FROM EVERY OTHER WEBHOOK RESPONSE.</strong>
+     * The configuration's own response carries no secret field at all, so a caller that
+     * reads the configuration cannot read the secret; the secret arrives only here, and
+     * only at the moment it is rotated.
+     *
+     * @param secret    the new plaintext secret — shown exactly once
+     * @param mask      the masked form the screen displays afterwards
+     * @param rotatedAt when the rotation happened
+     */
+    public record TenantWebhookSecretRotation(
+            String secret,
+            String mask,
+            java.time.Instant rotatedAt) {
+    }
+
+    /**
+     * One delivery, as the tenant administrator's log shows it.
+     *
+     * <p><strong>THERE IS NO PAYLOAD FIELD, AND THAT IS THE POINT.</strong> The payload
+     * IS the customer's personal data. A log that listed deliveries and carried their
+     * contents would be a second copy of every customer's details, in a table read by a
+     * screen rather than by a code path that knows what it is doing. The log says what
+     * happened and to where; the customer's data is in the delivery, at the bank.
+     *
+     * @param id            the log row's id
+     * @param eventId       the platform event's id — the idempotency key
+     * @param eventType     the event's name
+     * @param status        PENDING, PROCESSING, DELIVERED or FAILED
+     * @param attemptCount  how many attempts have been made
+     * @param lastAttemptAt when the last attempt was made, or null
+     * @param nextAttemptAt when the next attempt is due, or null
+     * @param httpStatus    the status the receiving API returned, or null
+     * @param error         the error summary, or null
+     * @param endpointUrl   where it was sent
+     * @param correlationId the trace id, or null
+     * @param createdAt     when the delivery was first recorded
+     * @param updatedAt     when the record was last written
+     */
+    public record WebhookDeliveryView(
+            UUID id,
+            UUID eventId,
+            String eventType,
+            String status,
+            int attemptCount,
+            java.time.Instant lastAttemptAt,
+            java.time.Instant nextAttemptAt,
+            Integer httpStatus,
+            String error,
+            String endpointUrl,
+            UUID correlationId,
+            java.time.Instant createdAt,
+            java.time.Instant updatedAt) {
+    }
+
+    /**
+     * The tenant's delivery log.
+     *
+     * @param deliveries the deliveries, most recent first
+     * @param limit      how many rows were requested
+     * @param offset     how many rows were skipped
+     */
+    public record WebhookDeliveryLog(
+            List<WebhookDeliveryView> deliveries,
+            int limit,
+            int offset) {
+
+        public WebhookDeliveryLog {
+            deliveries = deliveries == null ? List.of() : List.copyOf(deliveries);
+        }
+    }
+
+    /**
      * The list of a tenant's API keys.
      *
      * @param apiKeys the keys — no hashes, no plaintexts

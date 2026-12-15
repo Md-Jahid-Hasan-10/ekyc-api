@@ -123,7 +123,11 @@ class WorkflowModuleIT {
         tenantScope = new WorkflowTenantScope(workflowTemplate, gatewayProperties());
         workflowService = new WorkflowService(repository, tenantScope);
         reviewService = new ReviewService(repository, tenantScope);
-        verdictService = new VerdictService(repository, tenantScope);
+        verdictService = new VerdictService(repository, tenantScope,
+                new AcceptedEventWriter(
+                        new WorkflowOutboxWriter(workflowTemplate, gatewayProperties()),
+                        gatewayProperties()),
+                new AcceptedEventPayloadBuilder(workflowTemplate));
         lockService = new LockService(repository, tenantScope);
     }
 

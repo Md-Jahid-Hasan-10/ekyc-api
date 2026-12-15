@@ -118,6 +118,28 @@ public final class ClientRequests {
     }
 
     /**
+     * The tenant administrator's webhook configuration request.
+     *
+     * <p><strong>THE SECRET IS OPTIONAL, AND ITS ABSENCE MEANS "KEEP THE CURRENT
+     * ONE".</strong> A tenant administrator who edits the URL and leaves the secret field
+     * empty must not silently rotate the secret — that would break every delivery until
+     * the bank swapped its verifier. So the secret is only changed when it is sent, and
+     * an explicit rotation goes through its own route.
+     *
+     * <p><strong>AND THE URL IS OPTIONAL FOR THE SAME REASON.</strong> A request that
+     * only switches the toggle on must not blank the URL.
+     *
+     * @param enabled whether the webhook is on
+     * @param url     the endpoint URL, or null to keep the current one
+     * @param secret  the signing secret, or null to keep the current one
+     */
+    public record SaveTenantWebhookConfig(
+            Boolean enabled,
+            String url,
+            String secret) {
+    }
+
+    /**
      * The KYC-steps request — the list of steps the tenant asks its customers for.
      *
      * <p><strong>THE LIST IS THE WHOLE REQUEST, AND IT IS NOT A PARTIAL UPDATE.</strong>

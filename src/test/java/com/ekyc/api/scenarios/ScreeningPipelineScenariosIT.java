@@ -10,9 +10,12 @@ import com.ekyc.api.record.KycRecord;
 import com.ekyc.api.record.RecordRepository;
 import com.ekyc.api.record.RecordService;
 import com.ekyc.api.record.RecordTenantScope;
+import com.ekyc.api.workflow.AcceptedEventPayloadBuilder;
+import com.ekyc.api.workflow.AcceptedEventWriter;
 import com.ekyc.api.workflow.ReviewService;
 import com.ekyc.api.workflow.VerdictService;
 import com.ekyc.api.workflow.WorkflowExceptions;
+import com.ekyc.api.workflow.WorkflowOutboxWriter;
 import com.ekyc.api.workflow.WorkflowRepository;
 import com.ekyc.api.workflow.WorkflowService;
 import com.ekyc.api.workflow.WorkflowTenantScope;
@@ -205,7 +208,11 @@ class ScreeningPipelineScenariosIT {
         tenantScope = new WorkflowTenantScope(workflowTemplate, gatewayProperties());
         workflowService = new WorkflowService(repository, tenantScope);
         reviewService = new ReviewService(repository, tenantScope);
-        verdictService = new VerdictService(repository, tenantScope);
+        verdictService = new VerdictService(repository, tenantScope,
+                new AcceptedEventWriter(
+                        new WorkflowOutboxWriter(workflowTemplate, gatewayProperties()),
+                        gatewayProperties()),
+                new AcceptedEventPayloadBuilder(workflowTemplate));
 
         // THE BANK'S RECORD IS READ THROUGH THE RECORD ROLE, NOT THE WORKFLOW ROLE.
         //

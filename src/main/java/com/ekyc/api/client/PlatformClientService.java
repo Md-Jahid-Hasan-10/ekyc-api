@@ -101,9 +101,16 @@ public class PlatformClientService {
      * <p>A call to the SECURITY DEFINER function. A plain SELECT would return zero rows
      * under the tenant's own policy — silently — and a platform admin would see an empty
      * list and conclude there were no tenants.
+     *
+     * <p><strong>THE MARKER IS IN THE COLUMN LIST, NOT ONLY IN THE SINGLE-TENANT
+     * READ.</strong> The console's row mapper reads {@code is_platform} for every tenant
+     * it lists — that is how the platform tenant's row is told apart from a bank's. A
+     * listing that omitted the column would make the mapper fail on the first row, and
+     * the platform administrator would see a 500 on the directory instead of a list.
      */
     private static final String LIST_ALL_SQL = """
-            SELECT id, name, environment, status, contact_email, created_at, updated_at
+            SELECT id, name, environment, status, contact_email, created_at, updated_at,
+                   is_platform
             FROM client.list_all_clients()
             """;
 
@@ -116,7 +123,8 @@ public class PlatformClientService {
      * service that touches the table.
      */
     private static final String READ_ONE_SQL = """
-            SELECT id, name, environment, status, contact_email, created_at, updated_at
+            SELECT id, name, environment, status, contact_email, created_at, updated_at,
+                   is_platform
             FROM client.list_all_clients() c
             WHERE c.id = ?
             """;
@@ -129,6 +137,76 @@ public class PlatformClientService {
      */
     private static final String CREATE_SQL = """
             SELECT client.create_client(?, ?, ?, ?)
+            """;
+
+    /**
+     * The status change.
+     *
+     * <p><strong>A CALL TO THE SECURITY DEFINER FUNCTION, AND NOT A PLAIN UPDATE.</strong> A
+     * plain {@code UPDATE client.clients} from the platform administrator's own scope
+     * matches ZERO rows — the tenant-isolation policy filters the row out, silently, and
+     * the platform administrator would be told the bank does not exist. The function is
+     * owned by a role that may see every tenant, and it is the only door past the policy.
+     *
+     * <p>The function returns the tenant's PREVIOUS status, or NULL when there is no such
+     * tenant. Both answers are needed by the caller, and one round trip carries them.
+     */
+    private static final String SET_STATUS_SQL = """
+            SELECT client.set_client_status(?, ?)
+            """;
+
+    /**
+     * The permanent erasure.
+     *
+     * <p><strong>A CALL TO THE SECURITY DEFINER FUNCTION, AND NOT A LOOP OF DELETES.</strong>
+     * Two reasons, and both are structural facts about this database rather than
+     * preferences.
+     *
+     * <p><strong>THE REASON IS THE TRANSACTION.</strong> {@code SchemaDataSourceConfig}
+     * builds five separate Hikari pools from the same JDBC URL, differing only in
+     * username. Five pools mean five connections mean five transactions. A Java loop
+     * of {@code DELETE}s across {@code auth}, {@code client}, {@code session},
+     * {@code workflow} and {@code shared} is therefore FIVE TRANSACTIONS: it cannot be
+     * atomic and it cannot roll back. A failure at step nine of ten would leave a
+     * HALF-ERASED TENANT — the worst possible outcome for an operation whose whole
+     * promise is that either all of it goes or none of it goes. One function is one
+     * transaction.
+     *
+     * <p><strong>THE OTHER REASON IS THAT THE APP ROLES CANNOT DELETE WHAT MUST BE
+     * DELETED.</strong> {@code ekyc_client_app} has SELECT, INSERT, UPDATE on
+     * {@code client.clients} and no DELETE. {@code auth.users},
+     * {@code session.kyc_sessions} and {@code shared.outbox} are likewise not deletable
+     * by their app roles. And {@code audit.audit_events} is append-only BY DESIGN — only
+     * the dedicated retention role holds DELETE there, so the job that deletes cannot
+     * forge and the role that writes cannot erase. The function is owned by
+     * {@code ek_admin}, which holds BYPASSRLS, so it is not stopped by any of that.
+     *
+     * <p>The function returns the deleted tenant's NAME, or NULL when there was no such
+     * tenant. Both answers are needed by the caller, and one round trip carries them.
+     */
+    private static final String DELETE_CLIENT_SQL = """
+            SELECT client.delete_client(?)
+            """;
+
+    /**
+     * The platform tenant's own id.
+     *
+     * <p><strong>A FUNCTION AND NOT A SELECT, BECAUSE THE PLATFORM TENANT IS OUTSIDE THE
+     * CALLER'S SCOPE.</strong> {@code client.clients} carries FORCE ROW LEVEL SECURITY
+     * with a policy of {@code id = current_setting('app.client_id')}, and the platform
+     * tenant is the one row that is deliberately outside every tenant's scope — that is
+     * what makes it the platform. So it cannot be read with a plain SELECT, and the
+     * discovery function is the same door {@link #LIST_ALL_SQL} already uses.
+     *
+     * <p><strong>AND THE AUDIT ROW OF A DELETION IS WRITTEN UNDER THIS TENANT.</strong>
+     * {@code client.client_change_audit.client_id} references
+     * {@code client.clients(id)} with ON DELETE CASCADE, so a row written under the
+     * DELETED bank's own id would be destroyed by the very cascade that deleted the
+     * bank — the record of the erasure would erase itself. The platform tenant is a
+     * different tenant, so a row written under its id survives.
+     */
+    private static final String PLATFORM_CLIENT_ID_SQL = """
+            SELECT client.platform_client_id()
             """;
 
     /**
@@ -214,6 +292,34 @@ public class PlatformClientService {
      */
     private final BranchDisplayNames branchDisplayNames;
 
+    /**
+     * The scope for the CLIENT tables, opened around a cross-tenant write.
+     *
+     * <p><strong>WHY THE STATUS CHANGE NEEDS THIS ONE AND NOT THE AUTH SCOPE.</strong> The
+     * change is written on the CLIENT pool, and the audit row that describes it is written
+     * on the CLIENT pool too. {@link ClientTenantScope} opens its transaction on the CLIENT
+     * pool, so the tenant setting and the writes share one connection BY CONSTRUCTION —
+     * and the audit row commits with the change it describes, or does not commit at all.
+     *
+     * <p><strong>AND THE SCOPE IS THE TARGET TENANT'S, NOT THE CALLER'S.</strong> The audit
+     * table's policy reads {@code client_id = current_setting('app.client_id')}, so the row
+     * being written about the bank being deactivated has to be written with THAT bank's
+     * tenant applied. {@link StaffBranchAssignmentService} does exactly this, and the
+     * comment there records what happens otherwise: the policy refuses the row and the
+     * whole operation fails with a 500.
+     */
+    private final ClientTenantScope clientTenantScope;
+
+    /**
+     * The trail.
+     *
+     * <p><strong>THE SERVICE WROTE NO AUDIT ROWS BEFORE THIS.</strong> It creates
+     * tenants and reads tenants; it did not change one. The trail is needed now because a
+     * bank's standing is a change worth recording, and because a change that leaves no
+     * trace is a change nobody can be shown to have made.
+     */
+    private final ClientAuditService auditService;
+
     public PlatformClientService(
             @org.springframework.beans.factory.annotation.Qualifier("clientJdbcTemplate")
             JdbcTemplate clientJdbcTemplate,
@@ -224,7 +330,9 @@ public class PlatformClientService {
             InvitationService invitationService,
             StaffEmailUniquenessService emailUniqueness,
             DefaultJourneySeeder defaultJourneySeeder,
-            BranchDisplayNames branchDisplayNames) {
+            BranchDisplayNames branchDisplayNames,
+            ClientTenantScope clientTenantScope,
+            ClientAuditService auditService) {
         this.clientJdbcTemplate = clientJdbcTemplate;
         this.authJdbcTemplate = authJdbcTemplate;
         this.authTenantScope = authTenantScope;
@@ -233,6 +341,8 @@ public class PlatformClientService {
         this.emailUniqueness = emailUniqueness;
         this.defaultJourneySeeder = defaultJourneySeeder;
         this.branchDisplayNames = branchDisplayNames;
+        this.clientTenantScope = clientTenantScope;
+        this.auditService = auditService;
     }
 
     /**
@@ -266,7 +376,8 @@ public class PlatformClientService {
                         resultSet.getString("status"),
                         resultSet.getString("contact_email"),
                         resultSet.getTimestamp("created_at").toInstant(),
-                        resultSet.getTimestamp("updated_at").toInstant()));
+                        resultSet.getTimestamp("updated_at").toInstant(),
+                        resultSet.getBoolean("is_platform")));
     }
 
     /**
@@ -370,10 +481,350 @@ public class PlatformClientService {
                         resultSet.getString("status"),
                         resultSet.getString("contact_email"),
                         resultSet.getTimestamp("created_at").toInstant(),
-                        resultSet.getTimestamp("updated_at").toInstant()),
+                        resultSet.getTimestamp("updated_at").toInstant(),
+                        resultSet.getBoolean("is_platform")),
                 clientId);
 
         return new CreatedTenant(created, adminEmail, token);
+    }
+
+    // -------------------------------------------------------------------------
+    //  A BANK'S STANDING
+    //
+    //  The platform tier may take a bank out of service and put it back. The
+    //  rule that governs BOTH is the same: nothing is deleted, and nothing is
+    //  recreated. The bank still exists, its staff still sign in, its makers
+    //  and checkers still work the cases already in their queue, and its
+    //  session history is still readable.
+    //
+    //  The one thing that changes is whether the bank may START a customer's
+    //  verification — and that is enforced where the session row is written,
+    //  not here.
+    // -------------------------------------------------------------------------
+
+    /**
+     * Takes a bank out of service.
+     *
+     * <p><strong>NOTHING IS DELETED. THE BANK'S STAFF, ITS REQUESTS, ITS SESSION
+     * HISTORY AND ITS CONFIGURATION ALL SURVIVE.</strong> What changes is the bank's
+     * standing: it may no longer start a customer's verification.
+     *
+     * <p><strong>AND IT IS STILL ABLE TO SIGN IN.</strong> A deactivated bank's staff
+     * must be able to sign in and find out why — that is the only way they can ask
+     * the platform to reactivate them. So the deactivation does not touch the auth
+     * tables, and it does not touch the API key.
+     *
+     * @param clientId the bank
+     * @param actorId  the platform administrator doing it
+     * @return the bank, with its new standing
+     */
+    @Transactional
+    public Client deactivateTenant(UUID clientId, UUID actorId) {
+        return changeTenantStatus(clientId, actorId,
+                Client.STATUS_SUSPENDED,
+                ClientAuditService.ChangeType.TENANT_DEACTIVATED);
+    }
+
+    /**
+     * Puts a bank back into service.
+     *
+     * <p><strong>ACTIVATION RESTORES THE STANDING AND CREATES NOTHING.</strong> Nothing was
+     * deleted when the bank was deactivated, so nothing is recreated when it is activated.
+     * The bank may start a customer's verification again.
+     *
+     * @param clientId the bank
+     * @param actorId  the platform administrator doing it
+     * @return the bank, with its new standing
+     */
+    @Transactional
+    public Client activateTenant(UUID clientId, UUID actorId) {
+        return changeTenantStatus(clientId, actorId,
+                Client.STATUS_ACTIVE,
+                ClientAuditService.ChangeType.TENANT_ACTIVATED);
+    }
+
+    /**
+     * Erases a bank permanently. Everything it owned goes with it.
+     *
+     * <p><strong>THIS IS NOT THE THIRD FORM OF THE STATUS CHANGE. IT IS THE OPPOSITE
+     * ONE.</strong> Deactivation took a bank out of service and left every byte of it in
+     * place; this removes the bank and everything it owned — its staff, its customers,
+     * its cases, its audit trail, its configuration. Nothing here can be undone, which
+     * is why the caller's typed confirmation is enforced below and not merely suggested
+     * by the dialog.
+     *
+     * <p><strong>THE FOUR CHECKS, IN THE ORDER THEY ARE MADE.</strong>
+     *
+     * <ol>
+     *   <li>The caller must be a platform administrator. A tenant administrator, a
+     *       maker and a checker are all refused — and they are refused by the ROLE
+     *       check, before the target is even looked at.
+     *   <li>The bank must exist. A bank that is not there is a missing resource, not a
+     *       rule violation, so the caller is told it is missing rather than being told
+     *       it may not be erased.
+     *   <li>The platform tenant itself may not be erased. The check is made HERE, in
+     *       Java, so the refusal carries a message a human can act on — AND the
+     *       function refuses it too, inside the transaction, where it cannot be raced
+     *       or bypassed by a future caller.
+     *   <li>The typed name must be the bank's exact name. This is the server-side half
+     *       of the confirmation dialog, and it is the half that matters: the dialog
+     *       disabling its button is a convenience, while this is the rule.
+     * </ol>
+     *
+     * <p><strong>WHY THE TYPED NAME IS CHECKED AT ALL, AND WHY IT IS CHECKED HERE.</strong>
+     * "Delete" is one click away from "Deactivate", and the two sit on the same row. A
+     * bank that was onboarded by mistake is erased on the strength of a mis-click, and
+     * the bank is gone for good. Making the administrator type the bank's name turns
+     * that one click into a deliberate act. But a UI gate is not a rule: a request made
+     * directly against the API carries no dialog at all, so the rule has to live where
+     * every request passes through. The dialog and this check read the SAME comparison
+     * — exact, case-sensitive, trimmed — so the two can never disagree about what
+     * counts as a confirmation.
+     *
+     * <p><strong>AND A REFUSAL DELETES NOTHING.</strong> Every check above is made
+     * BEFORE the erasure function is called, so a refused request leaves the bank
+     * exactly as it was — with its staff, its sessions and its trail all intact. A
+     * refusal that had already begun the erasure would be worse than no refusal at all.
+     *
+     * <p><strong>THE AUDIT ROW IS WRITTEN AFTER THE ERASURE, UNDER THE PLATFORM
+     * TENANT.</strong> {@code client.client_change_audit.client_id} references
+     * {@code client.clients(id)} with ON DELETE CASCADE, so a row written under the
+     * DELETED bank's own id would be destroyed by the very cascade that deleted the
+     * bank — the record of the erasure would erase itself, and the platform would be
+     * left with no trace of the act at all. The platform tenant is a DIFFERENT tenant,
+     * so a row written under its id survives. And that is also where the row belongs:
+     * the platform's trail records platform-level operations.
+     *
+     * <p><strong>THE OLD VALUE IS THE BANK'S LAST STANDING.</strong> It is the only
+     * trace of the bank that outlives the bank — everything else about it is gone.
+     *
+     * @param clientId  the bank to erase
+     * @param actorId   the platform administrator doing it
+     * @param typedName the bank's name, typed by the administrator to confirm
+     * @return the name of the bank that was erased
+     */
+    @Transactional
+    public String deleteTenant(UUID clientId, UUID actorId, String typedName) {
+
+        // THE CALLER MUST BE A PLATFORM ADMINISTRATOR. This is the authorisation, and
+        // it is the same check the other platform-only actions use — the role is read
+        // from the stored rows rather than from the token, so a revoked role stops
+        // working now and not when the token expires.
+        requirePlatformAdmin(actorId);
+
+        // THE BANK MUST EXIST.
+        Client tenant = readTenant(clientId);
+        if (tenant == null) {
+            log.warn("Platform admin {} tried to erase a tenant that does not exist: {}",
+                    actorId, clientId);
+            throw new ClientExceptions.NotFound("No bank with that id exists.");
+        }
+
+        // THE PLATFORM TENANT IS REFUSED. The Java check gives a message a human can
+        // act on; the function's own check is the authority, because it sits inside
+        // the transaction where it cannot be raced.
+        if (isPlatformTenant(tenant)) {
+            log.warn("Platform admin {} tried to erase the platform tenant {}", actorId,
+                    clientId);
+            throw new ClientExceptions.Unprocessable(
+                    "client.platform_tenant_protected",
+                    "The platform tenant cannot be deleted: it holds the platform "
+                            + "administrator's own account.",
+                    java.util.Map.of("clientId", clientId.toString()));
+        }
+
+        // THE TYPED NAME MUST BE THE BANK'S EXACT NAME. Trimmed, and case-sensitive:
+        // a confirmation that accepts any casing is a confirmation that can be
+        // satisfied by muscle memory, and this is the one check standing between a
+        // mis-click and an irreversible loss.
+        if (typedName == null || !tenant.name().equals(typedName.trim())) {
+            log.warn("Platform admin {} tried to erase tenant {} without typing its name",
+                    actorId, clientId);
+            throw new ClientExceptions.Unprocessable(
+                    "client.tenant_name_mismatch",
+                    "Type the bank's exact name to confirm the deletion.",
+                    java.util.Map.of("expectedName", tenant.name()));
+        }
+
+        // THE ERASURE. One function, one transaction, thirteen schemas. It either
+        // removes everything or removes nothing.
+        String deletedName = clientJdbcTemplate.queryForObject(
+                DELETE_CLIENT_SQL, String.class, clientId);
+
+        if (deletedName == null) {
+            // The row was gone by the time the function ran — another administrator
+            // erased it a moment ago. The read above proved it existed, so this is a
+            // race, and the truth is that it is not there.
+            log.warn("Tenant {} vanished between the read and the erasure", clientId);
+            throw new ClientExceptions.NotFound("No bank with that id exists.");
+        }
+
+        // THE TRAIL. Written AFTER the erasure, under the PLATFORM tenant's id — the
+        // deleted bank's own id would have been cascaded away by the erasure itself.
+        //
+        // The FIVE-ARGUMENT overload is used on purpose: it reads the actor's kind
+        // from the CREDENTIAL rather than taking it as an argument, so the row cannot
+        // claim a kind of actor the caller was not.
+        UUID platformClientId = readPlatformClientId();
+        clientTenantScope.inScope(platformClientId, () -> {
+            auditService.record(platformClientId,
+                    ClientAuditService.ChangeType.TENANT_DELETED,
+                    tenant.status(),
+                    "DELETED",
+                    actorId);
+            return null;
+        });
+
+        log.info("Tenant {} ({}) was erased by platform admin {}", clientId, deletedName,
+                actorId);
+
+        return deletedName;
+    }
+
+    /**
+     * Whether this tenant is the platform tenant.
+     *
+     * <p><strong>THE MARKER IS A COLUMN, NOT A NAME.</strong> {@code client.clients} has
+     * an {@code is_platform} column, backfilled once by name at migration time
+     * (client/V34). A name-based guard would have stopped protecting the platform the
+     * moment somebody edited a label, and would have started erasing a bank that
+     * legitimately called itself "eKYC Platform".
+     *
+     * <p><strong>AND IT COMES OFF THE ROW THE READ ALREADY FETCHED.</strong> The listing
+     * function carries the marker in its return set, so the tenant that was read for the
+     * existence check already carries the answer — and a second query would be a second
+     * chance for the two reads to disagree.
+     *
+     * @param tenant the tenant, as it was read
+     * @return true when this tenant is the platform tenant
+     */
+    private boolean isPlatformTenant(Client tenant) {
+        return tenant.isPlatform();
+    }
+
+    /**
+     * The platform tenant's id.
+     *
+     * <p>Read through the SECURITY DEFINER discovery function, because the platform
+     * tenant is outside every tenant's RLS scope.
+     *
+     * @return the platform tenant's id
+     */
+    private UUID readPlatformClientId() {
+        UUID platformClientId = clientJdbcTemplate.queryForObject(
+                PLATFORM_CLIENT_ID_SQL, UUID.class);
+        if (platformClientId == null) {
+            // The marker is set by migration and the platform tenant exists from the
+            // first boot, so this cannot happen — but if it DID, the erasure would
+            // have happened with no trail, and a silent trail is worse than a failed
+            // erasure.
+            throw new IllegalStateException(
+                    "The platform tenant is missing, so a tenant erasure cannot be recorded.");
+        }
+        return platformClientId;
+    }
+
+    /**
+     * The change itself, and the trail that records it.
+     *
+     * <p><strong>THE TENANT MUST EXIST, AND THE READ CROSSES THE BOUNDARY.</strong> The
+     * read goes through {@link #READ_ONE_SQL}, which is the SECURITY DEFINER function's
+     * result filtered by id — so no scope is needed for it, and no tenant is applied
+     * that is not the bank's own.
+     *
+     * <p><strong>THE SCOPE IS THE TARGET BANK'S, AND THAT IS WHAT MAKES THE AUDIT ROW
+     * POSSIBLE.</strong> The audit table's policy reads
+     * {@code client_id = current_setting('app.client_id')}, and the row being written is
+     * the TARGET bank's row — so the target bank's tenant must be applied to the
+     * connection the row is written on. The scope is opened around BOTH the change and
+     * the trail, on the CLIENT pool, so the two commit together or not at all.
+     *
+     * <p><strong>AND "ALREADY IN THAT STATE" IS A NO-OP THAT SUCCEEDS.</strong> A human
+     * WILL double-click. The function returns the previous status, and when it is already
+     * the wanted one nothing changed — so nothing is written to the trail, and the
+     * bank's "last changed" timestamp does not move either.
+     *
+     * @param clientId     the bank
+     * @param actorId      the platform administrator doing it
+     * @param wantedStatus the standing the bank is to be put into
+     * @param changeType   the kind of change, for the trail
+     * @return the bank, with its new standing
+     */
+    private Client changeTenantStatus(UUID clientId, UUID actorId,
+            String wantedStatus, ClientAuditService.ChangeType changeType) {
+
+        // THE TENANT MUST EXIST. A bank that is not there is a missing resource,
+        // not a rule violation — so the caller is told it is missing, rather
+        // than being told it may not be changed.
+        if (readTenant(clientId) == null) {
+            log.warn("Platform admin {} tried to change the standing of a tenant that does not "
+                    + "exist: {}", actorId, clientId);
+            throw new ClientExceptions.NotFound(
+                    "No bank with that id exists.");
+        }
+
+        return clientTenantScope.inScope(clientId, () -> {
+
+            // THE CHANGE. The function returns the PREVIOUS status, or NULL when
+            // there is no such tenant — which cannot happen here, because the read
+            // above proved the row exists, but it is checked rather than assumed.
+            String previous = clientJdbcTemplate.queryForObject(
+                    SET_STATUS_SQL, String.class, clientId, wantedStatus);
+
+            if (previous == null) {
+                throw new ClientExceptions.NotFound("No bank with that id exists.");
+            }
+
+            // ALREADY IN THAT STATE. Nothing changed, so nothing is written to the
+            // trail — and the bank's "last changed" timestamp did not move, which
+            // is exactly what the function did.
+            if (wantedStatus.equals(previous)) {
+                log.info("Tenant {} was already {}, so nothing was changed", clientId,
+                        wantedStatus);
+                return readTenant(clientId);
+            }
+
+            // THE TRAIL. Written INSIDE the scope above, because the row is the
+            // target bank's row and the policy is keyed on the scope's tenant.
+            //
+            // The FIVE-ARGUMENT overload is used on purpose: it reads the actor's
+            // kind from the CREDENTIAL rather than taking it as an argument, so
+            // the row cannot claim a kind of actor the caller was not.
+            auditService.record(clientId, changeType, previous, wantedStatus, actorId);
+
+            log.info("Tenant {} moved from {} to {} by platform admin {}", clientId,
+                    previous, wantedStatus, actorId);
+
+            return readTenant(clientId);
+        });
+    }
+
+    /**
+     * Reads one tenant, across the tenant boundary.
+     *
+     * <p>The listing function returns a set, so the filter is applied to its result.
+     *
+     * @param clientId the tenant
+     * @return the tenant, or null when there is no such tenant
+     */
+    private Client readTenant(UUID clientId) {
+        List<Client> found = clientJdbcTemplate.query(READ_ONE_SQL,
+                (resultSet, rowNum) -> new Client(
+                        resultSet.getObject("id", UUID.class),
+                        resultSet.getString("name"),
+                        Environment.valueOf(resultSet.getString("environment")),
+                        resultSet.getString("status"),
+                        resultSet.getString("contact_email"),
+                        resultSet.getTimestamp("created_at").toInstant(),
+                        resultSet.getTimestamp("updated_at").toInstant(),
+                        resultSet.getBoolean("is_platform")),
+                clientId);
+
+        if (found.isEmpty()) {
+            return null;
+        }
+
+        return found.get(0);
     }
 
     /**
