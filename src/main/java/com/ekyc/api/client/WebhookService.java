@@ -401,6 +401,161 @@ public class WebhookService {
     }
 
     // -------------------------------------------------------------------------
+    //  The tenant administrator's single wheel
+    // -------------------------------------------------------------------------
+
+    /**
+     * Creates an endpoint for the tenant's webhook configuration.
+     *
+     * <p><strong>THE EVENT LIST IS FIXED, AND IT IS THE ACCEPTANCE.</strong> The tenant
+     * administrator's configuration is the acceptance webhook — one thing, subscribed to
+     * one event. The general-purpose {@code create(...)} above remains the surface for a
+     * tenant who wants the other events.
+     *
+     * @param clientId the tenant
+     * @param url      the endpoint's URL
+     * @param events   the events it subscribes to
+     * @param secret   the secret to use, or null to have one generated
+     * @return the endpoint's id
+     */
+    public UUID createEndpoint(UUID clientId, String url, List<String> events,
+            String secret) {
+        validateEvents(events);
+
+        return tenantScope.inScope(clientId, () -> {
+            UUID id = UUID.randomUUID();
+            String effectiveSecret = secret == null || secret.isBlank()
+                    ? generateSecret()
+                    : secret;
+            Instant now = Instant.now();
+
+            clientJdbcTemplate.update("""
+                    INSERT INTO client.webhook_endpoints
+                        (id, client_id, url, secret_hash, secret_ciphertext, events,
+                         status, created_at, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?::jsonb, 'ACTIVE', ?, ?)
+                    """,
+                    id,
+                    clientId,
+                    url,
+                    hash(effectiveSecret),
+                    encryption.encrypt(effectiveSecret),
+                    toJson(events),
+                    java.sql.Timestamp.from(now),
+                    java.sql.Timestamp.from(now));
+
+            log.info("A webhook endpoint {} was created for tenant {}", id, clientId);
+
+            return id;
+        });
+    }
+
+    /**
+     * Changes an endpoint's URL.
+     *
+     * @param clientId   the tenant
+     * @param endpointId the endpoint
+     * @param url        the new URL
+     */
+    public void updateEndpointUrl(UUID clientId, UUID endpointId, String url) {
+        tenantScope.inScope(clientId, () -> {
+            int updated = clientJdbcTemplate.update("""
+                    UPDATE client.webhook_endpoints
+                    SET url = ?, updated_at = ?
+                    WHERE id = ? AND client_id = ?
+                    """,
+                    url,
+                    java.sql.Timestamp.from(Instant.now()),
+                    endpointId,
+                    clientId);
+
+            if (updated == 0) {
+                throw new ClientExceptions.NotFound(
+                        "No webhook endpoint with that id exists for this tenant.");
+            }
+            return null;
+        });
+    }
+
+    /**
+     * Sets an endpoint's secret to a value the tenant chose.
+     *
+     * <p><strong>THE TENANT'S OWN SECRET IS ACCEPTED, NOT ONLY A GENERATED ONE.</strong> A
+     * bank whose security policy requires its secrets to come from its own vault cannot
+     * use a value the platform generated. So the tenant may supply one.
+     *
+     * @param clientId   the tenant
+     * @param endpointId the endpoint
+     * @param secret     the plaintext secret
+     */
+    public void setEndpointSecret(UUID clientId, UUID endpointId, String secret) {
+        if (secret == null || secret.isBlank()) {
+            throw new ClientExceptions.Unprocessable(
+                    "client.webhook_secret_required",
+                    "A webhook secret must not be blank.",
+                    java.util.Map.of());
+        }
+
+        tenantScope.inScope(clientId, () -> {
+            int updated = clientJdbcTemplate.update("""
+                    UPDATE client.webhook_endpoints
+                    SET secret_hash = ?, secret_ciphertext = ?, updated_at = ?
+                    WHERE id = ? AND client_id = ?
+                    """,
+                    hash(secret),
+                    encryption.encrypt(secret),
+                    java.sql.Timestamp.from(Instant.now()),
+                    endpointId,
+                    clientId);
+
+            if (updated == 0) {
+                throw new ClientExceptions.NotFound(
+                        "No webhook endpoint with that id exists for this tenant.");
+            }
+            return null;
+        });
+    }
+
+    /**
+     * Replaces an endpoint's secret with a freshly generated one, and returns it ONCE.
+     *
+     * <p><strong>THE NEW SECRET IS RETURNED EXACTLY ONCE.</strong> It is encrypted at
+     * rest, and every read path returns a mask. So the caller MUST pass it to the bank,
+     * and the bank MUST swap its verifier before the next delivery is signed with it.
+     *
+     * @param clientId   the tenant
+     * @param endpointId the endpoint
+     * @return the new plaintext secret
+     */
+    public String rotateEndpointSecret(UUID clientId, UUID endpointId) {
+        String secret = generateSecret();
+
+        tenantScope.inScope(clientId, () -> {
+            int updated = clientJdbcTemplate.update("""
+                    UPDATE client.webhook_endpoints
+                    SET secret_hash = ?, secret_ciphertext = ?, updated_at = ?
+                    WHERE id = ? AND client_id = ?
+                    """,
+                    hash(secret),
+                    encryption.encrypt(secret),
+                    java.sql.Timestamp.from(Instant.now()),
+                    endpointId,
+                    clientId);
+
+            if (updated == 0) {
+                throw new ClientExceptions.NotFound(
+                        "No webhook endpoint with that id exists for this tenant.");
+            }
+            return null;
+        });
+
+        log.info("The signing secret of webhook endpoint {} was rotated for tenant {}",
+                endpointId, clientId);
+
+        return secret;
+    }
+
+    // -------------------------------------------------------------------------
     //  The worker's endpoint lookup
     // -------------------------------------------------------------------------
 
