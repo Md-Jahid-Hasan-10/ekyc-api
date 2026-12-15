@@ -171,7 +171,7 @@ public final class WebhookUrlGuard {
         }
 
         if (isLiteralAddress(normalisedHost)) {
-            checkAddress(host, normalisedHost);
+            checkLiteralAddress(host, normalisedHost);
             return trimmed;
         }
 
@@ -204,21 +204,50 @@ public final class WebhookUrlGuard {
         }
 
         for (InetAddress address : addresses) {
-            checkAddress(host, address.getHostAddress());
+            checkAddress(host, address);
         }
 
         return trimmed;
     }
 
     /**
+     * Checks an address the URL named literally.
+     *
+     * <p><strong>A LITERAL ADDRESS IS JUDGED WITHOUT A DNS LOOKUP.</strong> There is
+     * nothing to resolve — the URL already says which address it means — so the check
+     * cannot be evaded by a name that answers differently the second time it is asked.
+     * The address is parsed by the JDK's own parser, which is what decides what counts
+     * as loopback and what counts as site-local.
+     *
+     * @param host    the host as the URL wrote it, for the message
+     * @param address the literal address
+     */
+    private static void checkLiteralAddress(String host, String address) {
+        InetAddress parsed;
+        try {
+            parsed = InetAddress.getByName(address);
+        } catch (UnknownHostException e) {
+            throw new WebhookUrlRejected("WEBHOOK_URL_MALFORMED",
+                    "'" + host + "' is not an address the platform understands.",
+                    "A webhook endpoint URL looks like https://example.com/webhooks/ekyc.");
+            }
+        checkAddress(host, parsed);
+    }
+
+    /**
      * Checks one address against the private, loopback, link-local and reserved ranges.
      *
+     * <p><strong>THE ADDRESS OBJECT IS CHECKED, NOT THE STRING RE-PARSED.</strong>
+     * Re-parsing the string would mean a second DNS lookup — and a second lookup is a
+     * second chance for the name to answer differently. The address that was resolved is
+     * the address that is judged.
+     *
      * @param host    the host name the address came from, for the message
-     * @param address the address
+     * @param address the resolved address
      */
-    private static void checkAddress(String host, String address) {
+    private static void checkAddress(String host, InetAddress address) {
 
-        String normalised = normaliseAddress(address);
+        String normalised = normaliseAddress(address.getHostAddress());
 
         if (METADATA_ADDRESS.equals(normalised)) {
             throw new WebhookUrlRejected("WEBHOOK_URL_METADATA_ADDRESS",
@@ -228,7 +257,7 @@ public final class WebhookUrlGuard {
                             + "tenant controls.");
         }
 
-        if (InetAddress.getByName(normalised).isLoopbackAddress()) {
+        if (address.isLoopbackAddress()) {
             throw new WebhookUrlRejected("WEBHOOK_URL_LOOPBACK",
                     "'" + host + "' resolves to the loopback address, and the platform will "
                             + "not deliver a webhook to itself.",
@@ -236,7 +265,7 @@ public final class WebhookUrlGuard {
                             + "tenant controls.");
         }
 
-        if (InetAddress.getByName(normalised).isLinkLocalAddress()) {
+        if (address.isLinkLocalAddress()) {
             throw new WebhookUrlRejected("WEBHOOK_URL_LINK_LOCAL",
                     "'" + host + "' resolves to a link-local address, and the platform will "
                             + "not deliver a webhook to it.",
@@ -244,7 +273,7 @@ public final class WebhookUrlGuard {
                             + "tenant controls.");
         }
 
-        if (InetAddress.getByName(normalised).isSiteLocalAddress()) {
+        if (address.isSiteLocalAddress()) {
             throw new WebhookUrlRejected("WEBHOOK_URL_PRIVATE_NETWORK",
                     "'" + host + "' resolves to a private network address, and the platform "
                             + "will not deliver a webhook to it.",
@@ -252,14 +281,14 @@ public final class WebhookUrlGuard {
                             + "tenant controls.");
         }
 
-        if (InetAddress.getByName(normalised).isMulticastAddress()) {
+        if (address.isMulticastAddress()) {
             throw new WebhookUrlRejected("WEBHOOK_URL_MULTICAST",
                     "'" + host + "' resolves to a multicast address, and the platform will "
                             + "not deliver a webhook to it.",
                     "A webhook endpoint must be a single host that answers an HTTP POST.");
         }
 
-        if (isReserved(address)) {
+        if (isReserved(address.getHostAddress())) {
             throw new WebhookUrlRejected("WEBHOOK_URL_RESERVED",
                     "'" + host + "' resolves to a reserved address, and the platform will "
                             + "not deliver a webhook to it.",

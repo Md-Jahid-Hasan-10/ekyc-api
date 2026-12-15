@@ -124,6 +124,98 @@ public class PlatformClientController {
                         CorrelationIdHolder.getOrCreate()));
     }
 
+    /**
+     * Takes a bank out of service.
+     *
+     * <p><strong>NOTHING IS DELETED.</strong> The bank's staff, its customer verifications, its
+     * session history and its configuration all survive. What changes is that the bank may no
+     * longer start a customer's verification — and its staff may still sign in, and its
+     * makers and checkers may still work the cases already in their queue.
+     *
+     * <p><strong>TWO ROUTES, NOT ONE ROUTE WITH A STATUS IN THE BODY.</strong> The route
+     * names the act, so the caller cannot name the wrong one, and each direction carries its
+     * own kind of change in the audit trail.
+     *
+     * @param clientId the bank
+     * @return the bank, with its new standing
+     */
+    @PostMapping("/dashboard/v1/platform/tenants/{clientId}/deactivate")
+    public ResponseEntity<ApiResponse<Client>> deactivateTenant(
+            @PathVariable UUID clientId) {
+
+        UUID userId = currentUserId();
+        platformClientService.requirePlatformAdmin(userId);
+
+        Client tenant = platformClientService.deactivateTenant(clientId, userId);
+
+        return ResponseEntity.ok(
+                ApiResponse.success(tenant, CorrelationIdHolder.getOrCreate()));
+    }
+
+    /**
+     * Puts a bank back into service.
+     *
+     * <p><strong>ACTIVATION CREATES NOTHING.</strong> Nothing was deleted when the bank was
+     * deactivated, so nothing is recreated now — the bank may start a customer's verification
+     * again.
+     *
+     * @param clientId the bank
+     * @return the bank, with its new standing
+     */
+    @PostMapping("/dashboard/v1/platform/tenants/{clientId}/activate")
+    public ResponseEntity<ApiResponse<Client>> activateTenant(
+            @PathVariable UUID clientId) {
+
+        UUID userId = currentUserId();
+        platformClientService.requirePlatformAdmin(userId);
+
+        Client tenant = platformClientService.activateTenant(clientId, userId);
+
+        return ResponseEntity.ok(
+                ApiResponse.success(tenant, CorrelationIdHolder.getOrCreate()));
+    }
+
+    /**
+     * Erases a bank permanently.
+     *
+     * <p><strong>EVERYTHING THE BANK OWNED GOES WITH IT.</strong> Its staff, its customers'
+     * information, its eKYC requests, its session records and history, its configuration,
+     * its invitations, its tokens, its documents and every other tenant-owned record. This
+     * is not a third form of the status change — it is the opposite of it, and it cannot
+     * be undone.
+     *
+     * <p><strong>THE BODY CARRIES THE CONFIRMATION, AND THE SERVER ENFORCES IT.</strong>
+     * The request names the bank the administrator typed, and the service compares it
+     * with the bank's actual name. The dialog in the console disables its button until
+     * the text matches, but that is only a convenience — a request made straight against
+     * the API carries no dialog at all, so the rule has to live where every request
+     * passes through. A request whose name does not match is refused with a 422
+     * {@code client.tenant_name_mismatch}, and the bank is left exactly as it was.
+     *
+     * <p><strong>THE THREE ROUTES STAY SEPARATE.</strong> Activate, deactivate and delete
+     * are three different acts with three different consequences, and each names itself in
+     * its own path — so a caller cannot name the wrong one.
+     *
+     * @param clientId the bank
+     * @param request  the bank's name, typed to confirm
+     * @return the name of the bank that was erased
+     */
+    @PostMapping("/dashboard/v1/platform/tenants/{clientId}/delete")
+    public ResponseEntity<ApiResponse<DeletedTenant>> deleteTenant(
+            @PathVariable UUID clientId,
+            @RequestBody DeleteTenantRequest request) {
+
+        UUID userId = currentUserId();
+        platformClientService.requirePlatformAdmin(userId);
+
+        String deletedName = platformClientService.deleteTenant(
+                clientId, userId, request.confirmName());
+
+        return ResponseEntity.ok(
+                ApiResponse.success(new DeletedTenant(clientId, deletedName),
+                        CorrelationIdHolder.getOrCreate()));
+    }
+
     // -------------------------------------------------------------------------
     //  The tenant tier — /dashboard/v1/client/staff
     //
@@ -381,6 +473,35 @@ public class PlatformClientController {
             @NotNull Environment environment,
             @Email String contactEmail,
             @NotBlank @Email String adminEmail) {
+    }
+
+    /**
+     * The deletion confirmation.
+     *
+     * <p><strong>THE FIELD IS NOT BLANKED, BECAUSE A MISSING NAME IS A REFUSAL AND NOT A
+     * MALFORMED REQUEST.</strong> A request with no name, or with the wrong name, is a
+     * request that has NOT confirmed the deletion — and the house pattern for that is a
+     * 422 that names what was expected, not a 400 that says the body was malformed. So
+     * the field is nullable here and the service compares it against the bank's real
+     * name; a null, a blank and a wrong name all get the same answer, and the bank
+     * survives all three.
+     *
+     * @param confirmName the bank's name, typed by the administrator
+     */
+    public record DeleteTenantRequest(String confirmName) {
+    }
+
+    /**
+     * The answer to a deletion.
+     *
+     * <p><strong>THE NAME COMES BACK, BECAUSE THE BANK IS GONE AND THE NAME IS ALL THAT
+     * IS LEFT OF IT.</strong> The success notice names the bank, and a name the caller
+     * cannot get back afterwards is worth carrying in the response.
+     *
+     * @param clientId the erased bank's identifier
+     * @param name     the erased bank's name
+     */
+    public record DeletedTenant(UUID clientId, String name) {
     }
 
     /**

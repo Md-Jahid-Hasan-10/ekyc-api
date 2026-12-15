@@ -22,6 +22,7 @@ import java.util.UUID;
  * @param contactEmail  the bank's contact address, or null
  * @param createdAt     when the tenant was created
  * @param updatedAt     when the tenant was last changed
+ * @param isPlatform    whether this tenant IS the platform tenant itself
  */
 public record Client(
         UUID id,
@@ -30,7 +31,8 @@ public record Client(
         String status,
         String contactEmail,
         Instant createdAt,
-        Instant updatedAt) {
+        Instant updatedAt,
+        boolean isPlatform) {
 
     /** A suspended tenant can still AUTHENTICATE — every business operation is refused. */
     public static final String STATUS_ACTIVE = "ACTIVE";

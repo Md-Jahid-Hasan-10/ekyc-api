@@ -211,6 +211,7 @@ public class TenantWebhookConfigService {
                     EVENT_ACCEPTED,
                     null,
                     null,
+                    null,
                     null);
         }
 
@@ -241,8 +242,8 @@ public class TenantWebhookConfigService {
                 endpointStatus,
                 hasSecret,
                 EVENT_ACCEPTED,
-                row.lastSuccessAt(),
-                row.lastFailureAt(),
+                row.lastSuccess(),
+                row.lastFailure(),
                 row.successCount(),
                 row.failureCount());
     }
@@ -340,9 +341,11 @@ public class TenantWebhookConfigService {
 
             String secret = webhookService.rotateEndpointSecret(clientId, endpointId);
 
-            auditService.record(clientId, actorId, "webhook.secret.rotated",
-                    "The tenant's webhook signing secret was rotated.", java.util.Map.of(
-                            "endpointId", endpointId.toString()));
+            auditService.record(clientId,
+                    ClientAuditService.ChangeType.WEBHOOK_SECRET_ROTATED,
+                    "A signing secret was configured.",
+                    "The tenant's webhook signing secret was rotated.",
+                    actorId);
 
             log.info("The webhook secret for tenant {} was rotated by {}", clientId, actorId);
 
@@ -475,9 +478,11 @@ public class TenantWebhookConfigService {
                     WHERE id = ? AND client_id = ?
                     """, deliveryId, clientId);
 
-            auditService.record(clientId, actorId, "webhook.delivery.retried",
+            auditService.record(clientId,
+                    ClientAuditService.ChangeType.WEBHOOK_CONFIG_CHANGED,
+                    "A webhook delivery was in status " + existing.status() + ".",
                     "A failed webhook delivery was queued for another attempt.",
-                    java.util.Map.of("deliveryId", deliveryId.toString()));
+                    actorId);
 
             log.info("Webhook delivery {} for tenant {} was queued for a manual retry",
                     deliveryId, clientId);
@@ -585,6 +590,38 @@ public class TenantWebhookConfigService {
         }
 
         return existingEndpointId;
+    }
+
+    /**
+     * The URL the tenant's configuration currently points at.
+     *
+     * <p><strong>THIS IS WHAT THE AUDIT ROW COMPARES AGAINST.</strong> A change of the
+     * webhook URL is a change of where every future customer's personal data goes, so
+     * the trail has to say what it was before. And it is read from the ENDPOINT row,
+     * because that is where the URL lives.
+     *
+     * @param clientId the tenant
+     * @return the current URL, or null when there is none
+     */
+    private String currentUrl(UUID clientId) {
+        List<ConfigRow> configs = clientJdbcTemplate.query(SELECT_CONFIG_SQL,
+                (resultSet, rowNum) -> new ConfigRow(
+                        resultSet.getBoolean("enabled"),
+                        resultSet.getObject("endpoint_id", UUID.class),
+                        null, null, null, null),
+                clientId);
+
+        if (configs.isEmpty() || configs.get(0).endpointId() == null) {
+            return null;
+        }
+
+        List<EndpointRow> endpoints = clientJdbcTemplate.query(SELECT_ENDPOINT_SQL,
+                (resultSet, rowNum) -> new EndpointRow(
+                        resultSet.getString("url"),
+                        resultSet.getString("status")),
+                configs.get(0).endpointId(), clientId);
+
+        return endpoints.isEmpty() ? null : endpoints.get(0).url();
     }
 
     /**

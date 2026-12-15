@@ -4,6 +4,7 @@ import com.ekyc.api.auth.AuthService;
 import com.ekyc.api.client.model.ClientRequests;
 import com.ekyc.api.client.model.ClientResponses;
 import com.ekyc.api.common.CorrelationIdHolder;
+import com.ekyc.api.common.TenantContextInterceptor.TenantIdentity;
 import com.ekyc.contracts.api.ApiResponse;
 import jakarta.validation.Valid;
 import java.util.List;
@@ -187,14 +188,14 @@ public class TenantWebhookConfigController {
     private Caller tenantAdministrator() {
         Authentication authentication = SecurityContextHolder.getContext().getAuthentication();
 
-        if (authentication == null || !authentication.isAuthenticated()) {
+        if (authentication == null
+                || !(authentication.getPrincipal() instanceof TenantIdentity identity)) {
             throw new AccessDeniedException("You are not allowed to perform this action.");
         }
 
-        UUID clientId = TenantContext.getClientId();
         UUID actorId = actorId(authentication);
 
-        List<String> roles = authService.rolesOf(clientId, actorId);
+        List<String> roles = authService.rolesOf(identity.clientId(), actorId);
 
         if (!ADMINISTRATOR_ROLES.stream().anyMatch(roles::contains)) {
             log.info("A user with roles {} was refused the tenant's webhook configuration",
@@ -202,7 +203,7 @@ public class TenantWebhookConfigController {
             throw new AccessDeniedException("You are not allowed to perform this action.");
         }
 
-        return new Caller(clientId, actorId);
+        return new Caller(identity.clientId(), actorId);
     }
 
     /**
