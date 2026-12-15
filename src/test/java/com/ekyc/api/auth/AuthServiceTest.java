@@ -454,9 +454,30 @@ class AuthServiceTest {
     void aPasswordChangeWithTheWrongCurrentPasswordIsRefused() {
         givenUser(user(0, null, false));
 
+        // THE REFUSAL HAS ITS OWN TYPE, AND NOT InvalidCredentials.
+        //
+        // <p><strong>WHY THIS IS NOT THE LOGIN'S INDISTINGUISHABLE 401.</strong> The rule
+        // that makes every login failure one indistinguishable answer is that the caller
+        // must not learn whether an ADDRESS exists. Here the caller already proved who
+        // they are — they hold a valid access token for a real account — so "your current
+        // password is wrong" discloses nothing they did not already know. And the two
+        // failures need different remedies: a revoked token means "sign in again", a
+        // wrong current password means "type your old password again".
         assertThatThrownBy(() -> service.changePassword(USER_ID, CLIENT_ID,
-                new AuthRequests.ChangePassword("the-wrong-password", "a-new-long-password")))
-                .isInstanceOf(AuthExceptions.InvalidCredentials.class);
+                new AuthRequests.ChangePassword("the-wrong-password", "a-new-long-password",
+                        "a-new-long-password")))
+                .isInstanceOf(AuthExceptions.WrongCurrentPassword.class);
+    }
+
+    @Test
+    @DisplayName("a password change whose CONFIRMATION does not match is refused")
+    void aPasswordChangeWithAMismatchedConfirmationIsRefused() {
+        givenUser(user(0, null, false));
+
+        assertThatThrownBy(() -> service.changePassword(USER_ID, CLIENT_ID,
+                new AuthRequests.ChangePassword(PASSWORD, "a-new-long-password",
+                        "a-different-password")))
+                .isInstanceOf(AuthExceptions.PasswordConfirmationMismatch.class);
     }
 
     @Test
@@ -465,7 +486,7 @@ class AuthServiceTest {
         givenUser(user(0, null, false));
 
         assertThatThrownBy(() -> service.changePassword(USER_ID, CLIENT_ID,
-                new AuthRequests.ChangePassword(PASSWORD, "short")))
+                new AuthRequests.ChangePassword(PASSWORD, "short", "short")))
                 .isInstanceOf(AuthExceptions.WeakPassword.class);
     }
 
@@ -475,7 +496,8 @@ class AuthServiceTest {
         givenUser(user(0, null, true));
 
         service.changePassword(USER_ID, CLIENT_ID,
-                new AuthRequests.ChangePassword(PASSWORD, "a-new-long-password"));
+                new AuthRequests.ChangePassword(PASSWORD, "a-new-long-password",
+                        "a-new-long-password"));
 
         // The UPDATE sets password_hash, must_change_password = false and
         // token_version = token_version + 1. The version bump is what invalidates every
@@ -502,7 +524,8 @@ class AuthServiceTest {
         givenUser(user(0, null, false));
 
         service.changePassword(USER_ID, CLIENT_ID,
-                new AuthRequests.ChangePassword(PASSWORD, "a-new-long-password"));
+                new AuthRequests.ChangePassword(PASSWORD, "a-new-long-password",
+                        "a-new-long-password"));
 
         // A refresh token is a seven-day credential. Leaving it alive would leave the
         // attacker's way back in open, and would defeat the token-version mechanism

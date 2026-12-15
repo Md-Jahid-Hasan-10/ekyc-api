@@ -52,12 +52,25 @@ public final class AuthRequests {
      * invitation has no password to present, because an invitation never carries one.
      * That case goes through {@link AcceptInvite}, not through this request.
      *
+     * <p><strong>AND WHY THE CONFIRMATION IS IN THE REQUEST AND NOT ONLY ON THE FORM.</strong>
+     * The form compares the two fields before it submits, because a person who mistyped
+     * their new password should be told so at the field rather than after a round trip.
+     * But the form is the CLIENT, and a client is not the security boundary — the request
+     * can arrive from anywhere. So the server checks the pair too, and refuses the request
+     * when they disagree.
+     *
+     * <p>The comparison is done with {@link java.security.MessageDigest#isEqual} rather
+     * than {@link String#equals}, so the server does not leak the position of the first
+     * differing character through how long the comparison takes.
+     *
      * @param currentPassword the password as it is now
      * @param newPassword     the password to set
+     * @param confirmPassword the new password again, as it was typed
      */
     public record ChangePassword(
             @NotBlank String currentPassword,
-            @NotBlank String newPassword) {
+            @NotBlank String newPassword,
+            @NotBlank String confirmPassword) {
     }
 
     /**

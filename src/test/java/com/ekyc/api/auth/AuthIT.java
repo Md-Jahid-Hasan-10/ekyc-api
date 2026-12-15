@@ -619,6 +619,33 @@ class AuthIT {
                 changePasswordBody("not-the-current-password", NEW_PASSWORD), token);
 
         assertThat(response.getStatusCode()).isEqualTo(HttpStatus.UNAUTHORIZED);
+        // AND THE CODE IS ITS OWN.
+        //
+        // <p><strong>WHY THIS IS NOT {@code auth.invalid_credentials}.</strong> The rule
+        // that makes every LOGIN failure one indistinguishable answer is that the caller
+        // must not learn whether an ADDRESS exists. This endpoint's caller already proved
+        // who they are — they hold a valid access token for a real account — so "your
+        // current password is wrong" tells them nothing they did not already know. And the
+        // remedy differs: a revoked token means "sign in again", a wrong current password
+        // means "type your old password again".
+        assertThat(errorCodeOf(response)).isEqualTo("auth.wrong_current_password");
+        // And the password was NOT changed.
+        assertThat(tokenVersion(TENANT, EMAIL)).isZero();
+    }
+
+    @Test
+    @DisplayName("a password change whose CONFIRMATION does not match is 422")
+    void aPasswordChangeWithAMismatchedConfirmationIsUnprocessable() throws Exception {
+        String token = dataOf(post("/api/v1/auth/login",
+                loginBody(TENANT, EMAIL, PASSWORD))).get("accessToken").asText();
+
+        // The two fields say different things about the password that was wanted.
+        ResponseEntity<String> response = post("/dashboard/v1/auth/change-password",
+                changePasswordBody(PASSWORD, NEW_PASSWORD, "a-different-password"), token);
+
+        assertThat(response.getStatusCode()).isEqualTo(HttpStatus.UNPROCESSABLE_ENTITY);
+        assertThat(errorCodeOf(response)).isEqualTo("auth.password_confirmation_mismatch");
+        // AND NOTHING CHANGED — a refused request must not have touched the hash.
         assertThat(tokenVersion(TENANT, EMAIL)).isZero();
     }
 
@@ -939,10 +966,31 @@ class AuthIT {
                 """.formatted(refreshToken);
     }
 
+    /**
+     * The change-password body, with the confirmation matching the new password.
+     *
+     * <p><strong>THE CONFIRMATION IS SENT, AND IT IS SENT AS THE SAME STRING.</strong> The
+     * request carries three fields now, and the third is the new password again. This is
+     * the honest shape of the request — the endpoint compares the pair, and a body that
+     * omitted the confirmation would be a body the endpoint has to treat as a mismatch.
+     */
     private String changePasswordBody(String currentPassword, String newPassword) {
+        return changePasswordBody(currentPassword, newPassword, newPassword);
+    }
+
+    /**
+     * The change-password body, with a confirmation that may differ from the new
+     * password.
+     *
+     * @param currentPassword the password as it is now
+     * @param newPassword     the password to set
+     * @param confirmPassword what the user typed into the confirmation field
+     */
+    private String changePasswordBody(String currentPassword, String newPassword,
+            String confirmPassword) {
         return """
-                {"currentPassword":"%s","newPassword":"%s"}
-                """.formatted(currentPassword, newPassword);
+                {"currentPassword":"%s","newPassword":"%s","confirmPassword":"%s"}
+                """.formatted(currentPassword, newPassword, confirmPassword);
     }
 
     private String forgotPasswordBody(UUID clientId, String email) {

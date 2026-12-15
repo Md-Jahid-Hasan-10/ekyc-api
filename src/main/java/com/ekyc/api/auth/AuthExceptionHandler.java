@@ -109,6 +109,33 @@ public class AuthExceptionHandler {
     public static final String WEAK_PASSWORD_CODE = "auth.weak_password";
 
     /**
+     * The code for "the current password you typed is wrong".
+     *
+     * <p><strong>DISTINCT FROM {@code auth.invalid_credentials}, AND IT IS SAFE TO BE.</strong>
+     * The rule that makes every LOGIN failure one indistinguishable 401 is that the caller
+     * must not learn whether an ADDRESS exists. This endpoint's caller has already proved
+     * who they are — they hold a valid access token for a real account — so telling them
+     * that the string they typed does not match their own stored hash discloses nothing
+     * they did not already know.
+     *
+     * <p>And the two failures need different answers. A revoked token means "sign in
+     * again"; a wrong current password means "type your old password again". A client
+     * that branches on one code cannot branch on the other, and a user who is told to sign
+     * in again for a typo is sent to a page they do not need to be on.
+     */
+    public static final String WRONG_CURRENT_PASSWORD_CODE = "auth.wrong_current_password";
+
+    /**
+     * The code for "the new password and its confirmation do not match".
+     *
+     * <p>Distinct from {@code auth.weak_password} because the problem is different: the
+     * password may be perfectly acceptable, and it is the PAIR that is inconsistent. A
+     * client that branches on one of those two codes cannot branch on the other.
+     */
+    public static final String PASSWORD_CONFIRMATION_MISMATCH_CODE =
+            "auth.password_confirmation_mismatch";
+
+    /**
      * The code for "you are known and may not do this".
      *
      * <p>Distinct from the gateway's {@code auth.forbidden} for the reason given on the
@@ -135,6 +162,29 @@ public class AuthExceptionHandler {
     }
 
     /**
+     * The current password presented at the change-password endpoint was wrong.
+     *
+     * <p><strong>A 401 WITH ITS OWN CODE, AND THAT IS THE POINT.</strong> The status is
+     * 401 because a credential in the request did not work. The CODE is specific because
+     * the caller has already proved who they are, and the remedy is different: type your
+     * old password again, rather than sign in again.
+     *
+     * <p>The reason is NOT logged with the address, for the same reason the other refusals
+     * keep the reason out of the response — the request that was refused carried the
+     * address, and the operator has the request.
+     */
+    @ExceptionHandler(AuthExceptions.WrongCurrentPassword.class)
+    public ResponseEntity<ApiResponse<Void>> handleWrongCurrentPassword(
+            AuthExceptions.WrongCurrentPassword exception, HttpServletRequest request) {
+
+        log.info("Password change refused on {} {}: the current password did not match",
+                request.getMethod(), request.getRequestURI());
+
+        return error(HttpStatus.UNAUTHORIZED, WRONG_CURRENT_PASSWORD_CODE,
+                AuthExceptions.WrongCurrentPassword.MESSAGE);
+    }
+
+    /**
      * The password does not satisfy the platform's policy.
      *
      * <p>422 rather than 400, and the violation IS reported. The caller is already
@@ -149,6 +199,26 @@ public class AuthExceptionHandler {
         return error(HttpStatus.UNPROCESSABLE_ENTITY, WEAK_PASSWORD_CODE,
                 "The password does not satisfy the platform's password policy.",
                 Map.of("violation", exception.violation()));
+    }
+
+    /**
+     * The new password and its confirmation did not match.
+     *
+     * <p>422, and the same reasoning as the weak-password refusal: the caller is
+     * authenticated, the request is well-formed, and the answer is actionable — type the
+     * same password twice.
+     *
+     * <p>Neither password is echoed. The refusal names the problem and nothing else.
+     */
+    @ExceptionHandler(AuthExceptions.PasswordConfirmationMismatch.class)
+    public ResponseEntity<ApiResponse<Void>> handlePasswordConfirmationMismatch(
+            AuthExceptions.PasswordConfirmationMismatch exception, HttpServletRequest request) {
+
+        log.info("Password change refused on {} {}: the new password and its confirmation "
+                + "did not match", request.getMethod(), request.getRequestURI());
+
+        return error(HttpStatus.UNPROCESSABLE_ENTITY, PASSWORD_CONFIRMATION_MISMATCH_CODE,
+                AuthExceptions.PasswordConfirmationMismatch.MESSAGE);
     }
 
     /**

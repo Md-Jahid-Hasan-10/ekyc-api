@@ -631,12 +631,44 @@ public class AuthService {
         // token is not enough to take the account over permanently.
         if (!passwordService.verify(request.currentPassword(), user.passwordHash())) {
             log.info("Password change for user {} with a wrong current password", userId);
-            throw new AuthExceptions.InvalidCredentials();
+            // ITS OWN EXCEPTION, AND NOT InvalidCredentials.
+            //
+            // <p><strong>WHY THIS IS NOT THE LOGIN'S INDISTINGUISHABLE 401.</strong> The
+            // rule that makes every login failure one indistinguishable answer is that the
+            // caller must not learn whether an ADDRESS exists. Here the caller already
+            // proved who they are — they hold a valid access token for a real account — so
+            // "your current password is wrong" discloses nothing they did not already know:
+            // they know their own address exists, and they know the string they typed does
+            // not match it.
+            //
+            // <p>And the two failures need different remedies. A revoked token means "sign
+            // in again"; a wrong current password means "type your old password again".
+            throw new AuthExceptions.WrongCurrentPassword();
         }
 
         String violation = passwordService.policyViolation(request.newPassword());
         if (violation != null) {
             throw new AuthExceptions.WeakPassword(violation);
+        }
+
+        // THE CONFIRMATION IS CHECKED HERE AND NOT ONLY ON THE FORM.
+        //
+        // <p>The form compares the two fields before it submits, because a person who
+        // mistyped their new password should be told at the FIELD rather than after a
+        // round trip. But the form is the CLIENT, and a client is not the security
+        // boundary — the request can arrive from anywhere, and a caller who sends a
+        // mismatched pair has said two different things about the password they want.
+        //
+        // <p><strong>AND THE COMPARISON IS CONSTANT-TIME.</strong> String.equals stops at
+        // the first differing character, so how long it takes says WHERE the difference
+        // was. MessageDigest.isEqual does not, and it is used here so the refusal does not
+        // become an oracle for the secret one character at a time.
+        if (!MessageDigest.isEqual(
+                request.newPassword().getBytes(StandardCharsets.UTF_8),
+                request.confirmPassword().getBytes(StandardCharsets.UTF_8))) {
+            log.info("Password change for user {} refused: the new password and its "
+                    + "confirmation did not match", userId);
+            throw new AuthExceptions.PasswordConfirmationMismatch();
         }
 
         String newHash = passwordService.hash(request.newPassword());

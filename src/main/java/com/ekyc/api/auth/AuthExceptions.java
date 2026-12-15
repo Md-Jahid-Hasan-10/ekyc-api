@@ -113,6 +113,70 @@ public final class AuthExceptions {
     }
 
     /**
+     * The CURRENT password presented at the change-password endpoint was wrong.
+     *
+     * <p><strong>THIS IS NOT AN ENUMERATION ORACLE, BECAUSE THE CALLER IS ALREADY
+     * AUTHENTICATED.</strong> The rule that makes every login failure one indistinguishable
+     * 401 is that the caller must not learn whether an ADDRESS exists. Here the caller has
+     * already proved who they are — they hold a valid access token for a real account — so
+     * telling them "the current password you typed is wrong" discloses nothing they did
+     * not already know: they know their own address exists, and they know the string they
+     * typed does not match it.
+     *
+     * <p><strong>AND IT IS A DIFFERENT FAILURE FROM THE OTHERS.</strong> The change-password
+     * endpoint's other 401 — a revoked or expired token — means "sign in again". This one
+     * means "type your old password again". A client that branches on one code cannot
+     * branch on the other, and a user who is told to sign in again for a typo is sent to
+     * a page they do not need to be on.
+     *
+     * <p>So this is its own type, and it carries its own code. The status is still 401,
+     * because the request carried a credential that did not work.
+     */
+    public static class WrongCurrentPassword extends AuthException {
+
+        private static final long serialVersionUID = 1L;
+
+        /**
+         * The message this failure carries.
+         *
+         * <p>The same string the client shows, so the operator's log and the user's screen
+         * say the same thing.
+         */
+        public static final String MESSAGE = "The current password is incorrect.";
+
+        public WrongCurrentPassword() {
+            super(MESSAGE);
+        }
+    }
+
+    /**
+     * The new password and its confirmation were not the same string.
+     *
+     * <p><strong>422, AND NOT 400.</strong> The request is well-formed — the caller is
+     * authenticated, the current password was right, and both fields carry a value. What
+     * is unacceptable is that the two fields DISAGREE, and the caller is told so
+     * specifically.
+     *
+     * <p><strong>AND THE PASSWORD IS NOT QUOTED BACK.</strong> The message names the
+     * problem and nothing else. Echoing either value into the response would put a
+     * password — or a hash of one — into a log line and a browser's network tab.
+     */
+    public static class PasswordConfirmationMismatch extends AuthException {
+
+        private static final long serialVersionUID = 1L;
+
+        /**
+         * The message this failure carries.
+         */
+        public static final String MESSAGE =
+                "The new password and its confirmation do not match.";
+
+        public PasswordConfirmationMismatch() {
+            super(MESSAGE);
+        }
+    }
+
+    /**
      * The invitation token is not usable.
      *
      * <p>Unknown, already accepted, or expired — all one answer, for the same reason the
