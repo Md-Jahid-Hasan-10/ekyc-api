@@ -140,6 +140,8 @@ public class TenantWebhookConfigService {
 
     private final ClientTenantScope tenantScope;
 
+    private final com.ekyc.api.common.SharedTenantScope sharedTenantScope;
+
     private final WebhookService webhookService;
 
     private final ClientAuditService auditService;
@@ -152,12 +154,14 @@ public class TenantWebhookConfigService {
             @Qualifier("sharedJdbcTemplate")
             JdbcTemplate sharedJdbcTemplate,
             ClientTenantScope tenantScope,
+            com.ekyc.api.common.SharedTenantScope sharedTenantScope,
             WebhookService webhookService,
             ClientAuditService auditService,
             WebhookUrlPolicy policy) {
         this.clientJdbcTemplate = clientJdbcTemplate;
         this.sharedJdbcTemplate = sharedJdbcTemplate;
         this.tenantScope = tenantScope;
+        this.sharedTenantScope = sharedTenantScope;
         this.webhookService = webhookService;
         this.auditService = auditService;
         this.requireHttps = policy.requireHttps();
@@ -372,7 +376,16 @@ public class TenantWebhookConfigService {
      * @return the deliveries
      */
     public ClientResponses.WebhookDeliveryLog readDeliveries(UUID clientId, int limit, int offset) {
-        return tenantScope.inScope(clientId, () -> {
+        // THE SHARED POOL'S OWN SCOPE, AND NOT THE CLIENT'S.
+        //
+        // The delivery log lives in `shared`, and `shared` is a DIFFERENT POOL — so the
+        // tenant setting applied on the client pool's connection is invisible to a query
+        // that borrows a connection from the shared pool. The shared pool's scope opens
+        // its own transaction on its own connection and applies the tenant there.
+        //
+        // Without it the read returns ZERO rows rather than an error, and the tenant
+        // administrator is shown "you have never had a delivery" when they have.
+        return sharedTenantScope.inScope(clientId, () -> {
             List<DeliveryRow> rows = sharedJdbcTemplate.query(SELECT_DELIVERIES_SQL,
                     (resultSet, rowNum) -> new DeliveryRow(
                             resultSet.getObject("id", UUID.class),
@@ -409,7 +422,7 @@ public class TenantWebhookConfigService {
      * @return the delivery
      */
     public ClientResponses.WebhookDeliveryView readDelivery(UUID clientId, UUID deliveryId) {
-        return tenantScope.inScope(clientId, () -> {
+        return sharedTenantScope.inScope(clientId, () -> {
             List<DeliveryRow> rows = sharedJdbcTemplate.query(SELECT_DELIVERY_SQL,
                     (resultSet, rowNum) -> new DeliveryRow(
                             resultSet.getObject("id", UUID.class),
@@ -458,17 +471,24 @@ public class TenantWebhookConfigService {
      * @return the delivery, in its new state
      */
     public ClientResponses.WebhookDeliveryView retry(UUID clientId, UUID deliveryId, UUID actorId) {
-        return tenantScope.inScope(clientId, () -> {
-            ClientResponses.WebhookDeliveryView existing = readDelivery(clientId, deliveryId);
+        // THE DELIVERY'S OWN STATE LIVES IN `shared`, AND THE AUDIT ROW LIVES IN `client`.
+        //
+        // So the two halves run in their own scopes: the shared half inside the shared
+        // pool's transaction, and the audit half inside the client pool's. Nesting the
+        // two would put the shared write inside the client transaction, where the tenant
+        // setting is applied to a different connection and the shared write would be
+        // refused by the very policy that is meant to protect it.
+        ClientResponses.WebhookDeliveryView existing = readDelivery(clientId, deliveryId);
 
-            if ("DELIVERED".equals(existing.status())) {
-                throw new ClientExceptions.Unprocessable(
-                        "client.webhook_delivery_already_delivered",
-                        "That delivery was already accepted by the receiving API, so there "
-                                + "is nothing to retry.",
-                        java.util.Map.of("status", existing.status()));
-            }
+        if ("DELIVERED".equals(existing.status())) {
+            throw new ClientExceptions.Unprocessable(
+                    "client.webhook_delivery_already_delivered",
+                    "That delivery was already accepted by the receiving API, so there "
+                            + "is nothing to retry.",
+                    java.util.Map.of("status", existing.status()));
+        }
 
+        sharedTenantScope.inScope(clientId, () -> {
             sharedJdbcTemplate.update("""
                     UPDATE shared.webhook_delivery_log
                     SET status = 'PENDING',
@@ -477,18 +497,22 @@ public class TenantWebhookConfigService {
                         updated_at = now()
                     WHERE id = ? AND client_id = ?
                     """, deliveryId, clientId);
+            return null;
+        });
 
+        tenantScope.inScope(clientId, () -> {
             auditService.record(clientId,
                     ClientAuditService.ChangeType.WEBHOOK_CONFIG_CHANGED,
                     "A webhook delivery was in status " + existing.status() + ".",
                     "A failed webhook delivery was queued for another attempt.",
                     actorId);
-
-            log.info("Webhook delivery {} for tenant {} was queued for a manual retry",
-                    deliveryId, clientId);
-
-            return readDelivery(clientId, deliveryId);
+            return null;
         });
+
+        log.info("Webhook delivery {} for tenant {} was queued for a manual retry",
+                deliveryId, clientId);
+
+        return readDelivery(clientId, deliveryId);
     }
 
     /**
@@ -502,7 +526,12 @@ public class TenantWebhookConfigService {
      * @param clientId the tenant
      */
     public void refreshSummary(UUID clientId) {
-        tenantScope.inScope(clientId, () -> {
+        // THE SUMMARY IS DERIVED FROM THE MIRROR, AND THE MIRROR IS IN `shared`.
+        //
+        // So the derivation reads on the shared pool — in the shared pool's own scope,
+        // because that is where the tenant setting has to be applied for the read to see
+        // anything — and the result is then written to the client pool.
+        SummaryRow row = sharedTenantScope.inScope(clientId, () -> {
             List<SummaryRow> rows = sharedJdbcTemplate.query("""
                     SELECT
                         MAX(last_attempt_at) FILTER (WHERE status = 'DELIVERED') AS last_success,
@@ -520,12 +549,14 @@ public class TenantWebhookConfigService {
                             resultSet.getLong("failures")),
                     clientId);
 
-            if (rows.isEmpty()) {
-                return null;
-            }
+            return rows.isEmpty() ? null : rows.get(0);
+        });
 
-            SummaryRow row = rows.get(0);
+        if (row == null) {
+            return;
+        }
 
+        tenantScope.inScope(clientId, () -> {
             clientJdbcTemplate.update("""
                     UPDATE client.tenant_webhook_config
                     SET last_success_at = ?, last_failure_at = ?,

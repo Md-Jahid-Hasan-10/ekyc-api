@@ -7,8 +7,11 @@ import com.ekyc.api.common.SchemaDataSourceConfig;
 import com.ekyc.api.common.SchemaDataSourceProperties;
 import com.ekyc.api.record.RecordService;
 import com.ekyc.api.record.RecordTenantScope;
+import com.ekyc.api.workflow.AcceptedEventPayloadBuilder;
+import com.ekyc.api.workflow.AcceptedEventWriter;
 import com.ekyc.api.workflow.ReviewService;
 import com.ekyc.api.workflow.VerdictService;
+import com.ekyc.api.workflow.WorkflowOutboxWriter;
 import com.ekyc.api.workflow.WorkflowRepository;
 import com.ekyc.api.workflow.WorkflowService;
 import com.ekyc.api.workflow.WorkflowTenantScope;
@@ -148,7 +151,11 @@ class AuditReadProjectionScenariosIT {
         workflowScope = new WorkflowTenantScope(workflowTemplate, gatewayProperties());
         workflowService = new WorkflowService(workflowRepository, workflowScope);
         reviewService = new ReviewService(workflowRepository, workflowScope);
-        verdictService = new VerdictService(workflowRepository, workflowScope);
+        verdictService = new VerdictService(workflowRepository, workflowScope,
+                new AcceptedEventWriter(
+                        new WorkflowOutboxWriter(workflowTemplate, gatewayProperties()),
+                        gatewayProperties()),
+                new AcceptedEventPayloadBuilder(workflowTemplate));
 
         // THE TRAIL IS READ BY THE ROLE THAT OWNS IT — the workflow role, on the workflow
         // pool. The record role holds no grant on the audit projection's view, so this

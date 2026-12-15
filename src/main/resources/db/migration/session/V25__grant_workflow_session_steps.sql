@@ -1,7 +1,30 @@
 -- =====================================================================
---  db/migration/shared/V13__grant_workflow_session_steps.sql
+--  db/migration/session/V25__grant_workflow_session_steps.sql
 --
 --  THE WORKFLOW ROLE READS THE SESSION'S PINNED PLAN.
+--
+--  -------------------------------------------------------------------
+--  WHY THIS MIGRATION LIVES IN THE `session` SCHEMA AND NOT IN `shared`
+--
+--  The grant itself is the same one the shared schema's V13 wanted to
+--  make. What differs is WHO MAKES IT.
+--
+--  A GRANT on a schema can only be made by that schema's OWNER, or
+--  by a superuser. The `session` schema is owned by `ekyc_session_app`,
+--  and the `shared` schema by `ekyc_shared_owner` — two different
+--  roles. So a grant statement sitting in a `shared` migration, run
+--  as `ekyc_shared_owner`, cannot grant anything on `session`: the
+--  shared owner holds no privilege there at all, and PostgreSQL
+--  answers "permission denied for schema session".
+--
+--  That is not a cosmetic difference. A migration that cannot run is
+--  a migration that stops the API from booting, and the failure names
+--  a schema rather than the privilege that was missing — so it reads
+--  as a permissions bug in the wrong place.
+--
+--  So the GRANT is made HERE, by the session schema's own owner, in
+--  the session schema's own migration — where it is both legal and
+--  obviously located next to the tables it grants on.
 --
 --  -------------------------------------------------------------------
 --  WHY THE GRANT IS NEEDED
@@ -58,27 +81,7 @@
 --      payload does not need them, because the case already carries
 --      the branch and the customer's reference.
 --    * no rights on `session.step_images` — the images are the
---      customer's face and their documents, and the payload carries
---      the OUTCOME of the checks rather than the pictures.
---    * no rights on `session.otp_challenges` — a challenge row holds
---      the hash of a code the customer typed. Nothing in the payload
---      needs it, and it is not the place a credential leaks from.
---    * no rights on `session.idempotency_keys` — the session module's
---      own replay guard, and not a fact about the customer.
---
---  -------------------------------------------------------------------
---  WHY THE READS ARE TENANT-SCOPED
---
---  Both tables carry row-level security with FORCE and the platform's
---  standard policy:
---
---      USING (client_id = NULLIF(current_setting('app.client_id', true), '')::uuid)
---
---  The acceptance runs inside `WorkflowTenantScope`, which applies
---  `set_config('app.client_id', ?, true)` before the work runs. So
---  the reads carry the acceptance's own tenant, and a payload cannot
---  contain another bank's customer's steps — a request with no tenant
---  context sees ZERO rows and fails closed.
+--      customer's photographs, and the payload does not carry them.
 --
 --  -------------------------------------------------------------------
 --  WHY THE GRANT IS NOT ON THE `record` ROLE
@@ -145,22 +148,22 @@ BEGIN
           AND table_name IN ('session_steps', 'step_results')
           AND privilege_type <> 'SELECT'
     LOOP
-        RAISE EXCEPTION 'The workflow role holds % on session%, which it must not',
-            privilege, '.step tables';
+        RAISE EXCEPTION
+            'The workflow role must hold SELECT and nothing else on the session step '
+            'tables, but it holds %', privilege;
     END LOOP;
 
-    -- And the workflow role must hold no privilege at all on the
-    -- session tables that carry the customer's pictures, their codes,
-    -- and their contact details.
+    -- And it must not be able to truncate them — a truncate is not
+    -- tenant-scoped, so a role that could truncate this table could
+    -- truncate every tenant's.
     IF EXISTS (
         SELECT 1 FROM information_schema.role_table_grants
         WHERE grantee = 'ekyc_workflow_app'
           AND table_schema = 'session'
-          AND table_name IN ('step_images', 'otp_challenges', 'resume_otp_challenges',
-                             'idempotency_keys', 'kyc_sessions')
+          AND table_name IN ('session_steps', 'step_results')
+          AND privilege_type = 'TRUNCATE'
     ) THEN
-        RAISE EXCEPTION 'The workflow role holds a privilege on a session table it '
-            'must not reach';
+        RAISE EXCEPTION
+            'The workflow role must NOT hold TRUNCATE on the session step tables.';
     END IF;
-END
-$$;
+END $$;

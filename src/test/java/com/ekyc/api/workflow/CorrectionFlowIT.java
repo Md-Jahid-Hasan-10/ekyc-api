@@ -141,7 +141,11 @@ class CorrectionFlowIT {
         tenantScope = new WorkflowTenantScope(workflowTemplate, gatewayProperties());
         workflowService = new WorkflowService(repository, tenantScope);
         reviewService = new ReviewService(repository, tenantScope);
-        verdictService = new VerdictService(repository, tenantScope);
+        verdictService = new VerdictService(repository, tenantScope,
+                new AcceptedEventWriter(
+                        new WorkflowOutboxWriter(workflowTemplate, gatewayProperties()),
+                        gatewayProperties()),
+                new AcceptedEventPayloadBuilder(workflowTemplate));
         correctionService = new CorrectionService(repository, tenantScope,
                 new WorkflowOutboxWriter(workflowTemplate, gatewayProperties()));
     }

@@ -57,7 +57,7 @@ import org.springframework.stereotype.Component;
  * ON THE TWO STEP TABLES AND NOTHING ELSE.</strong> The workflow role holds no privilege
  * on the session schema today; this class adds the narrowest grant that lets the
  * acceptance payload be assembled inside the acceptance's own transaction. See
- * {@code shared/V13__grant_workflow_session_steps.sql}.
+ * {@code session/V25__grant_workflow_session_steps.sql}.
  */
 @Component
 public class AcceptedEventPayloadBuilder {

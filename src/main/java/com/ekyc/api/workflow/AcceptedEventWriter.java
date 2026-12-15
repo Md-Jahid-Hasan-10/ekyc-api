@@ -127,6 +127,21 @@ public class AcceptedEventWriter {
 
         Map<String, Object> payload = new LinkedHashMap<>();
 
+        // THE SCHEMA VERSION, FIRST.
+        //
+        // <p><strong>IT IS IN THE PAYLOAD, AND IT IS A STRING.</strong> The bank stores
+        // what it receives — a payload it cannot parse later is a payload it will silently
+        // drop — so the shape carries its own version, and the version is a string so that
+        // {@code "1.1"} is a legal next version. A number would make the second version
+        // indistinguishable from the first in a bank that only ever saw integers.
+        //
+        // <p><strong>AND IT IS NOT THE ENVELOPE'S VERSION.</strong> The envelope's
+        // {@code version} is the CONTRACTS library's version — the shape of the envelope
+        // itself, which the bank does not parse. This is the version of the PAYLOAD, which
+        // the bank does parse, and the two move independently: a payload can change while
+        // the envelope stays as it is.
+        payload.put("schema_version", AcceptedEventPayloadBuilder.SCHEMA_VERSION);
+
         // THE TENANT. THE BANK KNOWS ITS OWN IDENTIFIER, AND IT IS IN THE PAYLOAD SO
         // THAT A PAYLOAD RECEIVED OUT OF CONTEXT IS STILL ATTRIBUTABLE.
         payload.put("clientId", clientId.toString());

@@ -247,7 +247,7 @@ class WebhookServiceTest {
 
     @Test
     @DisplayName("The known event list is the platform's seventeen topics PLUS the correction "
-            + "PLUS the webhook module's three")
+            + "PLUS the webhook module's three PLUS the acceptance")
     void theKnownEventListMatchesTheTopics() {
         // The list is closed, and it is the same list as the Kafka topics script — plus the
         // one event that is NOT a topic. A mismatch here would mean an endpoint
@@ -267,8 +267,14 @@ class WebhookServiceTest {
         // The refusal was found by RUNNING the endpoint creation against the live API —
         // a 422 naming `case.decided`, `case.submitted` and `case.corrected` as unknown,
         // when they are the platform's own webhook events.
-        assertThat(WebhookService.KNOWN_EVENTS).hasSize(21);
+        //
+        // AND THE ACCEPTANCE IS IN IT. `ekyc.accepted` is the event the tenant
+        // administrator's configuration screen subscribes to, and a tenant administrator
+        // who could not name it could not configure their webhook at all — the same
+        // defect the three above were, in the same shape.
+        assertThat(WebhookService.KNOWN_EVENTS).hasSize(22);
         assertThat(WebhookService.KNOWN_EVENTS).contains(
+                "ekyc.accepted",
                 "case.submitted",
                 "case.decided",
                 "case.corrected",

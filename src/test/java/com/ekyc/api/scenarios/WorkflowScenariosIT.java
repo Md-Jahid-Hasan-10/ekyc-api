@@ -8,6 +8,8 @@ import com.ekyc.api.common.SchemaDataSourceConfig;
 import com.ekyc.api.common.SchemaDataSourceProperties;
 import com.ekyc.api.record.RecordService;
 import com.ekyc.api.workflow.CorrectionService;
+import com.ekyc.api.workflow.AcceptedEventPayloadBuilder;
+import com.ekyc.api.workflow.AcceptedEventWriter;
 import com.ekyc.api.workflow.ReviewService;
 import com.ekyc.api.workflow.VerdictService;
 import com.ekyc.api.workflow.WorkflowExceptions;
@@ -160,7 +162,11 @@ class WorkflowScenariosIT {
         tenantScope = new WorkflowTenantScope(workflowTemplate, gatewayProperties());
         workflowService = new WorkflowService(repository, tenantScope);
         reviewService = new ReviewService(repository, tenantScope);
-        verdictService = new VerdictService(repository, tenantScope);
+        verdictService = new VerdictService(repository, tenantScope,
+                new AcceptedEventWriter(
+                        new WorkflowOutboxWriter(workflowTemplate, gatewayProperties()),
+                        gatewayProperties()),
+                new AcceptedEventPayloadBuilder(workflowTemplate));
         correctionService = new CorrectionService(repository, tenantScope,
                 new WorkflowOutboxWriter(workflowTemplate, gatewayProperties()));
     }
