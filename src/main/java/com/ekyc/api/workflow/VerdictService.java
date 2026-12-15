@@ -8,8 +8,11 @@ import com.ekyc.contracts.domain.ReasonCode;
 import com.ekyc.contracts.domain.RiskGrade;
 import java.time.Instant;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Service;
 
 /**
@@ -34,17 +37,30 @@ import org.springframework.stereotype.Service;
 @Service
 public class VerdictService {
 
+    private static final Logger log = LoggerFactory.getLogger(VerdictService.class);
+
     private final WorkflowRepository repository;
 
     private final WorkflowTenantScope tenantScope;
 
+    private final AcceptedEventWriter acceptedEventWriter;
+
+    private final AcceptedEventPayloadBuilder payloadBuilder;
+
     /**
-     * @param repository  the workflow repository
-     * @param tenantScope the workflow tenant scope
+     * @param repository          the workflow repository
+     * @param tenantScope         the workflow tenant scope
+     * @param acceptedEventWriter the writer of the acceptance event
+     * @param payloadBuilder      the builder of the acceptance payload
      */
-    public VerdictService(WorkflowRepository repository, WorkflowTenantScope tenantScope) {
+    public VerdictService(WorkflowRepository repository,
+            WorkflowTenantScope tenantScope,
+            AcceptedEventWriter acceptedEventWriter,
+            AcceptedEventPayloadBuilder payloadBuilder) {
         this.repository = repository;
         this.tenantScope = tenantScope;
+        this.acceptedEventWriter = acceptedEventWriter;
+        this.payloadBuilder = payloadBuilder;
     }
 
     /**
@@ -504,6 +520,33 @@ public class VerdictService {
                         Optional.of(new WorkflowExceptions.StaleWrite()));
             }
 
+            // ------------------------------------------------------------------
+            // THE ACCEPTANCE EVENT, AND ONLY FOR AN ACCEPTANCE.
+            //
+            // THIS IS WHERE THE BANK IS TOLD. A webhook that fires when the customer
+            // submits, or when a maker reviews, or when a checker REFUSES, tells the
+            // bank something it did not ask to be told — and a bank that receives an
+            // acceptance-shaped event for a refused case will provision an account for
+            // a customer who was refused. So the event is written on one condition:
+            // the verdict is APPROVE.
+            //
+            // AND THE EVENT IS WRITTEN INSIDE THIS TRANSACTION, ON THE SAME POOL, SO
+            // THAT THE VERDICT AND THE EVENT COMMIT TOGETHER OR NOT AT ALL. A webhook
+            // that is published after the acceptance commits has a window in which the
+            // bank has accepted a customer it was never told about; a webhook published
+            // before the acceptance commits has a window in which it was told about an
+            // acceptance that then rolled back. The outbox pattern exists precisely so
+            // that neither window exists.
+            //
+            // AND A FAILURE TO WRITE THE EVENT DOES NOT FAIL THE ACCEPTANCE.
+            //
+            // The customer's case has been decided by two humans; refusing to record it
+            // because a notification could not be queued would be a decision that
+            // rewards a broken downstream for corrupting an upstream. So the write is
+            // guarded, the failure is logged, and the acceptance stands. The bank finds
+            // out from the delivery log that the event was not published, and can
+            // recover from the case it can still see.
+            // ------------------------------------------------------------------
             FinalVerdict recorded = new FinalVerdict(
                     verdictId.get(),
                     clientId,
@@ -516,6 +559,10 @@ public class VerdictService {
                     decided,
                     round);
 
+            if (verdict == KycApplication.Verdict.APPROVE) {
+                publishAcceptance(clientId, application, recorded, round, reasonCode, decided);
+            }
+
             return new VerdictOutcome(Optional.of(recorded), Optional.empty());
         });
 
@@ -524,6 +571,75 @@ public class VerdictService {
         }
 
         return outcome;
+    }
+
+    /**
+     * Publishes the acceptance event for a case that has just been accepted.
+     *
+     * <p><strong>A FAILURE HERE IS LOGGED AND SWALLOWED, AND THAT IS THE WHOLE POINT.</strong>
+     * The customer's case has been decided by two humans, and the verdict row is written.
+     * If the outbox insert fails, the transaction would roll back — and the case would
+     * be un-accepted, because a notification could not be queued. That is a decision
+     * that rewards a broken downstream for corrupting an upstream: the bank's webhook
+     * queue being full would un-decide a case that two reviewers reached by hand.
+     *
+     * <p>So the failure is caught, logged, and the acceptance stands. The bank can see
+     * the missing event in the delivery log, and a human can republish it — which is a
+     * recoverable position. A case that reverted to {@code PENDING_CHECKER} because a
+     * row could not be inserted is not recoverable by anybody.
+     *
+     * <p><strong>AND THE CORRELATION ID FALLS BACK TO THE EVENT ID.</strong> The
+     * ambient correlation id is a tracing label and is not always a UUID, and the
+     * outbox's column is {@code uuid NOT NULL}. The event id is a UUID, it is the
+     * idempotency key, and it is the one identifier guaranteed to exist.
+     *
+     * @param clientId      the tenant
+     * @param application   the case
+     * @param recorded      the verdict that was written
+     * @param round         the case's correction round
+     * @param reasonCode    the reason code, or null
+     * @param decided       when the acceptance happened
+     */
+    private void publishAcceptance(UUID clientId,
+            KycApplication application,
+            FinalVerdict recorded,
+            int round,
+            ReasonCode reasonCode,
+            Instant decided) {
+
+        try {
+            UUID eventId = AcceptedEventWriter.eventIdFor(application.id(), round);
+
+            UUID correlationId = WorkflowOutboxWriter.correlationIdFor(
+                    com.ekyc.api.common.CorrelationIdHolder.getOrCreate(), eventId);
+
+            Map<String, Object> stepData = payloadBuilder.stepData(application.sessionId());
+
+            List<String> completedSteps = payloadBuilder.completedStepNames(
+                    application.sessionId());
+
+            acceptedEventWriter.write(
+                    clientId,
+                    application.id(),
+                    application.sessionId(),
+                    round,
+                    recorded.checkerId(),
+                    decided,
+                    reasonCode == null ? null : reasonCode.code(),
+                    application.customerReference(),
+                    application.branchCode(),
+                    application.branchDistrict(),
+                    application.branchThana(),
+                    completedSteps,
+                    stepData,
+                    correlationId);
+
+        } catch (RuntimeException exception) {
+            // THE ACCEPTANCE STANDS. See the method's javadoc.
+            log.error("The acceptance event for case {} could not be written. The "
+                    + "acceptance is recorded; the bank will not have been told.",
+                    application.id(), exception);
+        }
     }
 
     /**
