@@ -131,7 +131,18 @@ public class WebhookService {
             // -------------------------------------------------------------------
             "case.submitted",
             "case.decided",
-            "case.corrected");
+            "case.corrected",
+            // -------------------------------------------------------------------
+            // AND THE ACCEPTANCE, WHICH IS THE EVENT THE TENANT'S OWN WEBHOOK
+            // CONFIGURATION SUBSCRIBES TO.
+            //
+            // The tenant administrator's configuration page creates an endpoint
+            // subscribed to `ekyc.accepted` — so without this name here, the page
+            // would save a configuration whose endpoint the API REFUSES to
+            // create, and the tenant admin would see a 422 naming the very event
+            // their own screen asked for.
+            // -------------------------------------------------------------------
+            "ekyc.accepted");
 
     /**
      * How many bytes of secret material are generated.
