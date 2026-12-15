@@ -103,6 +103,21 @@ public class SessionService {
             """;
 
     /**
+     * The tenant's standing.
+     *
+     * <p><strong>THIS RUNS ON THE CLIENT POOL, FOR THE SAME REASON THE PUBLISHED
+     * CONFIGURATION LOOKUP DOES.</strong> {@code client.clients} lives in the {@code client}
+     * schema, and the session role has no grant on it — a query there would fail with
+     * "permission denied for schema". The read therefore goes through the client pool,
+     * with the tenant applied there, and the SESSION pool sees only the answer.
+     */
+    private static final String TENANT_STATUS_SQL = """
+            SELECT status
+            FROM client.clients
+            WHERE id = ?
+            """;
+
+    /**
      * The lookup for a configuration version's module rows.
      *
      * <p><strong>THE RELATIONAL VIEW IS READ, NOT THE JSONB PAYLOAD.</strong> The
@@ -372,6 +387,30 @@ public class SessionService {
      */
     public SessionResponses.CreatedSession createWithinScope(UUID clientId,
             SessionRequests.CreateSession request) {
+
+        // THE BANK MUST BE IN GOOD STANDING BEFORE A CUSTOMER'S JOURNEY STARTS.
+        //
+        // **THIS IS THE ONE PLACE THE RULE IS ENFORCED FOR EVERY DOOR.** There are two
+        // doors that create a session — the bank's API key and the bank's console — and
+        // both of them arrive here, because the idempotency service calls
+        // `createWithinScope` and the console service calls `create`. A check in either
+        // controller could be bypassed by the other door, and a check in the idempotency
+        // service would be bypassed by its own REPLAY path — which returns a stored
+        // response without creating anything, and which the bank experiences as a fresh
+        // request whose response it never received.
+        //
+        // **AND THE DASHBOARD'S OWN CHECK IS DELIBERATELY KEPT.** `DashboardSessionService`
+        // refuses a bank that is not ACTIVE before it reaches here, and that check fires
+        // EARLIER and names the bank and its status. Both are present on purpose: the
+        // dashboard's is the outermost boundary, where the bank is known, and this one is
+        // the innermost choke point, where the session row is written. They are not
+        // redundant logic — they are the same rule at the two ends of the path, and
+        // removing either would reopen a gap.
+        //
+        // A bank in bad standing may still AUTHENTICATE — its key still resolves and its
+        // staff still sign in, because they have to be able to find out why — but it may
+        // not START a customer's journey.
+        requireActiveTenant(clientId);
 
         UUID configVersionId = publishedConfigVersionId(clientId);
 
@@ -865,6 +904,58 @@ public class SessionService {
                         resultSet.getTimestamp("expires_at").toInstant(),
                         resultSet.getTimestamp("created_at").toInstant()),
                 sessionId, clientId).stream().findFirst());
+    }
+
+    /**
+     * Refuses a bank that is not in good standing.
+     *
+     * <p><strong>THE READ IS ON THE CLIENT POOL, INSIDE THE CLIENT SCOPE, AND THAT IS THE
+     * SAME PATTERN THE PUBLISHED-CONFIGURATION LOOKUP ALREADY USES.</strong>
+     * {@code client.clients} lives in the {@code client} schema, which the session role
+     * cannot read, and the session's own scope applies the tenant to the SESSION pool's
+     * connection. So the read goes through {@link #clientTenantScope}, which applies the
+     * tenant to the CLIENT pool's connection — a different connection, in its own
+     * transaction, and therefore safe to read from inside the session's transaction.
+     *
+     * <p><strong>WITHOUT THAT, THE READ WOULD RETURN EMPTY — SILENTLY.</strong> The RLS
+     * policy would match no rows, and an empty status list is indistinguishable from "the
+     * bank is not active". So the empty case is refused separately and explicitly: a tenant
+     * that authenticated but has no row is a data problem, and it says so.
+     *
+     * <p><strong>AND THE ERROR CODE IS THE ONE THE CONSOLE ALREADY USES.</strong> The
+     * dashboard's own check refuses the same bank with {@code client.tenant_not_active},
+     * and the bank must not be told two different things depending on which door it came
+     * through.
+     *
+     * @param clientId the tenant
+     */
+    private void requireActiveTenant(UUID clientId) {
+        List<String> statuses = clientTenantScope.inScope(clientId,
+                () -> clientJdbcTemplate.query(TENANT_STATUS_SQL,
+                        (resultSet, rowNum) -> resultSet.getString("status"),
+                        clientId));
+
+        if (statuses.isEmpty()) {
+            // NO ROW. A tenant that authenticated but has no row is a data problem,
+            // not a customer's problem — and an empty result here is otherwise
+            // indistinguishable from "the bank is not active".
+            log.warn("Tenant {} tried to start a session but has no row in client.clients",
+                    clientId);
+            throw new SessionExceptions.Unprocessable(
+                    "client.tenant_not_found",
+                    "This bank is not registered with the platform.",
+                    java.util.Map.of());
+        }
+
+        String status = statuses.get(0);
+
+        if (!"ACTIVE".equals(status)) {
+            log.info("A session creation was refused for a bank that is not ACTIVE");
+            throw new SessionExceptions.Unprocessable(
+                    "client.tenant_not_active",
+                    "This bank is not active, so it cannot start a customer verification.",
+                    java.util.Map.of("status", status));
+        }
     }
 
     /**
