@@ -4,6 +4,7 @@ import com.ekyc.api.auth.model.AuthRequests;
 import com.ekyc.api.auth.model.InvitationResponse;
 import com.ekyc.api.auth.model.LoginRequest;
 import com.ekyc.api.auth.model.LoginResponse;
+import com.ekyc.api.auth.model.ResetKeyResponse;
 import com.ekyc.api.auth.model.TokenResponse;
 import com.ekyc.api.auth.model.UserRole;
 import com.ekyc.api.common.CorrelationIdHolder;
@@ -22,6 +23,7 @@ import org.springframework.http.ResponseEntity;
 import org.springframework.security.core.Authentication;
 import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.web.bind.annotation.PostMapping;
+import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
@@ -99,9 +101,13 @@ public class AuthController {
 
     private final InvitationService invitationService;
 
-    public AuthController(AuthService authService, InvitationService invitationService) {
+    private final PasswordResetKeyService passwordResetKeyService;
+
+    public AuthController(AuthService authService, InvitationService invitationService,
+            PasswordResetKeyService passwordResetKeyService) {
         this.authService = authService;
         this.invitationService = invitationService;
+        this.passwordResetKeyService = passwordResetKeyService;
     }
 
     // -------------------------------------------------------------------------
@@ -322,6 +328,104 @@ public class AuthController {
     }
 
     // -------------------------------------------------------------------------
+    //  The admin-issued reset key — /dashboard/v1/auth/**
+    //
+    //  THE PLATFORM TIER RESETS A TENANT ADMINISTRATOR; THE TENANT TIER RESETS ITS OWN
+    //  MAKERS AND CHECKERS. Both go through one service method, so the two tiers cannot
+    //  drift apart.
+    // -------------------------------------------------------------------------
+
+    /**
+     * Issues a password reset key for a member of the calling tenant's staff.
+     *
+     * <p><strong>THE TENANT COMES FROM THE TOKEN, NEVER FROM THE REQUEST.</strong> A caller
+     * that could name its own tenant could address another bank's staff — so this route
+     * takes no tenant at all, and the tenant-scoped reset is the tenant administrator's
+     * alone.
+     *
+     * <p><strong>ONLY A TENANT ADMINISTRATOR, AND ONLY FOR A MAKER OR A CHECKER.</strong>
+     * The check is on the STORED roles, and the rule about WHO may be reset lives in
+     * {@link PasswordResetKeyService} — so the platform tier and this tier are answered by
+     * the same rule, and a new tier cannot be added without that rule being asked.
+     *
+     * <p><strong>THE KEY IS IN THE RESPONSE, ONCE.</strong> Only its hash is stored, so it
+     * cannot be shown again, and the administrator hands it over personally.
+     *
+     * @param userId the person who will use the key
+     * @return the key, with the person it is for
+     */
+    @PostMapping("/dashboard/v1/client/staff/{userId}/password-reset-keys")
+    public ResponseEntity<ApiResponse<ResetKeyResponse>> issueResetKey(
+            @PathVariable UUID userId) {
+
+        UUID callerUserId = currentUserId();
+        UUID clientId = currentClientId();
+
+        requireTenantAdministrator(clientId, callerUserId);
+
+        PasswordResetKeyService.IssuedResetKey issued = passwordResetKeyService.issueResetKey(
+                clientId, userId, callerUserId, false, true);
+
+        return ResponseEntity.ok(
+                ApiResponse.success(toResponse(issued), CorrelationIdHolder.getOrCreate()));
+    }
+
+    /**
+     * Issues a password reset key for a tenant administrator, at a named tenant.
+     *
+     * <p><strong>THE TENANT IS IN THE PATH, BECAUSE NAMING A TENANT IS THE PLATFORM TIER'S
+     * JOB.</strong> The platform administrator manages every bank, so their routes take the
+     * tenant as a path segment — which is the opposite of the tenant tier's rule, and for
+     * the same reason: the tenant tier's tenant comes from the token because a caller that
+     * could name its own tenant could address another bank's staff.
+     *
+     * <p><strong>ONLY A PLATFORM ADMINISTRATOR, AND ONLY FOR A TENANT ADMINISTRATOR.</strong>
+     * A platform administrator is a platform administrator because of the STORED role rows,
+     * not because of what the token says — and the service then refuses any target who is
+     * not a tenant administrator, which is what keeps the platform tier out of a bank's
+     * own hiring decisions.
+     *
+     * @param clientId the tenant the administrator belongs to
+     * @param userId   the tenant administrator who will use the key
+     * @return the key, with the person it is for
+     */
+    @PostMapping("/dashboard/v1/platform/tenants/{clientId}/staff/{userId}/password-reset-keys")
+    public ResponseEntity<ApiResponse<ResetKeyResponse>> issueResetKeyForTenant(
+            @PathVariable UUID clientId,
+            @PathVariable UUID userId) {
+
+        UUID callerUserId = currentUserId();
+
+        requirePlatformAdmin(callerUserId);
+
+        PasswordResetKeyService.IssuedResetKey issued = passwordResetKeyService.issueResetKey(
+                clientId, userId, callerUserId, true, false);
+
+        return ResponseEntity.ok(
+                ApiResponse.success(toResponse(issued), CorrelationIdHolder.getOrCreate()));
+    }
+
+    /**
+     * The service's record as the response the console reads.
+     *
+     * <p><strong>THE ROLES BECOME THEIR CODES.</strong> The service holds the enum, because
+     * the rule about who may be reset is a question about roles and an enum is the honest
+     * way to ask it. The wire carries the code, because the code is what the console
+     * already renders on a staff row — so the console does not have to know what an enum is.
+     *
+     * @param issued the key that was issued
+     * @return the response
+     */
+    private ResetKeyResponse toResponse(PasswordResetKeyService.IssuedResetKey issued) {
+        return new ResetKeyResponse(
+                issued.userId().toString(),
+                issued.email(),
+                issued.roles().stream().map(UserRole::code).collect(Collectors.toList()),
+                issued.key(),
+                issued.expiresAt());
+    }
+
+    // -------------------------------------------------------------------------
     //  Helpers
     // -------------------------------------------------------------------------
 
@@ -366,6 +470,61 @@ public class AuthController {
         }
 
         return identity.clientId();
+    }
+
+    /**
+     * Refuses a caller who does not administer their own tenant.
+     *
+     * <p><strong>THE PLATFORM TIER IS REFUSED HERE TOO, AND THAT IS THE POINT.</strong> A
+     * platform administrator IS an administrator, so a check for "an administrative role"
+     * would let them through — but they are a DIFFERENT tier. The platform manages banks;
+     * a bank's makers and checkers are that bank's own decision. So this check asks for the
+     * TENANT tier specifically, and the platform tier is excluded by name rather than by
+     * accident.
+     *
+     * <p><strong>THE ROLES COME FROM THE TABLE.</strong> See the method's own javadoc in
+     * {@link AuthService#rolesOf} — the token's roles can be stale, and a revoked admin
+     * role must stop working now, not when the token expires.
+     *
+     * @param clientId the tenant
+     * @param userId   the caller
+     */
+    private void requireTenantAdministrator(UUID clientId, UUID userId) {
+        List<String> roles = authService.rolesOf(clientId, userId);
+
+        boolean isTenantAdministrator = roles.stream()
+                .anyMatch(ADMINISTRATOR_ROLES::contains)
+                && !roles.stream().anyMatch(PLATFORM_ADMIN_ROLE::equals);
+
+        if (!isTenantAdministrator) {
+            log.warn("User {} of tenant {} attempted to issue a password reset key without a "
+                    + "tenant-administrator role", userId, clientId);
+            throw new AuthExceptions.Forbidden(
+                    "Only a tenant administrator may issue a password reset key.");
+        }
+    }
+
+    /**
+     * Refuses a caller who is not the platform tier.
+     *
+     * <p><strong>THE CHECK IS CROSS-TENANT, AND IT READS THE STORED ROWS.</strong> A platform
+     * administrator is anchored at some tenant, and the caller's own tenant is not the one
+     * being administered — so {@link AuthService#rolesOf}, which is tenant-scoped, cannot
+     * answer it. {@link AuthService#isPlatformAdmin} can: it reads the stored role rows
+     * through a discovery function that returns ids.
+     *
+     * <p><strong>AND THE ROLES ARE NEVER READ FROM THE TOKEN.</strong> The token's roles are
+     * a snapshot from the moment it was issued, and a revoked platform-admin role has to
+     * stop working now rather than when the token expires.
+     *
+     * @param userId the caller
+     */
+    private void requirePlatformAdmin(UUID userId) {
+        if (!authService.isPlatformAdmin(userId)) {
+            log.warn("User {} attempted a platform-only action without the role", userId);
+            throw new AuthExceptions.Forbidden(
+                    "Only a platform administrator may perform this action.");
+        }
     }
 
     /**
