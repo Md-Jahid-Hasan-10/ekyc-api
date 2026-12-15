@@ -6,6 +6,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import com.ekyc.api.session.SessionExceptions.Unprocessable;
 import com.ekyc.contracts.domain.StepType;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -443,9 +444,7 @@ class StepPayloadValidatorTest {
                     {
                       "currency": "BDT",
                       "initialDeposit": 5000,
-                      "modeOfOperation": "SINGLE",
-                      "statementPreference": "E_STATEMENT",
-                      "smsAlert": true
+                      "modeOfOperation": "SINGLE"
                     }
                     """);
         }
@@ -456,9 +455,7 @@ class StepPayloadValidatorTest {
             assertAccepted(StepType.ACCOUNT_INFORMATION, """
                     {
                       "initialDeposit": 5000,
-                      "modeOfOperation": "SINGLE",
-                      "statementPreference": "PAPER",
-                      "smsAlert": false
+                      "modeOfOperation": "SINGLE"
                     }
                     """);
         }
@@ -467,6 +464,64 @@ class StepPayloadValidatorTest {
         @DisplayName("refuses a currency that is not a three-letter code")
         void refusesABadCurrency() {
             assertRefused(StepType.ACCOUNT_INFORMATION, "{\"currency\": \"TAKA\"}", "currency");
+        }
+
+        @Test
+        @DisplayName("BREAK: refuses a currency the bank does not offer")
+        void refusesACurrencyTheBankDoesNotOffer() {
+            // THE OLD RULE ACCEPTED ANY THREE LETTERS, SO "XYZ" OPENED AN ACCOUNT IN A
+            // CURRENCY THE DROPDOWN NEVER OFFERED. THE SERVER NOW ACCEPTS ONLY WHAT THE
+            // BANK'S OWN LIST NAMES.
+            assertRefused(StepType.ACCOUNT_INFORMATION,
+                    "{\"currency\": \"XYZ\"}", "currency");
+        }
+
+        @Test
+        @DisplayName("BREAK: accepts each currency the bank DOES offer")
+        void acceptsEveryCurrencyTheBankOffers() {
+            assertAccepted(StepType.ACCOUNT_INFORMATION, "{\"currency\": \"BDT\"}");
+            assertAccepted(StepType.ACCOUNT_INFORMATION, "{\"currency\": \"USD\"}");
+        }
+
+        @Test
+        @DisplayName("BREAK: accepts a currency the bank added beyond the platform's two")
+        void acceptsABankAddedCurrency() {
+            // A BANK THAT NAMES A THIRD CURRENCY GETS IT — BUT THE PLATFORM'S EUR, WHICH
+            // WAS RETIRED, IS NOT ONE OF THEM.
+            Map<String, Object> config = new java.util.LinkedHashMap<>();
+            config.put(StepConfigCatalog.CURRENCIES_KEY, List.of("BDT", "USD", "GBP"));
+
+            assertThatCode(() -> validator.validate(StepType.ACCOUNT_INFORMATION,
+                    "{\"currency\": \"GBP\"}", config))
+                    .doesNotThrowAnyException();
+        }
+
+        @Test
+        @DisplayName("BREAK: refuses the currency the platform retired")
+        void refusesTheRetiredCurrency() {
+            // EUR WAS IN THE BANK'S OLD LIST. THE CURRENCY LIST THE CUSTOMER WAS SHOWN
+            // IS THE SAME LIST THE SERVER ACCEPTS, SO EUR IS REFUSED EVEN WHEN THE
+            // STORED CONFIGURATION STILL NAMES IT.
+            Map<String, Object> config = new java.util.LinkedHashMap<>();
+            config.put(StepConfigCatalog.CURRENCIES_KEY, List.of("BDT", "USD", "EUR"));
+
+            Map<String, String> errors = errorsFor(StepType.ACCOUNT_INFORMATION,
+                    "{\"currency\": \"EUR\"}", config);
+
+            assertThat(errors).containsKey("currency");
+        }
+
+        @Test
+        @DisplayName("BREAK: the currencies the customer is shown are the ones accepted")
+        void theShownCurrenciesAreTheAcceptedOnes() {
+            // THE DROPDOWN AND THE CHECK READ ONE LIST. THE PLATFORM'S DEFAULT IS BDT AND
+            // USD, IN THAT ORDER, WITH BDT THE SELECTED VALUE.
+            Map<String, Object> config =
+                    StepConfigCatalog.defaultConfig(StepType.ACCOUNT_INFORMATION);
+
+            assertThat(config.get(StepConfigCatalog.CURRENCIES_KEY))
+                    .isEqualTo(List.of("BDT", "USD"));
+            assertThat(config.get(StepConfigCatalog.CURRENCY_KEY)).isEqualTo("BDT");
         }
 
         @Test
@@ -498,16 +553,22 @@ class StepPayloadValidatorTest {
         }
 
         @Test
-        @DisplayName("refuses a statement preference that is neither electronic nor paper")
-        void refusesABadStatementPreference() {
-            assertRefused(StepType.ACCOUNT_INFORMATION,
-                    "{\"statementPreference\": \"EMAIL\"}", "statementPreference");
-        }
-
-        @Test
-        @DisplayName("refuses an SMS alert that is neither yes nor no")
-        void refusesANonBooleanAlert() {
-            assertRefused(StepType.ACCOUNT_INFORMATION, "{\"smsAlert\": \"maybe\"}", "smsAlert");
+        @DisplayName("does not validate the questions the step no longer asks")
+        void doesNotValidateTheRemovedQuestions() {
+            // THE STATEMENT PREFERENCE AND THE SMS ALERT ARE NOT ASKED ANY MORE.
+            //
+            // <p><strong>THE PLATFORM DOES NOT VALIDATE THEM.</strong> The step does not
+            // pose the questions, so a submission carrying them is carrying an answer the
+            // customer was never asked to give — and refusing a payload for a question
+            // the platform no longer poses would be refusing the platform's own customer.
+            //
+            // <p><strong>AND THE OLD ANSWERS STILL LOAD.</strong> An application answered
+            // before the removal still carries both values, and the dashboard still shows
+            // them — that is the bank's record of what the customer said then. Nothing is
+            // deleted and nothing is rewritten, so a payload carrying them is ACCEPTED
+            // rather than refused.
+            assertAccepted(StepType.ACCOUNT_INFORMATION,
+                    "{\"statementPreference\": \"EMAIL\", \"smsAlert\": \"maybe\"}");
         }
     }
 
@@ -644,41 +705,19 @@ class StepPayloadValidatorTest {
     // ---------------------------------------------------------------------
 
     @Nested
-    @DisplayName("the services and the terms")
+    @DisplayName("the three services")
     class ServiceEnrollment {
 
         @Test
-        @DisplayName("accepts a full set of choices with the terms accepted")
+        @DisplayName("accepts the three services, each answered either way")
         void acceptsAFullSet() {
             assertAccepted(StepType.SERVICE_ENROLLMENT, """
                     {
                       "internetBanking": true,
-                      "mobileBanking": true,
                       "debitCard": true,
-                      "smsBanking": false,
-                      "eStatement": true,
-                      "termsAccepted": true
+                      "cheque": false
                     }
                     """);
-        }
-
-        @Test
-        @DisplayName("refuses the whole set when the terms were not accepted")
-        void refusesUnacceptedTerms() {
-            // THE TICK IS WHAT THE BANK HOLDS AS THE CUSTOMER'S AGREEMENT, AND A
-            // PRE-TICKED BOX IS NOT AN AGREEMENT.
-            Map<String, String> errors = errorsFor(StepType.SERVICE_ENROLLMENT, """
-                    {
-                      "internetBanking": true,
-                      "mobileBanking": true,
-                      "debitCard": true,
-                      "smsBanking": false,
-                      "eStatement": true,
-                      "termsAccepted": false
-                    }
-                    """, Map.of());
-
-            assertThat(errors).containsKey("termsAccepted");
         }
 
         @Test
@@ -689,14 +728,11 @@ class StepPayloadValidatorTest {
             Map<String, String> errors = errorsFor(StepType.SERVICE_ENROLLMENT, """
                     {
                       "internetBanking": true,
-                      "mobileBanking": true,
-                      "debitCard": true,
-                      "smsBanking": false,
-                      "eStatement": true
+                      "debitCard": true
                     }
                     """, Map.of());
 
-            assertThat(errors).containsKey("termsAccepted");
+            assertThat(errors).containsKey("cheque");
         }
 
         @Test
@@ -705,13 +741,92 @@ class StepPayloadValidatorTest {
             assertRefused(StepType.SERVICE_ENROLLMENT, """
                     {
                       "internetBanking": "yes please",
-                      "mobileBanking": true,
                       "debitCard": true,
+                      "cheque": false
+                    }
+                    """, "internetBanking");
+        }
+
+        @Test
+        @DisplayName("does NOT validate the removed questions")
+        void doesNotValidateTheRemovedQuestions() {
+            // THE REMOVED QUESTIONS ARE NOT REFUSED — THEY ARE IGNORED. AN APPLICATION
+            // ANSWERED BEFORE THE REMOVAL CARRIES THEM, AND THE PLATFORM MUST NOT
+            // REFUSE A CUSTOMER'S OWN EARLIER ANSWERS.
+            assertAccepted(StepType.SERVICE_ENROLLMENT, """
+                    {
+                      "internetBanking": true,
+                      "debitCard": true,
+                      "cheque": false,
+                      "mobileBanking": true,
                       "smsBanking": false,
                       "eStatement": true,
                       "termsAccepted": true
                     }
-                    """, "internetBanking");
+                    """);
+        }
+
+        @Test
+        @DisplayName("BREAK: the step asks for exactly three services")
+        void theStepAsksForExactlyThreeServices() {
+            // THE PLATFORM'S THREE — NOTHING MORE, NOTHING LESS. A FOURTH QUESTION ON THE
+            // SCREEN THAT THE SERVER DOES NOT ASK FOR IS A QUESTION THE CUSTOMER CANNOT
+            // ANSWER CORRECTLY, AND A MISSING QUESTION THE SERVER DEMANDS IS A DEAD END.
+            List<String> names = new ArrayList<>();
+            Object raw = StepConfigCatalog
+                    .defaultConfig(StepType.SERVICE_ENROLLMENT)
+                    .get(StepConfigCatalog.SERVICES_KEY);
+            assertThat(raw).isInstanceOf(List.class);
+            for (Object entry : (List<?>) raw) {
+                assertThat(entry).isInstanceOf(Map.class);
+                names.add(String.valueOf(((Map<?, ?>) entry).get("name")));
+            }
+
+            assertThat(names).containsExactly("internetBanking", "debitCard", "cheque");
+        }
+
+        @Test
+        @DisplayName("BREAK: a missing answer names the QUESTION, not the field key")
+        void aMissingAnswerNamesTheQuestionNotTheFieldKey() {
+            // THE CUSTOMER READS A QUESTION. "cheque" IS THE PLATFORM'S OWN KEY — THE
+            // PLUMBING. THE REFUSAL NAMES THE QUESTION BY ITS LABEL AND THE DETAILS
+            // STILL CARRY THE KEY, SO THE FORM KNOWS WHICH CONTROL TO PUT IT UNDER.
+            Unprocessable refusal = org.junit.jupiter.api.Assertions.assertThrows(
+                    Unprocessable.class,
+                    () -> validator.validate(StepType.SERVICE_ENROLLMENT,
+                            "{\"internetBanking\": true, \"debitCard\": true}",
+                            StepConfigCatalog.defaultConfig(StepType.SERVICE_ENROLLMENT)));
+
+            assertThat(refusal.getMessage()).contains("চেক");
+            assertThat(refusal.getMessage()).doesNotContain("cheque");
+
+            @SuppressWarnings("unchecked")
+            Map<String, String> fields =
+                    (Map<String, String>) refusal.getDetails().get("fields");
+            assertThat(fields).containsKey("cheque");
+        }
+
+        @Test
+        @DisplayName("BREAK: an unanswered question gets a field-level error")
+        void anUnansweredQuestionGetsAFieldLevelError() {
+            Map<String, String> errors = errorsFor(StepType.SERVICE_ENROLLMENT,
+                    "{\"internetBanking\": true, \"debitCard\": true}",
+                    StepConfigCatalog.defaultConfig(StepType.SERVICE_ENROLLMENT));
+
+            assertThat(errors).containsKey("cheque");
+            assertThat(errors.get("cheque")).isNotBlank();
+        }
+
+        @Test
+        @DisplayName("BREAK: all three answered succeeds")
+        void allThreeAnsweredSucceeds() {
+            assertAccepted(StepType.SERVICE_ENROLLMENT, """
+                    {
+                      "internetBanking": true,
+                      "debitCard": false,
+                      "cheque": true
+                    }
+                    """);
         }
     }
 
@@ -726,12 +841,19 @@ class StepPayloadValidatorTest {
         /**
          * A step configuration that offers two open branches.
          *
+         * <p><strong>THE TWO BRANCHES NAME A PLACE.</strong> The customer's cascade offers
+         * the branches of the thana they chose, so an offered branch is a branch that
+         * names a district and a thana. A branch with no place is a LEGACY one — it is
+         * in the bank's list but in no cascade, and the customer cannot have chosen it.
+         *
          * @return the configuration
          */
         private Map<String, Object> offeringTwoBranches() {
             return Map.of("branches", List.of(
-                    Map.of("id", "BRANCH-001", "name", "ঢাকা বিভাগীয় শাখা"),
-                    Map.of("id", "BRANCH-002", "name", "চট্টগ্রাম বিভাগীয় শাখা")));
+                    Map.of("id", "BRANCH-001", "name", "পল্টন শাখা",
+                            "districtCode", "D01", "thanaCode", "D01-0561"),
+                    Map.of("id", "BRANCH-002", "name", "চট্টগ্রাম সদর শাখা",
+                            "districtCode", "D17", "thanaCode", "D17-0586")));
         }
 
         @Test
@@ -778,6 +900,55 @@ class StepPayloadValidatorTest {
             assertThatCode(() -> validator.validate(StepType.BRANCH_DETAILS,
                     "{\"branchCode\": \"BRANCH-002\"}", offeringTwoBranches()))
                     .doesNotThrowAnyException();
+        }
+
+        @Test
+        @DisplayName("BREAK: refuses a LEGACY branch — one the customer was never offered")
+        void refusesALegacyBranch() {
+            // A BRANCH WITH NO THANa IS IN NO CASCADE. The customer's screen showed them a
+            // district, then a thana, then the branches of that thana — and a legacy
+            // branch is in none of them, so it was never on their screen.
+            //
+            // WITHOUT THIS THE CUSTOMER COULD FILE AN APPLICATION AT A BRANCH THEY WERE
+            // NEVER SHOWN, AND A MAKER WOULD BE TOLD TO ROUTE IT THERE.
+            Map<String, String> errors = errorsFor(StepType.BRANCH_DETAILS,
+                    "{\"branchId\": \"BRANCH-003\"}",
+                    Map.of("branches", List.of(
+                            Map.of("id", "BRANCH-003", "name", "ঢাকা বিভাগীয় শাখা"),
+                            Map.of("id", "BRANCH-001", "name", "পল্টন শাখা",
+                                    "districtCode", "D01", "thanaCode", "D01-0561"))));
+
+            assertThat(errors).containsKey("branchId");
+        }
+
+        @Test
+        @DisplayName("BREAK: refuses a branch when EVERY branch of the bank is legacy")
+        void refusesWhenEveryBranchIsLegacy() {
+            // A BANK WITH ONLY LEGACY BRANCHES HAS A LIST, AND THE LIST IS EMPTY OF
+            // PLACES. The customer was shown a cascade with no branch in it, so they
+            // could not have chosen one — and any branch they send is one they were not
+            // offered.
+            //
+            // "NO LIST, NO CHECK" IS FOR A LIST THAT COULD NOT BE READ. IT IS NOT FOR A
+            // LIST THAT WAS READ AND HOLDS NOTHING THE CUSTOMER COULD CHOOSE.
+            Map<String, String> errors = errorsFor(StepType.BRANCH_DETAILS,
+                    "{\"branchId\": \"BRANCH-003\"}",
+                    Map.of("branches", List.of(
+                            Map.of("id", "BRANCH-003", "name", "ঢাকা বিভাগীয় শাখা"))));
+
+            assertThat(errors).containsKey("branchId");
+        }
+
+        @Test
+        @DisplayName("BREAK: refuses a district and thana that disagree with the branch")
+        void refusesAMismatchedPlace() {
+            // THE CUSTOMER NAMED A PLACE, AND IT IS NOT THE PLACE THE BRANCH IS IN.
+            Map<String, String> errors = errorsFor(StepType.BRANCH_DETAILS,
+                    "{\"branchId\": \"BRANCH-001\", \"districtCode\": \"D01\","
+                            + " \"thanaCode\": \"D01-0005\"}",
+                    offeringTwoBranches());
+
+            assertThat(errors).containsKey("districtCode");
         }
 
         @Test
@@ -887,6 +1058,6 @@ class StepPayloadValidatorTest {
                 () -> validator.validate(StepType.SERVICE_ENROLLMENT,
                         "{\"internetBanking\": \"maybe\"}", new HashMap<>()));
 
-        assertThat(refusal.getMessage()).contains("termsAccepted");
+        assertThat(refusal.getMessage()).contains("cheque");
     }
 }

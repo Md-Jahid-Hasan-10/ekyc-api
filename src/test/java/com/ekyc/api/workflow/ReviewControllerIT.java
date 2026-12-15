@@ -263,7 +263,11 @@ class ReviewControllerIT {
             insertUser(connection, TENANT, "mustchange@bank.test", "CHECKER", true);
 
             // A REVIEWER AT ANOTHER TENANT — the cross-tenant case.
-            insertUser(connection, OTHER_TENANT, "checker@bank.test", "CHECKER", false);
+            //
+            // ITS OWN ADDRESS. A staff address is one person in the whole system, so the
+            // other tenant cannot hold this one; the cross-tenant case is a DIFFERENT
+            // reviewer at another bank.
+            insertUser(connection, OTHER_TENANT, "other.checker@bank.test", "CHECKER", false);
 
             // THE REVIEWERS WHOSE BRANCH REACH IS UNDER TEST.
             //

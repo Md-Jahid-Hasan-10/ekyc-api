@@ -112,7 +112,21 @@ class AuthServiceTest {
                 });
 
         service = new AuthService(authJdbcTemplate, passwordService, jwtService, properties,
-                tenantScope);
+                tenantScope, noProfile());
+    }
+
+    /**
+     * A profile that answers nothing.
+     *
+     * <p><strong>THIS TEST IS ABOUT AUTHENTICATION, AND THE PROFILE IS A DECORATION.</strong>
+     * The header's facts — the bank's name and the branch's name — are read across a schema
+     * boundary that has its own tests. Here they are simply absent, and the sign-in is
+     * asserted exactly as it was before the profile existed.
+     *
+     * @return a profile that says nothing
+     */
+    private LoginProfile noProfile() {
+        return (clientId, userId, roles) -> new LoginProfile.Profile(null, null, null);
     }
 
     /**

@@ -549,6 +549,33 @@ ekyc:
   # ekyc.providers.sms.name and ekyc.providers.email.name, and the prod profile's
   # ProdProfileProviderGuard already refuses to start if either names a mock.
   # ---------------------------------------------------------------------------
+  #
+  # THE ONE-KYC-PER-BANK RULE.
+  #
+  # A mobile number may have at most ONE KYC at a given bank. The same number may
+  # still open a KYC at a DIFFERENT bank — the rule is scoped to the bank, because
+  # the two banks are two different relationships and one person may want both.
+  #
+  # THE BLOCKING STATUSES ARE THE POLICY, AND THEY ARE CONFIGURATION.
+  #
+  # A status in this list means: an application in that state already exists for
+  # this number at this bank, so a new one is refused and the customer is told what
+  # state the existing one is in. A status NOT in the list does not block — the
+  # number may open a new KYC.
+  #
+  # The default is the strict set: PENDING_MAKER (the bank is holding it), ACCEPTED
+  # (approved) and REJECTED (refused). PENDING_CHECKER is deliberately NOT in it,
+  # because a case at the checker stage is a case the maker has already decided on
+  # and a tenant that wants it to block can say so here.
+  #
+  # WHY IT IS NOT A CONSTANT IN THE SERVICE. A bank that has been through a fraud
+  # incident needs to be able to tighten this without a rebuild — and a rule encoded
+  # in the service would be a fact about the platform rather than a fact about the
+  # tenant.
+  # ---------------------------------------------------------------------------
+  duplicate:
+    blocking-statuses: ${EKYC_KYC_DUPLICATE_BLOCKING_STATUSES:PENDING_MAKER,ACCEPTED,REJECTED}
+
   otp:
     ttl: ${EKYC_OTP_TTL:5m}
     max-attempts: ${EKYC_OTP_MAX_ATTEMPTS:5}

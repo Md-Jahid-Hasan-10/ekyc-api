@@ -226,7 +226,8 @@ class FixedOtpAndResumeIT {
         continuationService = new ResumeContinuationService(
                 new ResumeRepository(sessionTemplate), stepEngine, tenantScope,
                 new ApplicationStatusRepository(new JdbcTemplate(recordDataSource)),
-                new RecordTenantScope(new JdbcTemplate(recordDataSource), gatewayProperties));
+                new RecordTenantScope(new JdbcTemplate(recordDataSource), gatewayProperties),
+                new ResumeClientNamesRepository(sessionTemplate));
 
         otpService = new OtpServiceUnderTest(sessionTemplate, tenantScope, sender,
                 otpProperties);

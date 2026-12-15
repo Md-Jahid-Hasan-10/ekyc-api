@@ -21,6 +21,7 @@ import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
+import org.springframework.web.bind.annotation.PutMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
@@ -51,8 +52,13 @@ public class PlatformClientController {
 
     private final PlatformClientService platformClientService;
 
-    public PlatformClientController(PlatformClientService platformClientService) {
+    private final StaffBranchAssignmentService staffBranchAssignmentService;
+
+    public PlatformClientController(
+            PlatformClientService platformClientService,
+            StaffBranchAssignmentService staffBranchAssignmentService) {
         this.platformClientService = platformClientService;
+        this.staffBranchAssignmentService = staffBranchAssignmentService;
     }
 
     // -------------------------------------------------------------------------
@@ -167,6 +173,42 @@ public class PlatformClientController {
         platformClientService.deactivateStaff(currentClientId(), userId);
 
         return ResponseEntity.ok(ApiResponse.empty(CorrelationIdHolder.getOrCreate()));
+    }
+
+    /**
+     * Moves a staff member to a branch.
+     *
+     * <p><strong>ONLY THE BANK'S OWN ADMINISTRATOR MAY MOVE THE BANK'S PEOPLE.</strong> A
+     * maker who could move themselves to another branch could put themselves in a queue
+     * that answers to somebody else — or move a colleague out of the queue they were
+     * being watched in. So the check is the same one the invitation makes, and the
+     * platform administrator is refused here exactly as they are refused on every other
+     * tenant-scoped staff route.
+     *
+     * <p><strong>AND THE MOVE IS AUDITED.</strong> The trail says who moved, when, from
+     * which branch to which.
+     *
+     * @param userId  the staff member being moved
+     * @param request the branch they are moved to
+     * @return the branch they are now at
+     */
+    @PutMapping("/dashboard/v1/client/staff/{userId}/branch")
+    public ResponseEntity<ApiResponse<StaffBranchResponse>> assignStaffBranch(
+            @PathVariable UUID userId,
+            @Valid @RequestBody StaffBranchRequest request) {
+
+        UUID clientId = currentClientId();
+        UUID actorId = currentUserId();
+
+        refusePlatformAdministrator();
+        platformClientService.requireTenantAdministrator(clientId, actorId);
+
+        String branchCode = staffBranchAssignmentService.assign(
+                clientId, userId, request.branchCode(), actorId);
+
+        return ResponseEntity.ok(ApiResponse.success(
+                new StaffBranchResponse(userId, branchCode),
+                CorrelationIdHolder.getOrCreate()));
     }
 
     /**
@@ -361,6 +403,29 @@ public class PlatformClientController {
             @NotBlank @Email String email,
             @NotBlank String role,
             String branchCode) {
+    }
+
+    /**
+     * The request to move a staff member to a branch.
+     *
+     * <p><strong>THE BRANCH IS NOT BLANKED, BECAUSE THE RULE IS NOT ABOUT THE FIELD.</strong>
+     * Whether the branch may be set depends on the ROLE the person holds — a maker must
+     * name one and an administrator must not — and a field-level annotation cannot see
+     * another field. So the field is nullable and the service asks the question with both
+     * values in hand, exactly as the invitation path does.
+     *
+     * @param branchCode the branch they are moved to
+     */
+    public record StaffBranchRequest(String branchCode) {
+    }
+
+    /**
+     * The answer to a branch move.
+     *
+     * @param userId     the staff member who was moved
+     * @param branchCode the branch they are now at, or null when they have none
+     */
+    public record StaffBranchResponse(UUID userId, String branchCode) {
     }
 
     /**

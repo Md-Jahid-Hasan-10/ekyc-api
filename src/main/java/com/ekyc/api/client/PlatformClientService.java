@@ -3,6 +3,8 @@ package com.ekyc.api.client;
 import com.ekyc.api.auth.AuthService;
 import com.ekyc.api.auth.AuthTenantScope;
 import com.ekyc.api.auth.InvitationService;
+import com.ekyc.api.auth.StaffEmail;
+import com.ekyc.api.auth.StaffEmailUniquenessService;
 import com.ekyc.api.auth.model.UserRole;
 import com.ekyc.api.client.model.Client;
 import com.ekyc.contracts.envelope.Environment;
@@ -198,6 +200,20 @@ public class PlatformClientService {
 
     private final InvitationService invitationService;
 
+    private final DefaultJourneySeeder defaultJourneySeeder;
+
+    /**
+     * The branch names, resolved on the client pool.
+     *
+     * <p><strong>THE CODE COMES FROM THE AUTH POOL AND THE NAME FROM THE CLIENT ONE.</strong>
+     * The assignment is in {@code auth.user_branches} and the branch is in
+     * {@code client.tenant_branches}, and the two schemas cannot read each other. So the
+     * codes are read where the assignments are, and the names are read afterwards on the
+     * pool where the branches are — the same two-step crossing
+     * {@link BranchDisplayNames} exists for.
+     */
+    private final BranchDisplayNames branchDisplayNames;
+
     public PlatformClientService(
             @org.springframework.beans.factory.annotation.Qualifier("clientJdbcTemplate")
             JdbcTemplate clientJdbcTemplate,
@@ -205,13 +221,27 @@ public class PlatformClientService {
             JdbcTemplate authJdbcTemplate,
             AuthTenantScope authTenantScope,
             AuthService authService,
-            InvitationService invitationService) {
+            InvitationService invitationService,
+            StaffEmailUniquenessService emailUniqueness,
+            DefaultJourneySeeder defaultJourneySeeder,
+            BranchDisplayNames branchDisplayNames) {
         this.clientJdbcTemplate = clientJdbcTemplate;
         this.authJdbcTemplate = authJdbcTemplate;
         this.authTenantScope = authTenantScope;
         this.authService = authService;
         this.invitationService = invitationService;
+        this.emailUniqueness = emailUniqueness;
+        this.defaultJourneySeeder = defaultJourneySeeder;
+        this.branchDisplayNames = branchDisplayNames;
     }
+
+    /**
+     * Whether a staff address is still free, ANYWHERE in the platform.
+     *
+     * <p>See {@link StaffEmailUniquenessService} for the rule and for why the answer must
+     * not name the bank that holds the address.
+     */
+    private final StaffEmailUniquenessService emailUniqueness;
 
     // -------------------------------------------------------------------------
     //  The platform tier
@@ -268,10 +298,52 @@ public class PlatformClientService {
 
         UUID clientId = UUID.randomUUID();
 
+        // THE ADMINISTRATOR'S ADDRESS IS CHECKED BEFORE THE BANK IS CREATED.
+        //
+        // The order matters, and it is the whole point of this check being here rather
+        // than only inside the invitation.
+        //
+        // The tenant is created by `client.create_client(...)` on the CLIENT pool, and the
+        // invitation is written by `InvitationService.invite` on the AUTH pool. TWO POOLS,
+        // TWO TRANSACTIONS — the `@Transactional` on this method binds to the CLIENT pool's
+        // transaction manager, and the invitation's own scope opens a transaction on the
+        // AUTH pool. So the two writes CANNOT be one atomic unit, and a `@Transactional`
+        // here would not make them so.
+        //
+        // That leaves the ordering as the guarantee. The address is checked FIRST, so a
+        // duplicate address is refused BEFORE anything exists: no bank, no invitation, no
+        // partial tenant left behind for the platform administrator to clean up.
+        //
+        // The invitation's own check remains, because between this one and the
+        // invitation the address could be claimed — and that race is exactly what the
+        // unique index exists to stop.
+        emailUniqueness.requireFree(StaffEmail.forStorage(adminEmail));
+
         clientJdbcTemplate.queryForObject(CREATE_SQL, String.class,
                 clientId, name, environment.name(), contactEmail);
 
         log.info("Tenant {} created with name {}", clientId, name);
+
+        // THE TENANT IS GIVEN THE PLATFORM'S DEFAULT JOURNEY, SO IT CAN START ONE.
+        //
+        // **WHY THIS IS HERE AND NOT LEFT TO THE BANK.** A session pins the published
+        // configuration version it is verified under, so a tenant with no published
+        // version cannot start a journey at all. The only route that publishes a version
+        // is `/api/v1/client/config-versions` — the BANK'S OWN SERVER calling in, which
+        // needs an API key the tenant does not have until it has been onboarded AND
+        // configured. So a tenant that has just been onboarded sits in a gap: the thing
+        // that would give it a journey is not yet reachable.
+        //
+        // **AND THE CONSEQUENCE OF THE GAP WAS A BROKEN BUTTON.** The tenant
+        // administrator's console offers "Create link", and the steps toggle is on the
+        // page too — so the administrator could switch every step on and still be told
+        // the platform was broken when they pressed the button. The bank was onboarded
+        // and could do nothing with it.
+        //
+        // **THE BANK STILL OWNS ITS JOURNEY.** This writes the DEFAULT, and only for a
+        // tenant that has none. A tenant that publishes its own version keeps it, and the
+        // bank's server can publish a new one at any time.
+        defaultJourneySeeder.seedIfAbsent(clientId);
 
         // The invitation is scoped to the NEW tenant by `InvitationService.invite` itself,
         // which opens the AUTH scope around its own INSERT — the table has a WITH CHECK
@@ -320,7 +392,7 @@ public class PlatformClientService {
      * @return the tenant's staff
      */
     public List<StaffMember> listStaff(UUID clientId) {
-        return authTenantScope.inScope(clientId, () -> {
+        List<StaffMember> rows = authTenantScope.inScope(clientId, () -> {
             // The rows arrive one per user-role pair, so they are GROUPED here. The
             // accumulator holds a mutable list of roles and the record is built at the end
             // — a record's list is immutable, so it cannot be built first and added to.
@@ -342,7 +414,7 @@ public class PlatformClientService {
 
                 if (!byId.containsKey(id)) {
                     byId.put(id, new StaffMember(id, email, status, mustChangePassword, createdAt,
-                            lastLoginAt, List.of(), branchCode));
+                            lastLoginAt, List.of(), branchCode, null));
                     rolesByUser.put(id, new java.util.ArrayList<>());
                 }
 
@@ -354,15 +426,41 @@ public class PlatformClientService {
                 }
             }, clientId);
 
-            List<StaffMember> rows = new java.util.ArrayList<>();
+            List<StaffMember> listed = new java.util.ArrayList<>();
             for (StaffMember member : byId.values()) {
-                rows.add(new StaffMember(member.id(), member.email(), member.status(),
+                listed.add(new StaffMember(member.id(), member.email(), member.status(),
                         member.mustChangePassword(), member.createdAt(), member.lastLoginAt(),
-                        rolesByUser.get(member.id()), member.branchCode()));
+                        rolesByUser.get(member.id()), member.branchCode(), null));
             }
 
-            return rows;
+            return listed;
         });
+
+        // THE NAMES ARE RESOLVED AFTER THE AUTH SCOPE HAS CLOSED.
+        //
+        // The names live on the client pool, so they are read on the client pool, in the
+        // client scope. Reading them inside the auth scope would put the client query on
+        // a connection whose tenant setting was never set — and the policy would fail
+        // CLOSED, and the names would come back empty.
+        java.util.List<String> codes = new java.util.ArrayList<>();
+        for (StaffMember member : rows) {
+            if (member.branchCode() != null && !codes.contains(member.branchCode())) {
+                codes.add(member.branchCode());
+            }
+        }
+
+        java.util.Map<String, String> names = branchDisplayNames.namesOf(clientId, codes);
+
+        List<StaffMember> named = new java.util.ArrayList<>();
+        for (StaffMember member : rows) {
+            named.add(new StaffMember(member.id(), member.email(), member.status(),
+                    member.mustChangePassword(), member.createdAt(), member.lastLoginAt(),
+                    member.roles(),
+                    member.branchCode(),
+                    member.branchCode() == null ? null : names.get(member.branchCode())));
+        }
+
+        return named;
     }
 
     /**
@@ -862,6 +960,8 @@ public class PlatformClientService {
      * @param lastLoginAt         their last successful login, or null
      * @param roles               the roles they hold
      * @param branchCode          the branch they work at, or null for an administrator
+     * @param branchName          the branch's name, or null when they have no branch or
+     *                            the bank no longer has the one they were given
      */
     public record StaffMember(
             UUID id,
@@ -871,7 +971,8 @@ public class PlatformClientService {
             java.time.Instant createdAt,
             java.time.Instant lastLoginAt,
             List<String> roles,
-            String branchCode) {
+            String branchCode,
+            String branchName) {
 
         public StaffMember {
             roles = roles == null ? List.of() : List.copyOf(roles);

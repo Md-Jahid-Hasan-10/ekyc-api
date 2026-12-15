@@ -227,6 +227,11 @@ public class OtpRepository {
      * no "customers" table — the session IS the customer record for the duration of the
      * journey — and there is no lookup of "is this phone known". See the enumeration guard
      * in {@link OtpService}.
+     *
+     * <p><strong>AND IT DOES NOT READ A NATIONAL HASH.</strong> The national form is not
+     * written to the session row at all — it lives in the binding table, and it is written
+     * only after the customer has proved the number. See
+     * {@link com.ekyc.api.session.duplicate.DuplicateKycRepository}.
      */
     private static final String READ_SESSION_SQL = """
             SELECT phone_hash, phone_ciphertext, phone_masked,
@@ -237,6 +242,14 @@ public class OtpRepository {
 
     /**
      * The update that writes the phone onto the session row.
+     *
+     * <p><strong>THE NATIONAL HASH IS NOT WRITTEN HERE, AND THAT IS LOAD-BEARING.</strong>
+     * The first attempt wrote it here, and the unique constraint behind the
+     * one-KYC-per-bank rule fired at this statement — which is the moment the code is
+     * ISSUED, and the moment the platform is not allowed to decide anything. A customer
+     * who was going to be told "you already have a KYC here" got a database exception
+     * instead, and so did a customer who was going to be handed their own live journey.
+     * The national form belongs in the binding table, written after the proof.
      */
     private static final String WRITE_PHONE_SQL = """
             UPDATE session.kyc_sessions
@@ -268,6 +281,11 @@ public class OtpRepository {
      * record of what was sent to is the address that was sent to. The three columns say
      * what each one is for: the hash for lookup, the ciphertext for sending, the masked
      * form for showing.
+     *
+     * <p><strong>AND THE NATIONAL FORM IS NOT AMONG THEM.</strong> The national form
+     * answers a different question — "is this the same person?" — and it is written to
+     * the binding table, and only after the proof. See
+     * {@link com.ekyc.api.session.duplicate.DuplicateKycRepository}.
      *
      * <p><strong>AND THIS LIVES IN THE REPOSITORY BECAUSE IT IS PERSISTENCE.</strong> The
      * service decides WHAT the address is; the repository decides HOW it is stored. That

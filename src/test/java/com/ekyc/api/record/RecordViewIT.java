@@ -8,6 +8,8 @@ import ch.qos.logback.classic.Logger;
 import ch.qos.logback.classic.LoggerContext;
 import ch.qos.logback.classic.spi.ILoggingEvent;
 import ch.qos.logback.core.read.ListAppender;
+import com.ekyc.api.client.BranchDisplayNames;
+import com.ekyc.api.client.ClientTenantScope;
 import com.ekyc.api.common.FlywayFactory;
 import com.ekyc.api.common.SchemaDataSourceConfig;
 import com.ekyc.api.common.SchemaDataSourceProperties;
@@ -85,6 +87,10 @@ class RecordViewIT {
 
     private static final String SESSION_ROLE_PASSWORD = "ekyc_local_dev";
 
+    private static final String CLIENT_ROLE = "ekyc_client_app";
+
+    private static final String CLIENT_ROLE_PASSWORD = "ekyc_local_dev";
+
     private static RecordRepository recordRepository;
 
     private static RecordTenantScope recordScope;
@@ -98,6 +104,8 @@ class RecordViewIT {
     private static JdbcTemplate ownerTemplate;
 
     private static JdbcTemplate recordTemplate;
+
+    private static JdbcTemplate clientTemplate;
 
     @BeforeAll
     static void wire() {
@@ -147,8 +155,22 @@ class RecordViewIT {
         workflowRepository = new WorkflowRepository(workflowTemplate);
         workflowScope = new WorkflowTenantScope(workflowTemplate, gatewayProperties());
 
+        // THE BRANCH'S NAME IS RESOLVED ON THE CLIENT POOL.
+        //
+        // The name lives on `client.tenant_branches`, and the record role holds no grant
+        // on the client schema — so the name cannot come out of the merged view. It is
+        // resolved by the client role, in the client scope, exactly as it is in
+        // production. See `BranchDisplayNames`.
+        clientTemplate = new JdbcTemplate(poolFor(CLIENT_ROLE, CLIENT_ROLE_PASSWORD));
+
+        ClientTenantScope clientScope =
+                new ClientTenantScope(clientTemplate, gatewayProperties());
+
+        BranchDisplayNames branchDisplayNames =
+                new BranchDisplayNames(clientTemplate, clientScope);
+
         recordService = new RecordService(recordRepository, recordScope,
-                workflowRepository, workflowScope);
+                workflowRepository, workflowScope, branchDisplayNames);
 
         // THE WRITES GO THROUGH THE OWNER — they are FIXTURES, not the code under test.
         ownerTemplate = new JdbcTemplate(poolFor(POSTGRES.getUsername(),

@@ -137,6 +137,22 @@ public class AuthService {
 
     private final AuthTenantScope tenantScope;
 
+    /**
+     * The header's facts — the bank's name and the branch's name.
+     *
+     * <p><strong>THE QUESTION IS ASKED THROUGH AN INTERFACE, BECAUSE THE ANSWER LIVES IN
+     * ANOTHER SCHEMA.</strong> The bank's name and the branch's name are in {@code client},
+     * on the CLIENT pool, whose role cannot read the auth schema — and the {@code client}
+     * package already depends on this one. So the interface is declared here and
+     * implemented there, and the dependency still runs one way.
+     *
+     * <p><strong>AND IT IS OPTIONAL, BECAUSE A LOGIN MUST NOT FAIL BECAUSE OF A HEADER.</strong>
+     * The role label, the bank name and the branch are a convenience on top of a sign-in
+     * that works. A failure to read them must not turn a successful sign-in into a 500 —
+     * so the profile is read defensively and a failure leaves the response without them.
+     */
+    private final LoginProfile loginProfile;
+
     private final SecureRandom random = new SecureRandom();
 
     public AuthService(
@@ -145,12 +161,14 @@ public class AuthService {
             PasswordService passwordService,
             JwtService jwtService,
             AuthProperties properties,
-            AuthTenantScope tenantScope) {
+            AuthTenantScope tenantScope,
+            LoginProfile loginProfile) {
         this.authJdbcTemplate = authJdbcTemplate;
         this.passwordService = passwordService;
         this.jwtService = jwtService;
         this.properties = properties;
         this.tenantScope = tenantScope;
+        this.loginProfile = loginProfile;
     }
 
     // -------------------------------------------------------------------------
@@ -257,9 +275,84 @@ public class AuthService {
 
             recordSuccessfulLogin(user.id(), now);
 
-            return new LoginResponse(accessToken, refreshToken, user.mustChangePassword(),
-                    jwtService.accessTokenTtlSeconds(), roles, user.email());
+            LoginResponse issued = new LoginResponse(accessToken, refreshToken,
+                    user.mustChangePassword(), jwtService.accessTokenTtlSeconds(), roles,
+                    user.email());
+
+            // THE HEADER'S FACTS ARE ADDED TO THE RESPONSE, AND A FAILURE TO READ THEM
+            // IS NOT A FAILED SIGN-IN.
+            //
+            // The sign-in has already succeeded by this point: the password was verified,
+            // the token was issued and the refresh token was written. The bank's name and
+            // the branch's name are a convenience on top of that — and a convenience must
+            // not be able to turn a working sign-in into a 500. The console asks for them
+            // again from the current-user endpoint anyway, so a missing name here costs
+            // nothing but a moment of the header's own loading state.
+            return withHeaderFacts(issued, user.clientId(), user.id(), roles);
         });
+    }
+
+    /**
+     * Adds the header's facts to a login response.
+     *
+     * @param response the response as it stands
+     * @param clientId the tenant
+     * @param userId   the staff member
+     * @param roles    the roles they hold
+     * @return the response, with the facts added when they could be read
+     */
+    private LoginResponse withHeaderFacts(LoginResponse response, UUID clientId, UUID userId,
+            List<String> roles) {
+
+        try {
+            LoginProfile.Profile profile = loginProfile.profileOf(clientId, userId, roles);
+
+            return new LoginResponse(
+                    response.accessToken(),
+                    response.refreshToken(),
+                    response.mustChangePassword(),
+                    response.expiresInSeconds(),
+                    response.roles(),
+                    response.email(),
+                    roleLabel(roles),
+                    profile.bankName(),
+                    profile.branchCode(),
+                    profile.branchName());
+        } catch (RuntimeException exception) {
+            // THE LOG SAYS WHAT FAILED; THE CALLER SEES A SIGN-IN THAT WORKED.
+            //
+            // The sign-in itself is sound — the password was verified and the token was
+            // issued. Failing the whole request because the header's decoration could not
+            // be read would take away a working session over a convenience.
+            log.warn("The sign-in succeeded but the dashboard header's facts could not be "
+                    + "read for the staff member {} of tenant {}", userId, clientId);
+            return response;
+        }
+    }
+
+    /**
+     * The friendly name of the first role the person holds.
+     *
+     * <p><strong>THE FIRST ROLE, AND NOT ALL OF THEM.</strong> The header draws one badge.
+     * A person who holds two roles is rare — the platform's own rule is one role per
+     * schema — and showing two badges would be a wider claim than the platform makes
+     * anywhere else.
+     *
+     * @param roles the roles they hold
+     * @return the friendly name, or null when they hold no role the platform knows
+     */
+    private String roleLabel(List<String> roles) {
+        if (roles == null || roles.isEmpty()) {
+            return null;
+        }
+
+        try {
+            return UserRole.valueOf(roles.get(0)).label();
+        } catch (IllegalArgumentException unknown) {
+            // A role the platform does not know is still a role. The raw code is a truer
+            // answer than nothing — and the code is what the platform's own list shows.
+            return roles.get(0);
+        }
     }
 
     /**

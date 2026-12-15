@@ -87,6 +87,17 @@ class StaffManagementIT {
 
     private static final String ADMIN = "admin@bank.test";
 
+    /**
+     * The OTHER bank's administrator.
+     *
+     * <p><strong>A DIFFERENT ADDRESS, BECAUSE A STAFF ADDRESS IS ONE PERSON IN THE WHOLE
+     * SYSTEM.</strong> The global unique index forbids two banks from holding the same
+     * normalised address, so the cross-tenant fixture here is "a different
+     * administrator at another bank" — which is exactly what the boundary this file
+     * guards is about.
+     */
+    private static final String OTHER_ADMIN = "other.admin@bank.test";
+
     private static final String SECOND_ADMIN = "second.admin@bank.test";
 
     private static final String MAKER = "maker@bank.test";
@@ -172,10 +183,11 @@ class StaffManagementIT {
             // create the second pair of eyes on a case and defeat the four-eyes rule.
             insertUser(connection, BANK, MAKER, "MAKER");
 
-            // A USER AT ANOTHER BANK, WITH THE SAME ADDRESS — the cross-tenant case. The
-            // address is unique PER TENANT, so two banks may each have an
-            // admin@bank.test, and the caller must not be able to reach the other one.
-            insertUser(connection, OTHER_BANK, ADMIN, "TENANT_ADMIN");
+            // A USER AT ANOTHER BANK, WITH THEIR OWN ADDRESS — the cross-tenant case. A
+            // staff address is one person in the WHOLE system, so two banks may NOT each
+            // have an admin@bank.test; the other bank carries a different administrator,
+            // and the caller must not be able to reach them.
+            insertUser(connection, OTHER_BANK, OTHER_ADMIN, "TENANT_ADMIN");
         }
     }
 
@@ -199,6 +211,7 @@ class StaffManagementIT {
     private void clearUsers(Connection connection) throws SQLException {
         List<String> addresses = new ArrayList<>(INVITED_ADDRESSES);
         addresses.add(ADMIN);
+        addresses.add(OTHER_ADMIN);
         addresses.add(SECOND_ADMIN);
         addresses.add(MAKER);
         addresses.add(CHECKER);
@@ -650,7 +663,8 @@ class StaffManagementIT {
         String token = loginAs(ADMIN, BANK);
 
         ResponseEntity<String> response = post(
-                "/dashboard/v1/client/staff/" + userIdOf(OTHER_BANK, ADMIN) + "/deactivate",
+                "/dashboard/v1/client/staff/" + userIdOf(OTHER_BANK, OTHER_ADMIN)
+                        + "/deactivate",
                 "{}", token);
 
         assertThat(response.getStatusCode())
@@ -658,7 +672,7 @@ class StaffManagementIT {
                         + "another bank's staff by naming its id")
                 .isEqualTo(HttpStatus.NOT_FOUND);
 
-        assertThat(userStatus(OTHER_BANK, ADMIN)).isEqualTo("ACTIVE");
+        assertThat(userStatus(OTHER_BANK, OTHER_ADMIN)).isEqualTo("ACTIVE");
     }
 
     // -------------------------------------------------------------------------

@@ -263,6 +263,15 @@ public class SubmissionService {
             // separate `branch_code` on the session would be a second copy of a fact
             // that already has one home, and two copies of a fact are two facts.
             String branchCode = branchCodeFrom(sessionId);
+            // THE PLACE THE CUSTOMER NAMED, COPIED THE SAME WAY.
+            //
+            // The customer said where they are — a district, then a thana — before they
+            // chose the branch. Those two are facts about the case, and the reviewer has
+            // to be able to read them: "BRANCH-003" says nothing about where that branch
+            // is. So they are read from the same step result and copied onto their own
+            // columns, exactly as the branch code is.
+            String branchDistrict = branchPlaceFrom(sessionId, "districtCode");
+            String branchThana = branchPlaceFrom(sessionId, "thanaCode");
             // THE QUESTIONNAIRE'S ANSWERS ARE STILL READ, EVEN THOUGH THE PLATFORM NO
             // LONGER ASKS THE QUESTION.
             //
@@ -303,6 +312,8 @@ public class SubmissionService {
                     state.get().customerReference(),
                     List.copyOf(completedSteps),
                     branchCode,
+                    branchDistrict,
+                    branchThana,
                     questionnaireAnswers,
                     nidResult,
                     customerInformation,
@@ -356,6 +367,8 @@ public class SubmissionService {
                 riskScore,
                 riskGrade,
                 facts.branchCode(),
+                facts.branchDistrict(),
+                facts.branchThana(),
                 facts.questionnaireAnswers(),
                 facts.nidResult(),
                 facts.customerInformation(),
@@ -479,6 +492,60 @@ public class SubmissionService {
             return null;
         }
         return branchFromPayload(saved.get().result());
+    }
+
+    /**
+     * One of the place fields the customer named in the BRANCH_DETAILS step.
+     *
+     * <p><strong>THE PLACE IS READ FROM THE SAME STEP RESULT AS THE BRANCH.</strong> The
+     * customer chose a district and a thana in the same step in which they chose the
+     * branch, so the three facts live together — and reading them together is what
+     * keeps them consistent.
+     *
+     * <p><strong>AND A PAYLOAD THAT NAMES NO PLACE YIELDS NULL.</strong> A customer who
+     * filed their application before the platform asked for a place named none, and
+     * their case says so honestly rather than carrying a guess.
+     *
+     * @param sessionId the session
+     * @param key       the field — {@code districtCode} or {@code thanaCode}
+     * @return the value, or null
+     */
+    private String branchPlaceFrom(UUID sessionId, String key) {
+        Optional<SessionStepRepository.SavedResult> saved =
+                stepRepository.latestSuccessfulResult(sessionId, StepType.BRANCH_DETAILS);
+        if (saved.isEmpty()) {
+            return null;
+        }
+        return placeFromPayload(saved.get().result(), key);
+    }
+
+    /**
+     * One place field of a step result payload, or null.
+     *
+     * @param resultJson the payload, as JSON
+     * @param key        the field
+     * @return the value, or null
+     */
+    private String placeFromPayload(String resultJson, String key) {
+        if (resultJson == null || resultJson.isBlank()) {
+            return null;
+        }
+        try {
+            com.fasterxml.jackson.databind.JsonNode node =
+                    new com.fasterxml.jackson.databind.ObjectMapper().readTree(resultJson);
+            if (node.isMissingNode() || node.isNull() || !node.isObject()) {
+                return null;
+            }
+            JsonNode value = node.get(key);
+            if (value != null && value.isTextual() && !value.asText().isBlank()) {
+                return value.asText();
+            }
+            return null;
+        } catch (com.fasterxml.jackson.core.JsonProcessingException malformed) {
+            log.warn("The BRANCH_DETAILS step's saved result could not be read, so the case "
+                    + "carries no place.");
+            return null;
+        }
     }
 
     /**
@@ -667,6 +734,8 @@ public class SubmissionService {
             String customerReference,
             List<String> completedSteps,
             String branchCode,
+            String branchDistrict,
+            String branchThana,
             String questionnaireAnswers,
             String nidResult,
             String customerInformation,

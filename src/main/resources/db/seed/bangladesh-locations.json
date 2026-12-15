@@ -1,0 +1,4603 @@
+{
+ "districts": [
+  {
+   "code": "D31",
+   "name": "Bagerhat",
+   "name_bn": "বাগেরহাট"
+  },
+  {
+   "code": "D14",
+   "name": "Bandarban",
+   "name_bn": "বান্দরবান"
+  },
+  {
+   "code": "D25",
+   "name": "Barguna",
+   "name_bn": "বরগুনা"
+  },
+  {
+   "code": "D26",
+   "name": "Barishal",
+   "name_bn": "বরিশাল"
+  },
+  {
+   "code": "D27",
+   "name": "Bhola",
+   "name_bn": "ভোলা"
+  },
+  {
+   "code": "D41",
+   "name": "Bogra",
+   "name_bn": "বগুড়া"
+  },
+  {
+   "code": "D15",
+   "name": "Brahmanbaria",
+   "name_bn": "ব্রাহ্মণবাড়িয়া"
+  },
+  {
+   "code": "D16",
+   "name": "Chandpur",
+   "name_bn": "চাঁদপুর"
+  },
+  {
+   "code": "D45",
+   "name": "Chapai Nawabganj",
+   "name_bn": "চাঁপাইনবাবগঞ্জ"
+  },
+  {
+   "code": "D17",
+   "name": "Chattogram",
+   "name_bn": "চট্টগ্রাম"
+  },
+  {
+   "code": "D32",
+   "name": "Chuadanga",
+   "name_bn": "চুয়াডাঙ্গা"
+  },
+  {
+   "code": "D18",
+   "name": "Cox's Bazar",
+   "name_bn": "কক্সবাজার"
+  },
+  {
+   "code": "D19",
+   "name": "Cumilla",
+   "name_bn": "কুমিল্লা"
+  },
+  {
+   "code": "D01",
+   "name": "Dhaka",
+   "name_bn": "ঢাকা"
+  },
+  {
+   "code": "D49",
+   "name": "Dinajpur",
+   "name_bn": "দিনাজপুর"
+  },
+  {
+   "code": "D02",
+   "name": "Faridpur",
+   "name_bn": "ফরিদপুর"
+  },
+  {
+   "code": "D20",
+   "name": "Feni",
+   "name_bn": "ফেনী"
+  },
+  {
+   "code": "D50",
+   "name": "Gaibandha",
+   "name_bn": "গাইবান্ধা"
+  },
+  {
+   "code": "D03",
+   "name": "Gazipur",
+   "name_bn": "গাজীপুর"
+  },
+  {
+   "code": "D04",
+   "name": "Gopalganj",
+   "name_bn": "গোপালগঞ্জ"
+  },
+  {
+   "code": "D57",
+   "name": "Habiganj",
+   "name_bn": "হবিগঞ্জ"
+  },
+  {
+   "code": "D61",
+   "name": "Jamalpur",
+   "name_bn": "জামালপুর"
+  },
+  {
+   "code": "D33",
+   "name": "Jessore",
+   "name_bn": "যশোর"
+  },
+  {
+   "code": "D28",
+   "name": "Jhalokathi",
+   "name_bn": "ঝালকাঠি"
+  },
+  {
+   "code": "D34",
+   "name": "Jhenaidah",
+   "name_bn": "ঝিনাইদহ"
+  },
+  {
+   "code": "D42",
+   "name": "Joypurhat",
+   "name_bn": "জয়পুরহাট"
+  },
+  {
+   "code": "D21",
+   "name": "Khagrachhari",
+   "name_bn": "খাগড়াছড়ি"
+  },
+  {
+   "code": "D35",
+   "name": "Khulna",
+   "name_bn": "খুলনা"
+  },
+  {
+   "code": "D05",
+   "name": "Kishoreganj",
+   "name_bn": "কিশোরগঞ্জ"
+  },
+  {
+   "code": "D51",
+   "name": "Kurigram",
+   "name_bn": "কুড়িগ্রাম"
+  },
+  {
+   "code": "D36",
+   "name": "Kushtia",
+   "name_bn": "কুষ্টিয়া"
+  },
+  {
+   "code": "D22",
+   "name": "Lakshmipur",
+   "name_bn": "লক্ষ্মীপুর"
+  },
+  {
+   "code": "D52",
+   "name": "Lalmonirhat",
+   "name_bn": "লালমনিরহাট"
+  },
+  {
+   "code": "D06",
+   "name": "Madaripur",
+   "name_bn": "মাদারীপুর"
+  },
+  {
+   "code": "D37",
+   "name": "Magura",
+   "name_bn": "মাগুরা"
+  },
+  {
+   "code": "D07",
+   "name": "Manikganj",
+   "name_bn": "মানিকগঞ্জ"
+  },
+  {
+   "code": "D38",
+   "name": "Meherpur",
+   "name_bn": "মেহেরপুর"
+  },
+  {
+   "code": "D58",
+   "name": "Moulvibazar",
+   "name_bn": "মৌলভীবাজার"
+  },
+  {
+   "code": "D08",
+   "name": "Munshiganj",
+   "name_bn": "মুন্সীগঞ্জ"
+  },
+  {
+   "code": "D62",
+   "name": "Mymensingh",
+   "name_bn": "ময়মনসিংহ"
+  },
+  {
+   "code": "D43",
+   "name": "Naogaon",
+   "name_bn": "নওগাঁ"
+  },
+  {
+   "code": "D39",
+   "name": "Narail",
+   "name_bn": "নড়াইল"
+  },
+  {
+   "code": "D09",
+   "name": "Narayanganj",
+   "name_bn": "নারায়ণগঞ্জ"
+  },
+  {
+   "code": "D10",
+   "name": "Narsingdi",
+   "name_bn": "নরসিংদী"
+  },
+  {
+   "code": "D44",
+   "name": "Natore",
+   "name_bn": "নাটোর"
+  },
+  {
+   "code": "D63",
+   "name": "Netrokona",
+   "name_bn": "নেত্রকোণা"
+  },
+  {
+   "code": "D53",
+   "name": "Nilphamari",
+   "name_bn": "নীলফামারী"
+  },
+  {
+   "code": "D23",
+   "name": "Noakhali",
+   "name_bn": "নোয়াখালী"
+  },
+  {
+   "code": "D46",
+   "name": "Pabna",
+   "name_bn": "পাবনা"
+  },
+  {
+   "code": "D54",
+   "name": "Panchagarh",
+   "name_bn": "পঞ্চগড়"
+  },
+  {
+   "code": "D29",
+   "name": "Patuakhali",
+   "name_bn": "পটুয়াখালী"
+  },
+  {
+   "code": "D30",
+   "name": "Pirojpur",
+   "name_bn": "পিরোজপুর"
+  },
+  {
+   "code": "D11",
+   "name": "Rajbari",
+   "name_bn": "রাজবাড়ী"
+  },
+  {
+   "code": "D47",
+   "name": "Rajshahi",
+   "name_bn": "রাজশাহী"
+  },
+  {
+   "code": "D24",
+   "name": "Rangamati",
+   "name_bn": "রাঙ্গামাটি"
+  },
+  {
+   "code": "D55",
+   "name": "Rangpur",
+   "name_bn": "রংপুর"
+  },
+  {
+   "code": "D40",
+   "name": "Satkhira",
+   "name_bn": "সাতক্ষীরা"
+  },
+  {
+   "code": "D12",
+   "name": "Shariatpur",
+   "name_bn": "শরীয়তপুর"
+  },
+  {
+   "code": "D64",
+   "name": "Sherpur",
+   "name_bn": "শেরপুর"
+  },
+  {
+   "code": "D48",
+   "name": "Sirajganj",
+   "name_bn": "সিরাজগঞ্জ"
+  },
+  {
+   "code": "D59",
+   "name": "Sunamganj",
+   "name_bn": "সুনামগঞ্জ"
+  },
+  {
+   "code": "D60",
+   "name": "Sylhet",
+   "name_bn": "সিলেট"
+  },
+  {
+   "code": "D13",
+   "name": "Tangail",
+   "name_bn": "টাঙ্গাইল"
+  },
+  {
+   "code": "D56",
+   "name": "Thakurgaon",
+   "name_bn": "ঠাকুরগাঁও"
+  }
+ ],
+ "thanas": [
+  {
+   "code": "D31-0304",
+   "name": "Bagerhat Sadar",
+   "name_bn": "বাগেরহাট সদর",
+   "district_code": "D31",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D31-0311",
+   "name": "Chitalmari",
+   "name_bn": "চিতলমারী",
+   "district_code": "D31",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D31-0303",
+   "name": "Fakirhat",
+   "name_bn": "ফকিরহাট",
+   "district_code": "D31",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D31-0309",
+   "name": "Kachua",
+   "name_bn": "কচুয়া",
+   "district_code": "D31",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D31-0305",
+   "name": "Mollahat",
+   "name_bn": "মোল্লাহাট",
+   "district_code": "D31",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D31-0310",
+   "name": "Mongla",
+   "name_bn": "মোংলা",
+   "district_code": "D31",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D31-0308",
+   "name": "Morrelganj",
+   "name_bn": "মোড়েলগঞ্জ",
+   "district_code": "D31",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D31-0307",
+   "name": "Rampal",
+   "name_bn": "রামপাল",
+   "district_code": "D31",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D31-0306",
+   "name": "Sarankhola",
+   "name_bn": "শরণখোলা",
+   "district_code": "D31",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D14-0186",
+   "name": "Ali Kadam",
+   "name_bn": "আলীকদম",
+   "district_code": "D14",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D14-0185",
+   "name": "Bandarban Sadar",
+   "name_bn": "বান্দরবান সদর",
+   "district_code": "D14",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D14-0189",
+   "name": "Lama",
+   "name_bn": "লামা",
+   "district_code": "D14",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D14-0187",
+   "name": "Naikhongchhari",
+   "name_bn": "নাইক্ষ্যংছড়ি",
+   "district_code": "D14",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D14-0188",
+   "name": "Rowangchhari",
+   "name_bn": "রোয়াংছড়ি",
+   "district_code": "D14",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D14-0190",
+   "name": "Ruma",
+   "name_bn": "রুমা",
+   "district_code": "D14",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D14-0191",
+   "name": "Thanchi",
+   "name_bn": "থানচি",
+   "district_code": "D14",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D25-0354",
+   "name": "Amtali",
+   "name_bn": "আমতলী",
+   "district_code": "D25",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D25-0357",
+   "name": "Bamna",
+   "name_bn": "বামনা",
+   "district_code": "D25",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D25-0355",
+   "name": "Barguna Sadar",
+   "name_bn": "বরগুনা সদর",
+   "district_code": "D25",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D25-0356",
+   "name": "Betagi",
+   "name_bn": "বেতাগী",
+   "district_code": "D25",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D25-0358",
+   "name": "Patharghata",
+   "name_bn": "পাথরঘাটা",
+   "district_code": "D25",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D25-0359",
+   "name": "Taltoli",
+   "name_bn": "তালতলি",
+   "district_code": "D25",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D26-0343",
+   "name": "Agailjhara",
+   "name_bn": "আগৈলঝাড়া",
+   "district_code": "D26",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D26-0615",
+   "name": "Airport",
+   "name_bn": "এয়ারপোর্ট",
+   "district_code": "D26",
+   "kind": "METROPOLITAN"
+  },
+  {
+   "code": "D26-0339",
+   "name": "Babuganj",
+   "name_bn": "বাবুগঞ্জ",
+   "district_code": "D26",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D26-0338",
+   "name": "Bakerganj",
+   "name_bn": "বাকেরগঞ্জ",
+   "district_code": "D26",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D26-0341",
+   "name": "Banaripara",
+   "name_bn": "বানারীপাড়া",
+   "district_code": "D26",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D26-0617",
+   "name": "Bandara",
+   "name_bn": "বন্দর",
+   "district_code": "D26",
+   "kind": "METROPOLITAN"
+  },
+  {
+   "code": "D26-0621",
+   "name": "Barial",
+   "name_bn": "বারিয়াল",
+   "district_code": "D26",
+   "kind": "METROPOLITAN"
+  },
+  {
+   "code": "D26-0337",
+   "name": "Barishal Sadar",
+   "name_bn": "বরিশাল সদর",
+   "district_code": "D26",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D26-0619",
+   "name": "Char Aila Kathi",
+   "name_bn": "চর আইলাকাঠি",
+   "district_code": "D26",
+   "kind": "METROPOLITAN"
+  },
+  {
+   "code": "D26-0342",
+   "name": "Gournadi",
+   "name_bn": "গৌরনদী",
+   "district_code": "D26",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D26-0346",
+   "name": "Hijla",
+   "name_bn": "হিজলা",
+   "district_code": "D26",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D26-0616",
+   "name": "Kashipur",
+   "name_bn": "কাশিপুর",
+   "district_code": "D26",
+   "kind": "METROPOLITAN"
+  },
+  {
+   "code": "D26-0614",
+   "name": "Kotwali",
+   "name_bn": "কোতোয়ালি",
+   "district_code": "D26",
+   "kind": "METROPOLITAN"
+  },
+  {
+   "code": "D26-0344",
+   "name": "Mehendiganj",
+   "name_bn": "মেহেন্দিগঞ্জ",
+   "district_code": "D26",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D26-0345",
+   "name": "Muladi",
+   "name_bn": "মুলাদী",
+   "district_code": "D26",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D26-0618",
+   "name": "Rupatali",
+   "name_bn": "রূপাতলী",
+   "district_code": "D26",
+   "kind": "METROPOLITAN"
+  },
+  {
+   "code": "D26-0620",
+   "name": "Sadar",
+   "name_bn": "সদর",
+   "district_code": "D26",
+   "kind": "METROPOLITAN"
+  },
+  {
+   "code": "D26-0340",
+   "name": "Uzirpur",
+   "name_bn": "উজিরপুর",
+   "district_code": "D26",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D27-0347",
+   "name": "Bhola Sadar",
+   "name_bn": "ভোলা সদর",
+   "district_code": "D27",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D27-0348",
+   "name": "Borhanuddin",
+   "name_bn": "বোরহান উদ্দিন",
+   "district_code": "D27",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D27-0349",
+   "name": "Char Fasson",
+   "name_bn": "চরফ্যাশন",
+   "district_code": "D27",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D27-0350",
+   "name": "Daulatkhan",
+   "name_bn": "দৌলতখান",
+   "district_code": "D27",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D27-0353",
+   "name": "Lalmohan",
+   "name_bn": "লালমোহন",
+   "district_code": "D27",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D27-0351",
+   "name": "Monpura",
+   "name_bn": "মনপুরা",
+   "district_code": "D27",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D27-0352",
+   "name": "Tazumuddin",
+   "name_bn": "তজুমদ্দিন",
+   "district_code": "D27",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D41-0215",
+   "name": "Adamdighi",
+   "name_bn": "আদমদিঘি",
+   "district_code": "D41",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D41-0211",
+   "name": "Bogra Sadar",
+   "name_bn": "বগুড়া সদর",
+   "district_code": "D41",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D41-0218",
+   "name": "Dhunat",
+   "name_bn": "ধুনট",
+   "district_code": "D41",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D41-0214",
+   "name": "Dupchanchia",
+   "name_bn": "দুপচাচিঁয়া",
+   "district_code": "D41",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D41-0219",
+   "name": "Gabtali",
+   "name_bn": "গাবতলী",
+   "district_code": "D41",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D41-0210",
+   "name": "Kahaloo",
+   "name_bn": "কাহালু",
+   "district_code": "D41",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D41-0216",
+   "name": "Nandigram",
+   "name_bn": "নন্দিগ্রাম",
+   "district_code": "D41",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D41-0212",
+   "name": "Sariakandi",
+   "name_bn": "সারিয়াকান্দি",
+   "district_code": "D41",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D41-0213",
+   "name": "Shajahanpur",
+   "name_bn": "শাজাহানপুর",
+   "district_code": "D41",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D41-0220",
+   "name": "Sherpur",
+   "name_bn": "শেরপুর",
+   "district_code": "D41",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D41-0221",
+   "name": "Shibganj",
+   "name_bn": "শিবগঞ্জ",
+   "district_code": "D41",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D41-0217",
+   "name": "Sonatala",
+   "name_bn": "সোনাতলা",
+   "district_code": "D41",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D15-0117",
+   "name": "Akhaura",
+   "name_bn": "আখাউড়া",
+   "district_code": "D15",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D15-0116",
+   "name": "Ashuganj",
+   "name_bn": "আশুগঞ্জ",
+   "district_code": "D15",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D15-0119",
+   "name": "Bancharampur",
+   "name_bn": "বাঞ্ছারামপুর",
+   "district_code": "D15",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D15-0120",
+   "name": "Bijoynagar",
+   "name_bn": "বিজয়নগর",
+   "district_code": "D15",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D15-0112",
+   "name": "Brahmanbaria Sadar",
+   "name_bn": "ব্রাহ্মণবাড়িয়া সদর",
+   "district_code": "D15",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D15-0113",
+   "name": "Kasba",
+   "name_bn": "কসবা",
+   "district_code": "D15",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D15-0118",
+   "name": "Nabinagar",
+   "name_bn": "নবীনগর",
+   "district_code": "D15",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D15-0114",
+   "name": "Nasirnagar",
+   "name_bn": "নাসিরনগর",
+   "district_code": "D15",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D15-0115",
+   "name": "Sarail",
+   "name_bn": "সরাইল",
+   "district_code": "D15",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D16-0143",
+   "name": "Chandpur Sadar",
+   "name_bn": "চাঁদপুর সদর",
+   "district_code": "D16",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D16-0147",
+   "name": "Faridganj",
+   "name_bn": "ফরিদগঞ্জ",
+   "district_code": "D16",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D16-0140",
+   "name": "Haimchar",
+   "name_bn": "হাইমচর",
+   "district_code": "D16",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D16-0145",
+   "name": "Hajiganj",
+   "name_bn": "হাজীগঞ্জ",
+   "district_code": "D16",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D16-0141",
+   "name": "Kachua",
+   "name_bn": "কচুয়া",
+   "district_code": "D16",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D16-0146",
+   "name": "Matlab Dakkhin",
+   "name_bn": "মতলব দক্ষিণ",
+   "district_code": "D16",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D16-0144",
+   "name": "Matlab Uttar",
+   "name_bn": "মতলব উত্তর",
+   "district_code": "D16",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D16-0142",
+   "name": "Shahrasti",
+   "name_bn": "শাহরাস্তি",
+   "district_code": "D16",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D45-0246",
+   "name": "Bholahat",
+   "name_bn": "ভোলাহাট",
+   "district_code": "D45",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D45-0243",
+   "name": "Chapai Nawabganj Sadar",
+   "name_bn": "চাঁপাইনবাবগঞ্জ সদর",
+   "district_code": "D45",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D45-0244",
+   "name": "Gomastapur",
+   "name_bn": "গোমস্তাপুর",
+   "district_code": "D45",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D45-0245",
+   "name": "Nachol",
+   "name_bn": "নাচোল",
+   "district_code": "D45",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D45-0247",
+   "name": "Shibganj",
+   "name_bn": "শিবগঞ্জ",
+   "district_code": "D45",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D17-0580",
+   "name": "Akbarshah",
+   "name_bn": "আকবরশাহ",
+   "district_code": "D17",
+   "kind": "METROPOLITAN"
+  },
+  {
+   "code": "D17-0160",
+   "name": "Anwara",
+   "name_bn": "আনোয়ারা",
+   "district_code": "D17",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D17-0581",
+   "name": "Bakalia",
+   "name_bn": "বাকলিয়া",
+   "district_code": "D17",
+   "kind": "METROPOLITAN"
+  },
+  {
+   "code": "D17-0582",
+   "name": "Bandar",
+   "name_bn": "বন্দর",
+   "district_code": "D17",
+   "kind": "METROPOLITAN"
+  },
+  {
+   "code": "D17-0158",
+   "name": "Banshkhali",
+   "name_bn": "বাঁশখালী",
+   "district_code": "D17",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D17-0583",
+   "name": "Bayazid",
+   "name_bn": "বায়েজীদ",
+   "district_code": "D17",
+   "kind": "METROPOLITAN"
+  },
+  {
+   "code": "D17-0159",
+   "name": "Boalkhali",
+   "name_bn": "বোয়ালখালী",
+   "district_code": "D17",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D17-0161",
+   "name": "Chandanaish",
+   "name_bn": "চন্দনাইশ",
+   "district_code": "D17",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D17-0584",
+   "name": "Chandgaon",
+   "name_bn": "চান্দগাঁও",
+   "district_code": "D17",
+   "kind": "METROPOLITAN"
+  },
+  {
+   "code": "D17-0585",
+   "name": "Chawkbazar",
+   "name_bn": "চকবাজার",
+   "district_code": "D17",
+   "kind": "METROPOLITAN"
+  },
+  {
+   "code": "D17-0586",
+   "name": "Double Mooring",
+   "name_bn": "ডবলমুরিং",
+   "district_code": "D17",
+   "kind": "METROPOLITAN"
+  },
+  {
+   "code": "D17-0587",
+   "name": "EPZ",
+   "name_bn": "ইপিজেড",
+   "district_code": "D17",
+   "kind": "METROPOLITAN"
+  },
+  {
+   "code": "D17-0165",
+   "name": "Fatikchhari",
+   "name_bn": "ফটিকছড়ি",
+   "district_code": "D17",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D17-0588",
+   "name": "Halishahar",
+   "name_bn": "হালিশহর",
+   "district_code": "D17",
+   "kind": "METROPOLITAN"
+  },
+  {
+   "code": "D17-0164",
+   "name": "Hathazari",
+   "name_bn": "হাটহাজারী",
+   "district_code": "D17",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D17-0167",
+   "name": "Karnaphuli",
+   "name_bn": "কর্ণফুলী",
+   "district_code": "D17",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D17-0590",
+   "name": "Khulshi",
+   "name_bn": "খুলশী",
+   "district_code": "D17",
+   "kind": "METROPOLITAN"
+  },
+  {
+   "code": "D17-0591",
+   "name": "Kotwali",
+   "name_bn": "কোতোয়ালি",
+   "district_code": "D17",
+   "kind": "METROPOLITAN"
+  },
+  {
+   "code": "D17-0163",
+   "name": "Lohagara",
+   "name_bn": "লোহাগাড়া",
+   "district_code": "D17",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D17-0155",
+   "name": "Mirsarai",
+   "name_bn": "মীরসরাই",
+   "district_code": "D17",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D17-0510",
+   "name": "Mirsharai",
+   "name_bn": "মীরসরাই",
+   "district_code": "D17",
+   "kind": "SUB_DISTRICT"
+  },
+  {
+   "code": "D17-0592",
+   "name": "Pahartali",
+   "name_bn": "পাহাড়তলী",
+   "district_code": "D17",
+   "kind": "METROPOLITAN"
+  },
+  {
+   "code": "D17-0593",
+   "name": "Panchlaish",
+   "name_bn": "পাঁচলাইশ",
+   "district_code": "D17",
+   "kind": "METROPOLITAN"
+  },
+  {
+   "code": "D17-0594",
+   "name": "Patenga",
+   "name_bn": "পতেঙ্গা",
+   "district_code": "D17",
+   "kind": "METROPOLITAN"
+  },
+  {
+   "code": "D17-0156",
+   "name": "Patiya",
+   "name_bn": "পটিয়া",
+   "district_code": "D17",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D17-0153",
+   "name": "Rangunia",
+   "name_bn": "রাঙ্গুনিয়া",
+   "district_code": "D17",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D17-0513",
+   "name": "Raozan",
+   "name_bn": "রাউজান",
+   "district_code": "D17",
+   "kind": "SUB_DISTRICT"
+  },
+  {
+   "code": "D17-0166",
+   "name": "Rauzan",
+   "name_bn": "রাউজান",
+   "district_code": "D17",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D17-0595",
+   "name": "Sadarghat",
+   "name_bn": "সদরঘাট",
+   "district_code": "D17",
+   "kind": "METROPOLITAN"
+  },
+  {
+   "code": "D17-0157",
+   "name": "Sandwip",
+   "name_bn": "সন্দ্বীপ",
+   "district_code": "D17",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D17-0162",
+   "name": "Satkania",
+   "name_bn": "সাতকানিয়া",
+   "district_code": "D17",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D17-0514",
+   "name": "Sitakund",
+   "name_bn": "সীতাকুন্ড",
+   "district_code": "D17",
+   "kind": "SUB_DISTRICT"
+  },
+  {
+   "code": "D17-0154",
+   "name": "Sitakunda",
+   "name_bn": "সীতাকুন্ড",
+   "district_code": "D17",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D32-0281",
+   "name": "Alamdanga",
+   "name_bn": "আলমডাঙ্গা",
+   "district_code": "D32",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D32-0280",
+   "name": "Chuadanga Sadar",
+   "name_bn": "চুয়াডাঙ্গা সদর",
+   "district_code": "D32",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D32-0282",
+   "name": "Damurhuda",
+   "name_bn": "দামুড়হুদা",
+   "district_code": "D32",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D32-0283",
+   "name": "Jibannagar",
+   "name_bn": "জীবননগর",
+   "district_code": "D32",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D18-0169",
+   "name": "Chakaria",
+   "name_bn": "চকরিয়া",
+   "district_code": "D18",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D18-0168",
+   "name": "Cox's Bazar Sadar",
+   "name_bn": "কক্সবাজার সদর",
+   "district_code": "D18",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D18-0494",
+   "name": "Eidgaon",
+   "name_bn": "ঈদগাঁও",
+   "district_code": "D18",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D18-0170",
+   "name": "Kutubdia",
+   "name_bn": "কুতুবদিয়া",
+   "district_code": "D18",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D18-0172",
+   "name": "Maheshkhali",
+   "name_bn": "মহেশখালী",
+   "district_code": "D18",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D18-0173",
+   "name": "Pekua",
+   "name_bn": "পেকুয়া",
+   "district_code": "D18",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D18-0174",
+   "name": "Ramu",
+   "name_bn": "রামু",
+   "district_code": "D18",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D18-0175",
+   "name": "Teknaf",
+   "name_bn": "টেকনাফ",
+   "district_code": "D18",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D18-0520",
+   "name": "Ukhia",
+   "name_bn": "উখিয়া",
+   "district_code": "D18",
+   "kind": "SUB_DISTRICT"
+  },
+  {
+   "code": "D18-0171",
+   "name": "Ukhiya",
+   "name_bn": "উখিয়া",
+   "district_code": "D18",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D19-0497",
+   "name": "Bangrabazar",
+   "name_bn": "বাংরাবাজার",
+   "district_code": "D19",
+   "kind": "SUB_DISTRICT"
+  },
+  {
+   "code": "D19-0090",
+   "name": "Barura",
+   "name_bn": "বরুড়া",
+   "district_code": "D19",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D19-0091",
+   "name": "Brahmanpara",
+   "name_bn": "ব্রাহ্মণপাড়া",
+   "district_code": "D19",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D19-0104",
+   "name": "Burichong",
+   "name_bn": "বুড়িচং",
+   "district_code": "D19",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D19-0092",
+   "name": "Chandina",
+   "name_bn": "চান্দিনা",
+   "district_code": "D19",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D19-0093",
+   "name": "Chowddagram",
+   "name_bn": "চৌদ্দগ্রাম",
+   "district_code": "D19",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D19-0496",
+   "name": "Comilla Sadar South",
+   "name_bn": "কুমিল্লা সদর দক্ষিণ",
+   "district_code": "D19",
+   "kind": "SUB_DISTRICT"
+  },
+  {
+   "code": "D19-0099",
+   "name": "Cumilla Sadar",
+   "name_bn": "কুমিল্লা সদর",
+   "district_code": "D19",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D19-0094",
+   "name": "Daudkandi",
+   "name_bn": "দাউদকান্দি",
+   "district_code": "D19",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D19-0089",
+   "name": "Debidwar",
+   "name_bn": "দেবিদ্বার",
+   "district_code": "D19",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D19-0095",
+   "name": "Homna",
+   "name_bn": "হোমনা",
+   "district_code": "D19",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D19-0096",
+   "name": "Laksam",
+   "name_bn": "লাকসাম",
+   "district_code": "D19",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D19-0105",
+   "name": "Lalmai",
+   "name_bn": "লালমাই",
+   "district_code": "D19",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D19-0100",
+   "name": "Meghna",
+   "name_bn": "মেঘনা",
+   "district_code": "D19",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D19-0101",
+   "name": "Monohorgonj",
+   "name_bn": "মনোহরগঞ্জ",
+   "district_code": "D19",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D19-0097",
+   "name": "Muradnagar",
+   "name_bn": "মুরাদনগর",
+   "district_code": "D19",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D19-0098",
+   "name": "Nangalkot",
+   "name_bn": "নাঙ্গলকোট",
+   "district_code": "D19",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D19-0102",
+   "name": "Sadar Dakshin",
+   "name_bn": "সদর দক্ষিণ",
+   "district_code": "D19",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D19-0103",
+   "name": "Titas",
+   "name_bn": "তিতাস",
+   "district_code": "D19",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D01-0530",
+   "name": "Adabor",
+   "name_bn": "আদাবর",
+   "district_code": "D01",
+   "kind": "METROPOLITAN"
+  },
+  {
+   "code": "D01-0531",
+   "name": "Airport",
+   "name_bn": "এয়ারপোর্ট",
+   "district_code": "D01",
+   "kind": "METROPOLITAN"
+  },
+  {
+   "code": "D01-0516",
+   "name": "Ashulia",
+   "name_bn": "আশুলিয়া",
+   "district_code": "D01",
+   "kind": "SUB_DISTRICT"
+  },
+  {
+   "code": "D01-0532",
+   "name": "Badda",
+   "name_bn": "বাড্ডা",
+   "district_code": "D01",
+   "kind": "METROPOLITAN"
+  },
+  {
+   "code": "D01-0533",
+   "name": "Banani",
+   "name_bn": "বনানী",
+   "district_code": "D01",
+   "kind": "METROPOLITAN"
+  },
+  {
+   "code": "D01-0534",
+   "name": "Bangshal",
+   "name_bn": "বংশাল",
+   "district_code": "D01",
+   "kind": "METROPOLITAN"
+  },
+  {
+   "code": "D01-0535",
+   "name": "Bhashantek",
+   "name_bn": "ভাষানটেক",
+   "district_code": "D01",
+   "kind": "METROPOLITAN"
+  },
+  {
+   "code": "D01-0536",
+   "name": "Cantonment",
+   "name_bn": "ক্যান্টনমেন্ট",
+   "district_code": "D01",
+   "kind": "METROPOLITAN"
+  },
+  {
+   "code": "D01-0537",
+   "name": "Chawkbazar",
+   "name_bn": "চকবাজার",
+   "district_code": "D01",
+   "kind": "METROPOLITAN"
+  },
+  {
+   "code": "D01-0538",
+   "name": "Dakshin Khan",
+   "name_bn": "দক্ষিণ খান",
+   "district_code": "D01",
+   "kind": "METROPOLITAN"
+  },
+  {
+   "code": "D01-0539",
+   "name": "Darus-Salam",
+   "name_bn": "দারুস সালাম",
+   "district_code": "D01",
+   "kind": "METROPOLITAN"
+  },
+  {
+   "code": "D01-0540",
+   "name": "Demra",
+   "name_bn": "ডেমরা",
+   "district_code": "D01",
+   "kind": "METROPOLITAN"
+  },
+  {
+   "code": "D01-0001",
+   "name": "Dhamrai",
+   "name_bn": "ধামরাই",
+   "district_code": "D01",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D01-0541",
+   "name": "Dhanmondi",
+   "name_bn": "ধানমন্ডি",
+   "district_code": "D01",
+   "kind": "METROPOLITAN"
+  },
+  {
+   "code": "D01-0002",
+   "name": "Dohar",
+   "name_bn": "দোহার",
+   "district_code": "D01",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D01-0542",
+   "name": "Gandaria",
+   "name_bn": "গেন্ডারিয়া",
+   "district_code": "D01",
+   "kind": "METROPOLITAN"
+  },
+  {
+   "code": "D01-0543",
+   "name": "Gulshan",
+   "name_bn": "গুলশান",
+   "district_code": "D01",
+   "kind": "METROPOLITAN"
+  },
+  {
+   "code": "D01-0544",
+   "name": "Hatirjheel",
+   "name_bn": "হাতিরঝিল",
+   "district_code": "D01",
+   "kind": "METROPOLITAN"
+  },
+  {
+   "code": "D01-0545",
+   "name": "Hazaribagh",
+   "name_bn": "হাজারীবাগ",
+   "district_code": "D01",
+   "kind": "METROPOLITAN"
+  },
+  {
+   "code": "D01-0546",
+   "name": "Jatrabari",
+   "name_bn": "যাত্রাবাড়ী",
+   "district_code": "D01",
+   "kind": "METROPOLITAN"
+  },
+  {
+   "code": "D01-0547",
+   "name": "Kadamtoli",
+   "name_bn": "কদমতলী",
+   "district_code": "D01",
+   "kind": "METROPOLITAN"
+  },
+  {
+   "code": "D01-0548",
+   "name": "Kafrul",
+   "name_bn": "কাফরুল",
+   "district_code": "D01",
+   "kind": "METROPOLITAN"
+  },
+  {
+   "code": "D01-0549",
+   "name": "Kalabagan",
+   "name_bn": "কলাবাগান",
+   "district_code": "D01",
+   "kind": "METROPOLITAN"
+  },
+  {
+   "code": "D01-0550",
+   "name": "Kamrangirchar",
+   "name_bn": "কামরাঙ্গীরচর",
+   "district_code": "D01",
+   "kind": "METROPOLITAN"
+  },
+  {
+   "code": "D01-0003",
+   "name": "Keraniganj",
+   "name_bn": "কেরানীগঞ্জ",
+   "district_code": "D01",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D01-0517",
+   "name": "Keraniganj Model",
+   "name_bn": "কেরানীগঞ্জ মডেল",
+   "district_code": "D01",
+   "kind": "SUB_DISTRICT"
+  },
+  {
+   "code": "D01-0551",
+   "name": "Khilgaon",
+   "name_bn": "খিলগাঁও",
+   "district_code": "D01",
+   "kind": "METROPOLITAN"
+  },
+  {
+   "code": "D01-0552",
+   "name": "Khilkhet",
+   "name_bn": "খিলক্ষেত",
+   "district_code": "D01",
+   "kind": "METROPOLITAN"
+  },
+  {
+   "code": "D01-0553",
+   "name": "Kotwali",
+   "name_bn": "কোতোয়ালি",
+   "district_code": "D01",
+   "kind": "METROPOLITAN"
+  },
+  {
+   "code": "D01-0554",
+   "name": "Lalbagh",
+   "name_bn": "লালবাগ",
+   "district_code": "D01",
+   "kind": "METROPOLITAN"
+  },
+  {
+   "code": "D01-0555",
+   "name": "Mirpur Model",
+   "name_bn": "মিরপুর মডেল",
+   "district_code": "D01",
+   "kind": "METROPOLITAN"
+  },
+  {
+   "code": "D01-0556",
+   "name": "Mohammadpur",
+   "name_bn": "মোহাম্মদপুর",
+   "district_code": "D01",
+   "kind": "METROPOLITAN"
+  },
+  {
+   "code": "D01-0557",
+   "name": "Motijheel",
+   "name_bn": "মতিঝিল",
+   "district_code": "D01",
+   "kind": "METROPOLITAN"
+  },
+  {
+   "code": "D01-0558",
+   "name": "Mugda",
+   "name_bn": "মুগদা",
+   "district_code": "D01",
+   "kind": "METROPOLITAN"
+  },
+  {
+   "code": "D01-0004",
+   "name": "Nawabganj",
+   "name_bn": "নবাবগঞ্জ",
+   "district_code": "D01",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D01-0559",
+   "name": "New Market",
+   "name_bn": "নিউ মার্কেট",
+   "district_code": "D01",
+   "kind": "METROPOLITAN"
+  },
+  {
+   "code": "D01-0560",
+   "name": "Pallabi",
+   "name_bn": "পল্লবী",
+   "district_code": "D01",
+   "kind": "METROPOLITAN"
+  },
+  {
+   "code": "D01-0561",
+   "name": "Paltan Model",
+   "name_bn": "পল্টন মডেল",
+   "district_code": "D01",
+   "kind": "METROPOLITAN"
+  },
+  {
+   "code": "D01-0562",
+   "name": "Ramna Model",
+   "name_bn": "রমনা মডেল",
+   "district_code": "D01",
+   "kind": "METROPOLITAN"
+  },
+  {
+   "code": "D01-0563",
+   "name": "Rampura",
+   "name_bn": "রামপুরা",
+   "district_code": "D01",
+   "kind": "METROPOLITAN"
+  },
+  {
+   "code": "D01-0564",
+   "name": "Rupnagar",
+   "name_bn": "রূপনগর",
+   "district_code": "D01",
+   "kind": "METROPOLITAN"
+  },
+  {
+   "code": "D01-0565",
+   "name": "Sabujbagh",
+   "name_bn": "সবুজবাগ",
+   "district_code": "D01",
+   "kind": "METROPOLITAN"
+  },
+  {
+   "code": "D01-0005",
+   "name": "Savar",
+   "name_bn": "সাভার",
+   "district_code": "D01",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D01-0566",
+   "name": "Shah Ali",
+   "name_bn": "শাহ আলী",
+   "district_code": "D01",
+   "kind": "METROPOLITAN"
+  },
+  {
+   "code": "D01-0567",
+   "name": "Shahbagh",
+   "name_bn": "শাহবাগ",
+   "district_code": "D01",
+   "kind": "METROPOLITAN"
+  },
+  {
+   "code": "D01-0568",
+   "name": "Shahjahanpur",
+   "name_bn": "শাহজাহানপুর",
+   "district_code": "D01",
+   "kind": "METROPOLITAN"
+  },
+  {
+   "code": "D01-0569",
+   "name": "Sher-e-Bangla Nagar",
+   "name_bn": "শেরে বাংলা নগর",
+   "district_code": "D01",
+   "kind": "METROPOLITAN"
+  },
+  {
+   "code": "D01-0570",
+   "name": "Shyampur",
+   "name_bn": "শ্যামপুর",
+   "district_code": "D01",
+   "kind": "METROPOLITAN"
+  },
+  {
+   "code": "D01-0571",
+   "name": "Sutrapur",
+   "name_bn": "সূত্রাপুর",
+   "district_code": "D01",
+   "kind": "METROPOLITAN"
+  },
+  {
+   "code": "D01-0572",
+   "name": "Tejgaon",
+   "name_bn": "তেজগাঁও",
+   "district_code": "D01",
+   "kind": "METROPOLITAN"
+  },
+  {
+   "code": "D01-0573",
+   "name": "Tejgaon Industrial",
+   "name_bn": "তেজগাঁও শিল্প এলাকা",
+   "district_code": "D01",
+   "kind": "METROPOLITAN"
+  },
+  {
+   "code": "D01-0574",
+   "name": "Turag",
+   "name_bn": "তুরাগ",
+   "district_code": "D01",
+   "kind": "METROPOLITAN"
+  },
+  {
+   "code": "D01-0575",
+   "name": "Uttar Khan",
+   "name_bn": "উত্তর খান",
+   "district_code": "D01",
+   "kind": "METROPOLITAN"
+  },
+  {
+   "code": "D01-0576",
+   "name": "Uttara East",
+   "name_bn": "উত্তরা পূর্ব",
+   "district_code": "D01",
+   "kind": "METROPOLITAN"
+  },
+  {
+   "code": "D01-0577",
+   "name": "Uttara West",
+   "name_bn": "উত্তরা পশ্চিম",
+   "district_code": "D01",
+   "kind": "METROPOLITAN"
+  },
+  {
+   "code": "D01-0578",
+   "name": "Vatara",
+   "name_bn": "ভাটারা",
+   "district_code": "D01",
+   "kind": "METROPOLITAN"
+  },
+  {
+   "code": "D01-0579",
+   "name": "Wari",
+   "name_bn": "ওয়ারী",
+   "district_code": "D01",
+   "kind": "METROPOLITAN"
+  },
+  {
+   "code": "D49-0409",
+   "name": "Birampur",
+   "name_bn": "বিরামপুর",
+   "district_code": "D49",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D49-0407",
+   "name": "Birganj",
+   "name_bn": "বীরগঞ্জ",
+   "district_code": "D49",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D49-0417",
+   "name": "Birol",
+   "name_bn": "বিরল",
+   "district_code": "D49",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D49-0411",
+   "name": "Bochaganj",
+   "name_bn": "বোচাগঞ্জ",
+   "district_code": "D49",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D49-0418",
+   "name": "Chirirbandar",
+   "name_bn": "চিরিরবন্দর",
+   "district_code": "D49",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D49-0414",
+   "name": "Dinajpur Sadar",
+   "name_bn": "দিনাজপুর সদর",
+   "district_code": "D49",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D49-0408",
+   "name": "Ghoraghat",
+   "name_bn": "ঘোড়াঘাট",
+   "district_code": "D49",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D49-0415",
+   "name": "Hakimpur",
+   "name_bn": "হাকিমপুর",
+   "district_code": "D49",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D49-0412",
+   "name": "Kaharol",
+   "name_bn": "কাহারোল",
+   "district_code": "D49",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D49-0416",
+   "name": "Khansama",
+   "name_bn": "খানসামা",
+   "district_code": "D49",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D49-0406",
+   "name": "Nawabganj",
+   "name_bn": "নবাবগঞ্জ",
+   "district_code": "D49",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D49-0410",
+   "name": "Parbatipur",
+   "name_bn": "পার্বতীপুর",
+   "district_code": "D49",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D49-0413",
+   "name": "Phulbari",
+   "name_bn": "ফুলবাড়ী",
+   "district_code": "D49",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D02-0011",
+   "name": "Alfadanga",
+   "name_bn": "আলফাডাঙ্গা",
+   "district_code": "D02",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D02-0017",
+   "name": "Bhanga",
+   "name_bn": "ভাঙ্গা",
+   "district_code": "D02",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D02-0012",
+   "name": "Boalmari",
+   "name_bn": "বোয়ালমারী",
+   "district_code": "D02",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D02-0013",
+   "name": "Charbhadrasan",
+   "name_bn": "চরভদ্রাসন",
+   "district_code": "D02",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D02-0014",
+   "name": "Faridpur Sadar",
+   "name_bn": "ফরিদপুর সদর",
+   "district_code": "D02",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D02-0015",
+   "name": "Madhukhali",
+   "name_bn": "মধুখালি",
+   "district_code": "D02",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D02-0016",
+   "name": "Nagarkanda",
+   "name_bn": "নগরকান্দা",
+   "district_code": "D02",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D02-0018",
+   "name": "Sadarpur",
+   "name_bn": "সদরপুর",
+   "district_code": "D02",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D02-0019",
+   "name": "Saltha",
+   "name_bn": "সালথা",
+   "district_code": "D02",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D20-0106",
+   "name": "Chhagalnaiya",
+   "name_bn": "ছাগলনাইয়া",
+   "district_code": "D20",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D20-0111",
+   "name": "Daganbhuiyan",
+   "name_bn": "দাগনভূঞা",
+   "district_code": "D20",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D20-0107",
+   "name": "Feni Sadar",
+   "name_bn": "ফেনী সদর",
+   "district_code": "D20",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D20-0110",
+   "name": "Parshuram",
+   "name_bn": "পরশুরাম",
+   "district_code": "D20",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D20-0109",
+   "name": "Phulgazi",
+   "name_bn": "ফুলগাজী",
+   "district_code": "D20",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D20-0108",
+   "name": "Sonagazi",
+   "name_bn": "সোনাগাজী",
+   "district_code": "D20",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D50-0431",
+   "name": "Gaibandha Sadar",
+   "name_bn": "গাইবান্ধা সদর",
+   "district_code": "D50",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D50-0434",
+   "name": "Gobindaganj",
+   "name_bn": "গোবিন্দগঞ্জ",
+   "district_code": "D50",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D50-0436",
+   "name": "Phulchhari",
+   "name_bn": "ফুলছড়ি",
+   "district_code": "D50",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D50-0432",
+   "name": "Polashbari",
+   "name_bn": "পলাশবাড়ী",
+   "district_code": "D50",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D50-0430",
+   "name": "Sadullapur",
+   "name_bn": "সাদুল্লাপুর",
+   "district_code": "D50",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D50-0433",
+   "name": "Saghata",
+   "name_bn": "সাঘাটা",
+   "district_code": "D50",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D50-0435",
+   "name": "Sundarganj",
+   "name_bn": "সুন্দরগঞ্জ",
+   "district_code": "D50",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D03-0625",
+   "name": "Bason",
+   "name_bn": "বাসন",
+   "district_code": "D03",
+   "kind": "METROPOLITAN"
+  },
+  {
+   "code": "D03-0626",
+   "name": "Gacha",
+   "name_bn": "গাছা",
+   "district_code": "D03",
+   "kind": "METROPOLITAN"
+  },
+  {
+   "code": "D03-0006",
+   "name": "Gazipur Sadar",
+   "name_bn": "গাজীপুর সদর",
+   "district_code": "D03",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D03-0622",
+   "name": "Joydebpur",
+   "name_bn": "জয়দেবপুর",
+   "district_code": "D03",
+   "kind": "METROPOLITAN"
+  },
+  {
+   "code": "D03-0007",
+   "name": "Kaliakair",
+   "name_bn": "কালিয়াকৈর",
+   "district_code": "D03",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D03-0008",
+   "name": "Kaliganj",
+   "name_bn": "কালীগঞ্জ",
+   "district_code": "D03",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D03-0009",
+   "name": "Kapasia",
+   "name_bn": "কাপাসিয়া",
+   "district_code": "D03",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D03-0627",
+   "name": "Kashimpur",
+   "name_bn": "কাশিমপুর",
+   "district_code": "D03",
+   "kind": "METROPOLITAN"
+  },
+  {
+   "code": "D03-0628",
+   "name": "Konabari",
+   "name_bn": "কোনাবাড়ি",
+   "district_code": "D03",
+   "kind": "METROPOLITAN"
+  },
+  {
+   "code": "D03-0629",
+   "name": "Pubail",
+   "name_bn": "পূবাইল",
+   "district_code": "D03",
+   "kind": "METROPOLITAN"
+  },
+  {
+   "code": "D03-0010",
+   "name": "Sreepur",
+   "name_bn": "শ্রীপুর",
+   "district_code": "D03",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D03-0623",
+   "name": "Tongi East",
+   "name_bn": "টঙ্গী পূর্ব",
+   "district_code": "D03",
+   "kind": "METROPOLITAN"
+  },
+  {
+   "code": "D03-0624",
+   "name": "Tongi West",
+   "name_bn": "টঙ্গী পশ্চিম",
+   "district_code": "D03",
+   "kind": "METROPOLITAN"
+  },
+  {
+   "code": "D04-0020",
+   "name": "Gopalganj Sadar",
+   "name_bn": "গোপালগঞ্জ সদর",
+   "district_code": "D04",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D04-0021",
+   "name": "Kashiani",
+   "name_bn": "কাশিয়ানী",
+   "district_code": "D04",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D04-0024",
+   "name": "Kotalipara",
+   "name_bn": "কোটালীপাড়া",
+   "district_code": "D04",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D04-0022",
+   "name": "Muksudpur",
+   "name_bn": "মুকসুদপুর",
+   "district_code": "D04",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D04-0023",
+   "name": "Tungipara",
+   "name_bn": "টুংগীপাড়া",
+   "district_code": "D04",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D57-0382",
+   "name": "Azmiriganj",
+   "name_bn": "আজমিরীগঞ্জ",
+   "district_code": "D57",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D57-0381",
+   "name": "Bahubal",
+   "name_bn": "বাহুবল",
+   "district_code": "D57",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D57-0383",
+   "name": "Baniachang",
+   "name_bn": "বানিয়াচং",
+   "district_code": "D57",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D57-0385",
+   "name": "Chunarughat",
+   "name_bn": "চুনারুঘাট",
+   "district_code": "D57",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D57-0386",
+   "name": "Habiganj Sadar",
+   "name_bn": "হবিগঞ্জ সদর",
+   "district_code": "D57",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D57-0384",
+   "name": "Lakhai",
+   "name_bn": "লাখাই",
+   "district_code": "D57",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D57-0387",
+   "name": "Madhabpur",
+   "name_bn": "মাধবপুর",
+   "district_code": "D57",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D57-0380",
+   "name": "Nabiganj",
+   "name_bn": "নবীগঞ্জ",
+   "district_code": "D57",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D57-0388",
+   "name": "Shaistaganj",
+   "name_bn": "শায়েস্তাগঞ্জ",
+   "district_code": "D57",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D61-0483",
+   "name": "Bakshiganj",
+   "name_bn": "বকশীগঞ্জ",
+   "district_code": "D61",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D61-0480",
+   "name": "Dewanganj",
+   "name_bn": "দেওয়ানগঞ্জ",
+   "district_code": "D61",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D61-0479",
+   "name": "Islampur",
+   "name_bn": "ইসলামপুর",
+   "district_code": "D61",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D61-0477",
+   "name": "Jamalpur Sadar",
+   "name_bn": "জামালপুর সদর",
+   "district_code": "D61",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D61-0482",
+   "name": "Madariganj",
+   "name_bn": "মাদারগঞ্জ",
+   "district_code": "D61",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D61-0478",
+   "name": "Melandaha",
+   "name_bn": "মেলান্দহ",
+   "district_code": "D61",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D61-0481",
+   "name": "Sarisabari",
+   "name_bn": "সরিষাবাড়ী",
+   "district_code": "D61",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D33-0260",
+   "name": "Abhaynagar",
+   "name_bn": "অভয়নগর",
+   "district_code": "D33",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D33-0261",
+   "name": "Bagharpara",
+   "name_bn": "বাঘারপাড়া",
+   "district_code": "D33",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D33-0262",
+   "name": "Chowgacha",
+   "name_bn": "চৌগাছা",
+   "district_code": "D33",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D33-0265",
+   "name": "Jessore Sadar",
+   "name_bn": "যশোর সদর",
+   "district_code": "D33",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D33-0263",
+   "name": "Jhikargacha",
+   "name_bn": "ঝিকরগাছা",
+   "district_code": "D33",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D33-0264",
+   "name": "Keshabpur",
+   "name_bn": "কেশবপুর",
+   "district_code": "D33",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D33-0259",
+   "name": "Monirampur",
+   "name_bn": "মণিরামপুর",
+   "district_code": "D33",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D33-0266",
+   "name": "Sharsha",
+   "name_bn": "শার্শা",
+   "district_code": "D33",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D28-0318",
+   "name": "Jhalokathi Sadar",
+   "name_bn": "ঝালকাঠি সদর",
+   "district_code": "D28",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D28-0319",
+   "name": "Kathalia",
+   "name_bn": "কাঠালিয়া",
+   "district_code": "D28",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D28-0320",
+   "name": "Nalchity",
+   "name_bn": "নলছিটি",
+   "district_code": "D28",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D28-0321",
+   "name": "Rajapur",
+   "name_bn": "রাজাপুর",
+   "district_code": "D28",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D34-0314",
+   "name": "Harinakundu",
+   "name_bn": "হরিণাকুন্ডু",
+   "district_code": "D34",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D34-0312",
+   "name": "Jhenaidah Sadar",
+   "name_bn": "ঝিনাইদহ সদর",
+   "district_code": "D34",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D34-0315",
+   "name": "Kaliganj",
+   "name_bn": "কালীগঞ্জ",
+   "district_code": "D34",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D34-0316",
+   "name": "Kotchandpur",
+   "name_bn": "কোটচাঁদপুর",
+   "district_code": "D34",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D34-0317",
+   "name": "Moheshpur",
+   "name_bn": "মহেশপুর",
+   "district_code": "D34",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D34-0313",
+   "name": "Shailkupa",
+   "name_bn": "শৈলকুপা",
+   "district_code": "D34",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D42-0238",
+   "name": "Akkelpur",
+   "name_bn": "আক্কেলপুর",
+   "district_code": "D42",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D42-0242",
+   "name": "Joypurhat Sadar",
+   "name_bn": "জয়পুরহাট সদর",
+   "district_code": "D42",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D42-0239",
+   "name": "Kalai",
+   "name_bn": "কালাই",
+   "district_code": "D42",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D42-0240",
+   "name": "Khetlal",
+   "name_bn": "ক্ষেতলাল",
+   "district_code": "D42",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D42-0241",
+   "name": "Panchbibi",
+   "name_bn": "পাঁচবিবি",
+   "district_code": "D42",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D21-0177",
+   "name": "Dighinala",
+   "name_bn": "দিঘীনালা",
+   "district_code": "D21",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D21-0184",
+   "name": "Guimara",
+   "name_bn": "গুইমারা",
+   "district_code": "D21",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D21-0176",
+   "name": "Khagrachhari Sadar",
+   "name_bn": "খাগড়াছড়ি সদর",
+   "district_code": "D21",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D21-0179",
+   "name": "Lakshichhari",
+   "name_bn": "লক্ষীছড়ি",
+   "district_code": "D21",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D21-0180",
+   "name": "Mahalchhari",
+   "name_bn": "মহালছড়ি",
+   "district_code": "D21",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D21-0181",
+   "name": "Manikchhari",
+   "name_bn": "মানিকছড়ি",
+   "district_code": "D21",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D21-0183",
+   "name": "Matiranga",
+   "name_bn": "মাটিরাঙ্গা",
+   "district_code": "D21",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D21-0178",
+   "name": "Panchhari",
+   "name_bn": "পানছড়ি",
+   "district_code": "D21",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D21-0182",
+   "name": "Ramgarh",
+   "name_bn": "রামগড়",
+   "district_code": "D21",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D35-0603",
+   "name": "Aranghata",
+   "name_bn": "আড়ংঘাটা",
+   "district_code": "D35",
+   "kind": "METROPOLITAN"
+  },
+  {
+   "code": "D35-0300",
+   "name": "Batiaghata",
+   "name_bn": "বটিয়াঘাটা",
+   "district_code": "D35",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D35-0301",
+   "name": "Dacope",
+   "name_bn": "দাকোপ",
+   "district_code": "D35",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D35-0599",
+   "name": "Daulatpur",
+   "name_bn": "দৌলতপুর",
+   "district_code": "D35",
+   "kind": "METROPOLITAN"
+  },
+  {
+   "code": "D35-0296",
+   "name": "Dighalia",
+   "name_bn": "দিঘলিয়া",
+   "district_code": "D35",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D35-0299",
+   "name": "Dumuria",
+   "name_bn": "ডুমুরিয়া",
+   "district_code": "D35",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D35-0602",
+   "name": "Horintana",
+   "name_bn": "হরিণটানা",
+   "district_code": "D35",
+   "kind": "METROPOLITAN"
+  },
+  {
+   "code": "D35-0598",
+   "name": "Khalishpur",
+   "name_bn": "খালিশপুর",
+   "district_code": "D35",
+   "kind": "METROPOLITAN"
+  },
+  {
+   "code": "D35-0600",
+   "name": "Khan Jahan Ali",
+   "name_bn": "খানজাহান আলী",
+   "district_code": "D35",
+   "kind": "METROPOLITAN"
+  },
+  {
+   "code": "D35-0596",
+   "name": "Kotwali",
+   "name_bn": "কোতোয়ালি",
+   "district_code": "D35",
+   "kind": "METROPOLITAN"
+  },
+  {
+   "code": "D35-0302",
+   "name": "Koyra",
+   "name_bn": "কোয়রা",
+   "district_code": "D35",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D35-0601",
+   "name": "Labanchara",
+   "name_bn": "লবণচরা",
+   "district_code": "D35",
+   "kind": "METROPOLITAN"
+  },
+  {
+   "code": "D35-0294",
+   "name": "Paikgachha",
+   "name_bn": "পাইকগাছা",
+   "district_code": "D35",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D35-0295",
+   "name": "Phultala",
+   "name_bn": "ফুলতলা",
+   "district_code": "D35",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D35-0297",
+   "name": "Rupsa",
+   "name_bn": "রূপসা",
+   "district_code": "D35",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D35-0597",
+   "name": "Sonadanga",
+   "name_bn": "সোনাডাঙ্গা",
+   "district_code": "D35",
+   "kind": "METROPOLITAN"
+  },
+  {
+   "code": "D35-0298",
+   "name": "Terokhada",
+   "name_bn": "তেরখাদা",
+   "district_code": "D35",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D05-0086",
+   "name": "Astagram",
+   "name_bn": "অষ্টগ্রাম",
+   "district_code": "D05",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D05-0085",
+   "name": "Bajitpur",
+   "name_bn": "বাজিতপুর",
+   "district_code": "D05",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D05-0080",
+   "name": "Hossainpur",
+   "name_bn": "হোসেনপুর",
+   "district_code": "D05",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D05-0076",
+   "name": "Itna",
+   "name_bn": "ইটনা",
+   "district_code": "D05",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D05-0084",
+   "name": "Karimganj",
+   "name_bn": "করিমগঞ্জ",
+   "district_code": "D05",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D05-0077",
+   "name": "Katiadi",
+   "name_bn": "কটিয়াদী",
+   "district_code": "D05",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D05-0083",
+   "name": "Kishoreganj Sadar",
+   "name_bn": "কিশোরগঞ্জ সদর",
+   "district_code": "D05",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D05-0082",
+   "name": "Kuliarchar",
+   "name_bn": "কুলিয়ারচর",
+   "district_code": "D05",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D05-0087",
+   "name": "Mithamain",
+   "name_bn": "মিঠামইন",
+   "district_code": "D05",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D05-0088",
+   "name": "Nikli",
+   "name_bn": "নিকলী",
+   "district_code": "D05",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D05-0081",
+   "name": "Pakundia",
+   "name_bn": "পাকুন্দিয়া",
+   "district_code": "D05",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D05-0079",
+   "name": "Tarail",
+   "name_bn": "তাড়াইল",
+   "district_code": "D05",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D05-0078",
+   "name": "Vairab",
+   "name_bn": "ভৈরব",
+   "district_code": "D05",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D51-0452",
+   "name": "Bhurungamari",
+   "name_bn": "ভুরুঙ্গামারী",
+   "district_code": "D51",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D51-0458",
+   "name": "Char Rajibpur",
+   "name_bn": "চর রাজিবপুর",
+   "district_code": "D51",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D51-0456",
+   "name": "Chilmari",
+   "name_bn": "চিলমারী",
+   "district_code": "D51",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D51-0450",
+   "name": "Kurigram Sadar",
+   "name_bn": "কুড়িগ্রাম সদর",
+   "district_code": "D51",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D51-0451",
+   "name": "Nageswari",
+   "name_bn": "নাগেশ্বরী",
+   "district_code": "D51",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D51-0453",
+   "name": "Phulbari",
+   "name_bn": "ফুলবাড়ী",
+   "district_code": "D51",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D51-0454",
+   "name": "Rajarhat",
+   "name_bn": "রাজারহাট",
+   "district_code": "D51",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D51-0457",
+   "name": "Roumari",
+   "name_bn": "রৌমারী",
+   "district_code": "D51",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D51-0455",
+   "name": "Ulipur",
+   "name_bn": "উলিপুর",
+   "district_code": "D51",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D36-0289",
+   "name": "Bheramara",
+   "name_bn": "ভেড়ামারা",
+   "district_code": "D36",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D36-0288",
+   "name": "Daulatpur",
+   "name_bn": "দৌলতপুর",
+   "district_code": "D36",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D36-0286",
+   "name": "Khoksa",
+   "name_bn": "খোকসা",
+   "district_code": "D36",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D36-0285",
+   "name": "Kumarkhali",
+   "name_bn": "কুমারখালী",
+   "district_code": "D36",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D36-0284",
+   "name": "Kushtia Sadar",
+   "name_bn": "কুষ্টিয়া সদর",
+   "district_code": "D36",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D36-0287",
+   "name": "Mirpur",
+   "name_bn": "মিরপুর",
+   "district_code": "D36",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D22-0149",
+   "name": "Kamalnagar",
+   "name_bn": "কমলনগর",
+   "district_code": "D22",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D22-0148",
+   "name": "Lakshmipur Sadar",
+   "name_bn": "লক্ষ্মীপুর সদর",
+   "district_code": "D22",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D22-0150",
+   "name": "Raipur",
+   "name_bn": "রায়পুর",
+   "district_code": "D22",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D22-0152",
+   "name": "Ramganj",
+   "name_bn": "রামগঞ্জ",
+   "district_code": "D22",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D22-0151",
+   "name": "Ramgati",
+   "name_bn": "রামগতি",
+   "district_code": "D22",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D52-0423",
+   "name": "Aditmari",
+   "name_bn": "আদিতমারী",
+   "district_code": "D52",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D52-0421",
+   "name": "Hatibandha",
+   "name_bn": "হাতীবান্ধা",
+   "district_code": "D52",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D52-0420",
+   "name": "Kaliganj",
+   "name_bn": "কালীগঞ্জ",
+   "district_code": "D52",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D52-0419",
+   "name": "Lalmonirhat Sadar",
+   "name_bn": "লালমনিরহাট সদর",
+   "district_code": "D52",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D52-0422",
+   "name": "Patgram",
+   "name_bn": "পাটগ্রাম",
+   "district_code": "D52",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D06-0029",
+   "name": "Dasar",
+   "name_bn": "ডাসার",
+   "district_code": "D06",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D06-0027",
+   "name": "Kalkini",
+   "name_bn": "কালকিনি",
+   "district_code": "D06",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D06-0025",
+   "name": "Madaripur Sadar",
+   "name_bn": "মাদারীপুর সদর",
+   "district_code": "D06",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D06-0028",
+   "name": "Rajoir",
+   "name_bn": "রাজৈর",
+   "district_code": "D06",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D06-0026",
+   "name": "Shibchar",
+   "name_bn": "শিবচর",
+   "district_code": "D06",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D37-0292",
+   "name": "Magura Sadar",
+   "name_bn": "মাগুরা সদর",
+   "district_code": "D37",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D37-0293",
+   "name": "Mohammadpur",
+   "name_bn": "মহম্মদপুর",
+   "district_code": "D37",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D37-0290",
+   "name": "Shalikha",
+   "name_bn": "শালিখা",
+   "district_code": "D37",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D37-0291",
+   "name": "Sreepur",
+   "name_bn": "শ্রীপুর",
+   "district_code": "D37",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D07-0035",
+   "name": "Daulatpur",
+   "name_bn": "দৌলতপুর",
+   "district_code": "D07",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D07-0033",
+   "name": "Ghior",
+   "name_bn": "ঘিওর",
+   "district_code": "D07",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D07-0030",
+   "name": "Harirampur",
+   "name_bn": "হরিরামপুর",
+   "district_code": "D07",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D07-0032",
+   "name": "Manikganj Sadar",
+   "name_bn": "মানিকগঞ্জ সদর",
+   "district_code": "D07",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D07-0031",
+   "name": "Saturia",
+   "name_bn": "সাটুরিয়া",
+   "district_code": "D07",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D07-0034",
+   "name": "Shivalaya",
+   "name_bn": "শিবালয়",
+   "district_code": "D07",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D07-0036",
+   "name": "Singair",
+   "name_bn": "সিংগাইর",
+   "district_code": "D07",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D38-0276",
+   "name": "Gangni",
+   "name_bn": "গাংনী",
+   "district_code": "D38",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D38-0275",
+   "name": "Meherpur Sadar",
+   "name_bn": "মেহেরপুর সদর",
+   "district_code": "D38",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D38-0274",
+   "name": "Mujibnagar",
+   "name_bn": "মুজিবনগর",
+   "district_code": "D38",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D58-0373",
+   "name": "Bara Lekha",
+   "name_bn": "বড়লেখা",
+   "district_code": "D58",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D58-0379",
+   "name": "Juri",
+   "name_bn": "জুড়ী",
+   "district_code": "D58",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D58-0374",
+   "name": "Kamalganj",
+   "name_bn": "কমলগঞ্জ",
+   "district_code": "D58",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D58-0375",
+   "name": "Kulaura",
+   "name_bn": "কুলাউড়া",
+   "district_code": "D58",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D58-0376",
+   "name": "Moulvibazar Sadar",
+   "name_bn": "মৌলভীবাজার সদর",
+   "district_code": "D58",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D58-0377",
+   "name": "Rajnagar",
+   "name_bn": "রাজনগর",
+   "district_code": "D58",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D58-0378",
+   "name": "Sreemangal",
+   "name_bn": "শ্রীমঙ্গল",
+   "district_code": "D58",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D08-0041",
+   "name": "Gazaria",
+   "name_bn": "গজারিয়া",
+   "district_code": "D08",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D08-0040",
+   "name": "Lohajang",
+   "name_bn": "লৌহজং",
+   "district_code": "D08",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D08-0037",
+   "name": "Munshiganj Sadar",
+   "name_bn": "মুন্সীগঞ্জ সদর",
+   "district_code": "D08",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D08-0039",
+   "name": "Sirajdikhan",
+   "name_bn": "সিরাজদিখান",
+   "district_code": "D08",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D08-0038",
+   "name": "Sreenagar",
+   "name_bn": "শ্রীনগর",
+   "district_code": "D08",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D08-0042",
+   "name": "Tongibari",
+   "name_bn": "টংগীবাড়ি",
+   "district_code": "D08",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D62-0466",
+   "name": "Bhaluka",
+   "name_bn": "ভালুকা",
+   "district_code": "D62",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D62-0469",
+   "name": "Dhoubaura",
+   "name_bn": "ধোবাউড়া",
+   "district_code": "D62",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D62-0464",
+   "name": "Fulbaria",
+   "name_bn": "ফুলবাড়ীয়া",
+   "district_code": "D62",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D62-0473",
+   "name": "Gafargaon",
+   "name_bn": "গফরগাঁও",
+   "district_code": "D62",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D62-0472",
+   "name": "Gouripur",
+   "name_bn": "গৌরীপুর",
+   "district_code": "D62",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D62-0471",
+   "name": "Haluaghat",
+   "name_bn": "হালুয়াঘাট",
+   "district_code": "D62",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D62-0474",
+   "name": "Ishwarganj",
+   "name_bn": "ঈশ্বরগঞ্জ",
+   "district_code": "D62",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D62-0638",
+   "name": "Kotwali",
+   "name_bn": "কোতোয়ালি",
+   "district_code": "D62",
+   "kind": "METROPOLITAN"
+  },
+  {
+   "code": "D62-0467",
+   "name": "Muktagachha",
+   "name_bn": "মুক্তাগাছা",
+   "district_code": "D62",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D62-0468",
+   "name": "Mymensingh Sadar",
+   "name_bn": "ময়মনসিংহ সদর",
+   "district_code": "D62",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D62-0475",
+   "name": "Nandail",
+   "name_bn": "নান্দাইল",
+   "district_code": "D62",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D62-0470",
+   "name": "Phulpur",
+   "name_bn": "ফুলপুর",
+   "district_code": "D62",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D62-0639",
+   "name": "Sadar",
+   "name_bn": "সদর",
+   "district_code": "D62",
+   "kind": "METROPOLITAN"
+  },
+  {
+   "code": "D62-0476",
+   "name": "Tarakanda",
+   "name_bn": "তারাকান্দা",
+   "district_code": "D62",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D62-0465",
+   "name": "Trishal",
+   "name_bn": "ত্রিশাল",
+   "district_code": "D62",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D43-0254",
+   "name": "Atrai",
+   "name_bn": "আত্রাই",
+   "district_code": "D43",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D43-0249",
+   "name": "Badalgachi",
+   "name_bn": "বদলগাছী",
+   "district_code": "D43",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D43-0251",
+   "name": "Dhamoirhat",
+   "name_bn": "ধামইরহাট",
+   "district_code": "D43",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D43-0253",
+   "name": "Manda",
+   "name_bn": "মান্দা",
+   "district_code": "D43",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D43-0248",
+   "name": "Mohadevpur",
+   "name_bn": "মহাদেবপুর",
+   "district_code": "D43",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D43-0256",
+   "name": "Naogaon Sadar",
+   "name_bn": "নওগাঁ সদর",
+   "district_code": "D43",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D43-0252",
+   "name": "Niamatpur",
+   "name_bn": "নিয়ামতপুর",
+   "district_code": "D43",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D43-0250",
+   "name": "Patnitala",
+   "name_bn": "পত্নিতলা",
+   "district_code": "D43",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D43-0257",
+   "name": "Porsha",
+   "name_bn": "পোরশা",
+   "district_code": "D43",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D43-0255",
+   "name": "Raninagar",
+   "name_bn": "রাণীনগর",
+   "district_code": "D43",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D43-0258",
+   "name": "Sapahar",
+   "name_bn": "সাপাহার",
+   "district_code": "D43",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D39-0279",
+   "name": "Kalia",
+   "name_bn": "কালিয়া",
+   "district_code": "D39",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D39-0278",
+   "name": "Lohagara",
+   "name_bn": "লোহাগড়া",
+   "district_code": "D39",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D39-0277",
+   "name": "Narail Sadar",
+   "name_bn": "নড়াইল সদর",
+   "district_code": "D39",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D09-0043",
+   "name": "Araihazar",
+   "name_bn": "আড়াইহাজার",
+   "district_code": "D09",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D09-0495",
+   "name": "Bandar",
+   "name_bn": "বন্দর",
+   "district_code": "D09",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D09-0637",
+   "name": "Fatullah",
+   "name_bn": "ফতুল্লাহ",
+   "district_code": "D09",
+   "kind": "METROPOLITAN"
+  },
+  {
+   "code": "D09-0044",
+   "name": "Narayanganj Sadar",
+   "name_bn": "নারায়ণগঞ্জ সদর",
+   "district_code": "D09",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D09-0045",
+   "name": "Rupganj",
+   "name_bn": "রূপগঞ্জ",
+   "district_code": "D09",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D09-0046",
+   "name": "Sonargaon",
+   "name_bn": "সোনারগাঁও",
+   "district_code": "D09",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D10-0047",
+   "name": "Belabo",
+   "name_bn": "বেলাবো",
+   "district_code": "D10",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D10-0048",
+   "name": "Monohardi",
+   "name_bn": "মনোহরদী",
+   "district_code": "D10",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D10-0049",
+   "name": "Narsingdi Sadar",
+   "name_bn": "নরসিংদী সদর",
+   "district_code": "D10",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D10-0050",
+   "name": "Palash",
+   "name_bn": "পলাশ",
+   "district_code": "D10",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D10-0051",
+   "name": "Raipura",
+   "name_bn": "রায়পুরা",
+   "district_code": "D10",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D10-0052",
+   "name": "Shibpur",
+   "name_bn": "শিবপুর",
+   "district_code": "D10",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D44-0234",
+   "name": "Bagatipara",
+   "name_bn": "বাগাতিপাড়া",
+   "district_code": "D44",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D44-0233",
+   "name": "Baraigram",
+   "name_bn": "বড়াইগ্রাম",
+   "district_code": "D44",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D44-0236",
+   "name": "Gurudaspur",
+   "name_bn": "গুরুদাসপুর",
+   "district_code": "D44",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D44-0235",
+   "name": "Lalpur",
+   "name_bn": "লালপুর",
+   "district_code": "D44",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D44-0237",
+   "name": "Naldanga",
+   "name_bn": "নলডাঙ্গা",
+   "district_code": "D44",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D44-0231",
+   "name": "Natore Sadar",
+   "name_bn": "নাটোর সদর",
+   "district_code": "D44",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D44-0232",
+   "name": "Singra",
+   "name_bn": "সিংড়া",
+   "district_code": "D44",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D63-0487",
+   "name": "Atpara",
+   "name_bn": "আটপাড়া",
+   "district_code": "D63",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D63-0484",
+   "name": "Barhatta",
+   "name_bn": "বারহাট্টা",
+   "district_code": "D63",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D63-0485",
+   "name": "Durgapur",
+   "name_bn": "দুর্গাপুর",
+   "district_code": "D63",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D63-0486",
+   "name": "Kendua",
+   "name_bn": "কেন্দুয়া",
+   "district_code": "D63",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D63-0489",
+   "name": "Khaliajuri",
+   "name_bn": "খালিয়াজুরী",
+   "district_code": "D63",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D63-0490",
+   "name": "Khalmakanda",
+   "name_bn": "কলমাকান্দা",
+   "district_code": "D63",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D63-0488",
+   "name": "Madan",
+   "name_bn": "মদন",
+   "district_code": "D63",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D63-0491",
+   "name": "Mohanganj",
+   "name_bn": "মোহনগঞ্জ",
+   "district_code": "D63",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D63-0493",
+   "name": "Netrokona Sadar",
+   "name_bn": "নেত্রকোণা সদর",
+   "district_code": "D63",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D63-0492",
+   "name": "Purbadhala",
+   "name_bn": "পূর্বধলা",
+   "district_code": "D63",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D53-0426",
+   "name": "Dimla",
+   "name_bn": "ডিমলা",
+   "district_code": "D53",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D53-0425",
+   "name": "Domar",
+   "name_bn": "ডোমার",
+   "district_code": "D53",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D53-0427",
+   "name": "Jaldhaka",
+   "name_bn": "জলঢাকা",
+   "district_code": "D53",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D53-0428",
+   "name": "Kishoreganj",
+   "name_bn": "কিশোরগঞ্জ",
+   "district_code": "D53",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D53-0429",
+   "name": "Nilphamari Sadar",
+   "name_bn": "নীলফামারী সদর",
+   "district_code": "D53",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D53-0424",
+   "name": "Saidpur",
+   "name_bn": "সৈয়দপুর",
+   "district_code": "D53",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D23-0133",
+   "name": "Begumganj",
+   "name_bn": "বেগমগঞ্জ",
+   "district_code": "D23",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D23-0138",
+   "name": "Chatkhil",
+   "name_bn": "চাটখিল",
+   "district_code": "D23",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D23-0132",
+   "name": "Companiganj",
+   "name_bn": "কোম্পানীগঞ্জ",
+   "district_code": "D23",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D23-0134",
+   "name": "Hatia",
+   "name_bn": "হাতিয়া",
+   "district_code": "D23",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D23-0136",
+   "name": "Kabirhat",
+   "name_bn": "কবিরহাট",
+   "district_code": "D23",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D23-0131",
+   "name": "Noakhali Sadar",
+   "name_bn": "নোয়াখালী",
+   "district_code": "D23",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D23-0137",
+   "name": "Senbagh",
+   "name_bn": "সেনবাগ",
+   "district_code": "D23",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D23-0139",
+   "name": "Sonaimuri",
+   "name_bn": "সোনাইমুড়ী",
+   "district_code": "D23",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D23-0135",
+   "name": "Subarnachar",
+   "name_bn": "সুবর্ণচর",
+   "district_code": "D23",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D46-0206",
+   "name": "Atgharia",
+   "name_bn": "আটঘরিয়া",
+   "district_code": "D46",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D46-0205",
+   "name": "Bera",
+   "name_bn": "বেড়া",
+   "district_code": "D46",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D46-0203",
+   "name": "Bhangura",
+   "name_bn": "ভাঙ্গুড়া",
+   "district_code": "D46",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D46-0207",
+   "name": "Chatmohor",
+   "name_bn": "চাটমোহর",
+   "district_code": "D46",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D46-0209",
+   "name": "Faridpur",
+   "name_bn": "ফরিদপুর",
+   "district_code": "D46",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D46-0202",
+   "name": "Ishwardi",
+   "name_bn": "ঈশ্বরদী",
+   "district_code": "D46",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D46-0204",
+   "name": "Pabna Sadar",
+   "name_bn": "পাবনা সদর",
+   "district_code": "D46",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D46-0208",
+   "name": "Santhia",
+   "name_bn": "সাঁথিয়া",
+   "district_code": "D46",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D46-0201",
+   "name": "Sujanagar",
+   "name_bn": "সুজানগর",
+   "district_code": "D46",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D54-0404",
+   "name": "Atwari",
+   "name_bn": "আটোয়ারী",
+   "district_code": "D54",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D54-0403",
+   "name": "Boda",
+   "name_bn": "বোদা",
+   "district_code": "D54",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D54-0402",
+   "name": "Debiganj",
+   "name_bn": "দেবীগঞ্জ",
+   "district_code": "D54",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D54-0401",
+   "name": "Panchagarh Sadar",
+   "name_bn": "পঞ্চগড়",
+   "district_code": "D54",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D54-0405",
+   "name": "Tetulia",
+   "name_bn": "তেতুলিয়া",
+   "district_code": "D54",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D29-0322",
+   "name": "Bauphal",
+   "name_bn": "বাউফল",
+   "district_code": "D29",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D29-0325",
+   "name": "Dashmina",
+   "name_bn": "দশমিনা",
+   "district_code": "D29",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D29-0324",
+   "name": "Dumki",
+   "name_bn": "দুমকি",
+   "district_code": "D29",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D29-0328",
+   "name": "Galachipa",
+   "name_bn": "গলাচিপা",
+   "district_code": "D29",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D29-0326",
+   "name": "Kalapara",
+   "name_bn": "কলাপাড়া",
+   "district_code": "D29",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D29-0327",
+   "name": "Mirzaganj",
+   "name_bn": "মির্জাগঞ্জ",
+   "district_code": "D29",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D29-0323",
+   "name": "Patuakhali Sadar",
+   "name_bn": "পটুয়াখালী সদর",
+   "district_code": "D29",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D29-0329",
+   "name": "Rangabali",
+   "name_bn": "রাঙ্গাবালী",
+   "district_code": "D29",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D30-0333",
+   "name": "Bhandaria",
+   "name_bn": "ভান্ডারিয়া",
+   "district_code": "D30",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D30-0336",
+   "name": "Indurkani",
+   "name_bn": "ইন্দুরকানী",
+   "district_code": "D30",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D30-0332",
+   "name": "Kaukhali",
+   "name_bn": "কাউখালী",
+   "district_code": "D30",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D30-0334",
+   "name": "Mathbaria",
+   "name_bn": "মঠবাড়ীয়া",
+   "district_code": "D30",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D30-0331",
+   "name": "Nazirpur",
+   "name_bn": "নাজিরপুর",
+   "district_code": "D30",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D30-0335",
+   "name": "Nesarabad",
+   "name_bn": "নেছারাবাদ",
+   "district_code": "D30",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D30-0330",
+   "name": "Pirojpur Sadar",
+   "name_bn": "পিরোজপুর সদর",
+   "district_code": "D30",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D11-0056",
+   "name": "Baliakandi",
+   "name_bn": "বালিয়াকান্দি",
+   "district_code": "D11",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D11-0054",
+   "name": "Goalanda",
+   "name_bn": "গোয়ালন্দ",
+   "district_code": "D11",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D11-0057",
+   "name": "Kalukhali",
+   "name_bn": "কালুখালী",
+   "district_code": "D11",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D11-0055",
+   "name": "Pangsha",
+   "name_bn": "পাংশা",
+   "district_code": "D11",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D11-0053",
+   "name": "Rajbari Sadar",
+   "name_bn": "রাজবাড়ী সদর",
+   "district_code": "D11",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D47-0227",
+   "name": "Bagha",
+   "name_bn": "বাঘা",
+   "district_code": "D47",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D47-0230",
+   "name": "Bagmara",
+   "name_bn": "বাগমারা",
+   "district_code": "D47",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D47-0604",
+   "name": "Boalia Model",
+   "name_bn": "বোয়ালিয়া মডেল",
+   "district_code": "D47",
+   "kind": "METROPOLITAN"
+  },
+  {
+   "code": "D47-0225",
+   "name": "Charghat",
+   "name_bn": "চারঘাট",
+   "district_code": "D47",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D47-0223",
+   "name": "Durgapur",
+   "name_bn": "দুর্গাপুর",
+   "district_code": "D47",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D47-0228",
+   "name": "Godagari",
+   "name_bn": "গোদাগাড়ী",
+   "district_code": "D47",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D47-0224",
+   "name": "Mohonpur",
+   "name_bn": "মোহনপুর",
+   "district_code": "D47",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D47-0606",
+   "name": "Motihar",
+   "name_bn": "মতিহার",
+   "district_code": "D47",
+   "kind": "METROPOLITAN"
+  },
+  {
+   "code": "D47-0222",
+   "name": "Paba",
+   "name_bn": "পবা",
+   "district_code": "D47",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D47-0226",
+   "name": "Puthia",
+   "name_bn": "পুঠিয়া",
+   "district_code": "D47",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D47-0605",
+   "name": "Rajpara",
+   "name_bn": "রাজপাড়া",
+   "district_code": "D47",
+   "kind": "METROPOLITAN"
+  },
+  {
+   "code": "D47-0607",
+   "name": "Shah Makhdum",
+   "name_bn": "শাহ মখদুম",
+   "district_code": "D47",
+   "kind": "METROPOLITAN"
+  },
+  {
+   "code": "D47-0229",
+   "name": "Tanore",
+   "name_bn": "তানোর",
+   "district_code": "D47",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D24-0124",
+   "name": "Baghaichhari",
+   "name_bn": "বাঘাইছড়ি",
+   "district_code": "D24",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D24-0125",
+   "name": "Barkal",
+   "name_bn": "বরকল",
+   "district_code": "D24",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D24-0128",
+   "name": "Bilaichhari",
+   "name_bn": "বিলাইছড়ি",
+   "district_code": "D24",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D24-0129",
+   "name": "Juraichhari",
+   "name_bn": "জুরাছড়ি",
+   "district_code": "D24",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D24-0122",
+   "name": "Kaptai",
+   "name_bn": "কাপ্তাই",
+   "district_code": "D24",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D24-0123",
+   "name": "Kaukhali",
+   "name_bn": "কাউখালী",
+   "district_code": "D24",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D24-0126",
+   "name": "Langadu",
+   "name_bn": "লংগদু",
+   "district_code": "D24",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D24-0130",
+   "name": "Naniarchar",
+   "name_bn": "নানিয়ারচর",
+   "district_code": "D24",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D24-0127",
+   "name": "Rajasthali",
+   "name_bn": "রাজস্থলী",
+   "district_code": "D24",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D24-0121",
+   "name": "Rangamati Sadar",
+   "name_bn": "রাঙ্গামাটি সদর",
+   "district_code": "D24",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D55-0445",
+   "name": "Badarganj",
+   "name_bn": "বদরগঞ্জ",
+   "district_code": "D55",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D55-0443",
+   "name": "Gangachara",
+   "name_bn": "গংগাচড়া",
+   "district_code": "D55",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D55-0632",
+   "name": "Haragach",
+   "name_bn": "হারাগাছ",
+   "district_code": "D55",
+   "kind": "METROPOLITAN"
+  },
+  {
+   "code": "D55-0448",
+   "name": "Kaunia",
+   "name_bn": "কাউনিয়া",
+   "district_code": "D55",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D55-0630",
+   "name": "Kotwali",
+   "name_bn": "কোতোয়ালি",
+   "district_code": "D55",
+   "kind": "METROPOLITAN"
+  },
+  {
+   "code": "D55-0633",
+   "name": "Mahiganj",
+   "name_bn": "মাহিগঞ্জ",
+   "district_code": "D55",
+   "kind": "METROPOLITAN"
+  },
+  {
+   "code": "D55-0446",
+   "name": "Mithapukur",
+   "name_bn": "মিঠাপুকুর",
+   "district_code": "D55",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D55-0634",
+   "name": "Parshuram",
+   "name_bn": "পরশুরাম",
+   "district_code": "D55",
+   "kind": "METROPOLITAN"
+  },
+  {
+   "code": "D55-0449",
+   "name": "Pirgacha",
+   "name_bn": "পীরগাছা",
+   "district_code": "D55",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D55-0447",
+   "name": "Pirganj",
+   "name_bn": "পীরগঞ্জ",
+   "district_code": "D55",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D55-0442",
+   "name": "Rangpur Sadar",
+   "name_bn": "রংপুর সদর",
+   "district_code": "D55",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D55-0631",
+   "name": "Tajhat",
+   "name_bn": "তাজহাট",
+   "district_code": "D55",
+   "kind": "METROPOLITAN"
+  },
+  {
+   "code": "D55-0444",
+   "name": "Taraganj",
+   "name_bn": "তারাগঞ্জ",
+   "district_code": "D55",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D55-0635",
+   "name": "Tukuria",
+   "name_bn": "তুকুরিয়া",
+   "district_code": "D55",
+   "kind": "METROPOLITAN"
+  },
+  {
+   "code": "D40-0267",
+   "name": "Assasuni",
+   "name_bn": "আশাশুনি",
+   "district_code": "D40",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D40-0268",
+   "name": "Debhata",
+   "name_bn": "দেবহাটা",
+   "district_code": "D40",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D40-0269",
+   "name": "Kalaroa",
+   "name_bn": "কলারোয়া",
+   "district_code": "D40",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D40-0273",
+   "name": "Kaliaganj",
+   "name_bn": "কালিগঞ্জ",
+   "district_code": "D40",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D40-0270",
+   "name": "Satkhira Sadar",
+   "name_bn": "সাতক্ষীরা সদর",
+   "district_code": "D40",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D40-0271",
+   "name": "Shyamnagar",
+   "name_bn": "শ্যামনগর",
+   "district_code": "D40",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D40-0272",
+   "name": "Tala",
+   "name_bn": "তালা",
+   "district_code": "D40",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D12-0062",
+   "name": "Bhedarganj",
+   "name_bn": "ভেদরগঞ্জ",
+   "district_code": "D12",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D12-0063",
+   "name": "Damudya",
+   "name_bn": "ডামুড্যা",
+   "district_code": "D12",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D12-0061",
+   "name": "Gosairhat",
+   "name_bn": "গোসাইরহাট",
+   "district_code": "D12",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D12-0059",
+   "name": "Naria",
+   "name_bn": "নড়িয়া",
+   "district_code": "D12",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D12-0058",
+   "name": "Shariatpur Sadar",
+   "name_bn": "শরিয়তপুর সদর",
+   "district_code": "D12",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D12-0060",
+   "name": "Zajira",
+   "name_bn": "জাজিরা",
+   "district_code": "D12",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D64-0463",
+   "name": "Jhenaigati",
+   "name_bn": "ঝিনাইগাতী",
+   "district_code": "D64",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D64-0462",
+   "name": "Nakla",
+   "name_bn": "নকলা",
+   "district_code": "D64",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D64-0460",
+   "name": "Nalitabari",
+   "name_bn": "নালিতাবাড়ী",
+   "district_code": "D64",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D64-0459",
+   "name": "Sherpur Sadar",
+   "name_bn": "শেরপুর সদর",
+   "district_code": "D64",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D64-0461",
+   "name": "Sreebardi",
+   "name_bn": "শ্রীবরদী",
+   "district_code": "D64",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D48-0192",
+   "name": "Belkuchi",
+   "name_bn": "বেলকুচি",
+   "district_code": "D48",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D48-0193",
+   "name": "Chauhali",
+   "name_bn": "চৌহালি",
+   "district_code": "D48",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D48-0194",
+   "name": "Kamarbandha",
+   "name_bn": "কামারখন্দ",
+   "district_code": "D48",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D48-0195",
+   "name": "Kazipur",
+   "name_bn": "কাজীপুর",
+   "district_code": "D48",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D48-0196",
+   "name": "Raiganj",
+   "name_bn": "রায়গঞ্জ",
+   "district_code": "D48",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D48-0197",
+   "name": "Shahjadpur",
+   "name_bn": "শাহজাদপুর",
+   "district_code": "D48",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D48-0198",
+   "name": "Sirajganj Sadar",
+   "name_bn": "সিরাজগঞ্জ",
+   "district_code": "D48",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D48-0199",
+   "name": "Tarash",
+   "name_bn": "তাড়াশ",
+   "district_code": "D48",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D48-0200",
+   "name": "Ullapara",
+   "name_bn": "উল্লাপাড়া",
+   "district_code": "D48",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D59-0391",
+   "name": "Bishwambharpur",
+   "name_bn": "বিশ্বম্ভরপুর",
+   "district_code": "D59",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D59-0392",
+   "name": "Chatak",
+   "name_bn": "ছাতক",
+   "district_code": "D59",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D59-0394",
+   "name": "Dewarabazar",
+   "name_bn": "দোয়ারাবাজার",
+   "district_code": "D59",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D59-0396",
+   "name": "Dharmapasha",
+   "name_bn": "ধর্মপাশা",
+   "district_code": "D59",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D59-0399",
+   "name": "Dirai",
+   "name_bn": "দিরাই",
+   "district_code": "D59",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D59-0393",
+   "name": "Jagannathpur",
+   "name_bn": "জগন্নাথপুর",
+   "district_code": "D59",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D59-0397",
+   "name": "Jamalganj",
+   "name_bn": "জামালগঞ্জ",
+   "district_code": "D59",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D59-0400",
+   "name": "Madhyanagar",
+   "name_bn": "মধ্যনগর",
+   "district_code": "D59",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D59-0398",
+   "name": "Shalla",
+   "name_bn": "শাল্লা",
+   "district_code": "D59",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D59-0390",
+   "name": "South Sunamganj",
+   "name_bn": "দক্ষিণ সুনামগঞ্জ",
+   "district_code": "D59",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D59-0389",
+   "name": "Sunamganj Sadar",
+   "name_bn": "সুনামগঞ্জ সদর",
+   "district_code": "D59",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D59-0395",
+   "name": "Taherpur",
+   "name_bn": "তাহিরপুর",
+   "district_code": "D59",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D60-0611",
+   "name": "Airport",
+   "name_bn": "এয়ারপোর্ট",
+   "district_code": "D60",
+   "kind": "METROPOLITAN"
+  },
+  {
+   "code": "D60-0360",
+   "name": "Balaganj",
+   "name_bn": "বালাগঞ্জ",
+   "district_code": "D60",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D60-0361",
+   "name": "Beanibazar",
+   "name_bn": "বিয়ানীবাজার",
+   "district_code": "D60",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D60-0362",
+   "name": "Bishwanath",
+   "name_bn": "বিশ্বনাথ",
+   "district_code": "D60",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D60-0371",
+   "name": "Dakshin Surma",
+   "name_bn": "দক্ষিণ সুরমা",
+   "district_code": "D60",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D60-0364",
+   "name": "Fenchuganj",
+   "name_bn": "ফেঞ্চুগঞ্জ",
+   "district_code": "D60",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D60-0365",
+   "name": "Golapganj",
+   "name_bn": "গোলাপগঞ্জ",
+   "district_code": "D60",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D60-0366",
+   "name": "Gowainghat",
+   "name_bn": "গোয়াইনঘাট",
+   "district_code": "D60",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D60-0367",
+   "name": "Jaintapur",
+   "name_bn": "জৈন্তাপুর",
+   "district_code": "D60",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D60-0610",
+   "name": "Jalalabad",
+   "name_bn": "জালালাবাদ",
+   "district_code": "D60",
+   "kind": "METROPOLITAN"
+  },
+  {
+   "code": "D60-0368",
+   "name": "Kanaighat",
+   "name_bn": "কানাইঘাট",
+   "district_code": "D60",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D60-0363",
+   "name": "Komponganj",
+   "name_bn": "কোম্পানীগঞ্জ",
+   "district_code": "D60",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D60-0608",
+   "name": "Kotwali",
+   "name_bn": "কোতোয়ালি",
+   "district_code": "D60",
+   "kind": "METROPOLITAN"
+  },
+  {
+   "code": "D60-0612",
+   "name": "Moglabazar",
+   "name_bn": "মোগলাবাজার",
+   "district_code": "D60",
+   "kind": "METROPOLITAN"
+  },
+  {
+   "code": "D60-0372",
+   "name": "Osmani",
+   "name_bn": "ওসমানী",
+   "district_code": "D60",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D60-0613",
+   "name": "Shah Paran",
+   "name_bn": "হজরত শাহ পরান",
+   "district_code": "D60",
+   "kind": "METROPOLITAN"
+  },
+  {
+   "code": "D60-0609",
+   "name": "South Surma",
+   "name_bn": "দক্ষিণ সুরমা",
+   "district_code": "D60",
+   "kind": "METROPOLITAN"
+  },
+  {
+   "code": "D60-0369",
+   "name": "Sylhet Sadar",
+   "name_bn": "সিলেট সদর",
+   "district_code": "D60",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D60-0370",
+   "name": "Zakiganj",
+   "name_bn": "জকিগঞ্জ",
+   "district_code": "D60",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D13-0064",
+   "name": "Basail",
+   "name_bn": "বাসাইল",
+   "district_code": "D13",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D13-0065",
+   "name": "Bhuapur",
+   "name_bn": "ভুয়াপুর",
+   "district_code": "D13",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D13-0066",
+   "name": "Delduar",
+   "name_bn": "দেলদুয়ার",
+   "district_code": "D13",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D13-0075",
+   "name": "Dhanbari",
+   "name_bn": "ধনবাড়ী",
+   "district_code": "D13",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D13-0067",
+   "name": "Ghatail",
+   "name_bn": "ঘাটাইল",
+   "district_code": "D13",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D13-0068",
+   "name": "Gopalpur",
+   "name_bn": "গোপালপুর",
+   "district_code": "D13",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D13-0074",
+   "name": "Kalihati",
+   "name_bn": "কালিহাতী",
+   "district_code": "D13",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D13-0069",
+   "name": "Madhupur",
+   "name_bn": "মধুপুর",
+   "district_code": "D13",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D13-0070",
+   "name": "Mirzapur",
+   "name_bn": "মির্জাপুর",
+   "district_code": "D13",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D13-0071",
+   "name": "Nagarpur",
+   "name_bn": "নাগরপুর",
+   "district_code": "D13",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D13-0072",
+   "name": "Sakhipur",
+   "name_bn": "সখিপুর",
+   "district_code": "D13",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D13-0073",
+   "name": "Tangail Sadar",
+   "name_bn": "টাঙ্গাইল সদর",
+   "district_code": "D13",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D56-0441",
+   "name": "Baliadangi",
+   "name_bn": "বালিয়াডাঙ্গী",
+   "district_code": "D56",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D56-0440",
+   "name": "Haripur",
+   "name_bn": "হরিপুর",
+   "district_code": "D56",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D56-0438",
+   "name": "Pirganj",
+   "name_bn": "পীরগঞ্জ",
+   "district_code": "D56",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D56-0439",
+   "name": "Ranisankail",
+   "name_bn": "রাণীশংকৈল",
+   "district_code": "D56",
+   "kind": "UPAZILA"
+  },
+  {
+   "code": "D56-0437",
+   "name": "Thakurgaon Sadar",
+   "name_bn": "ঠাকুরগাঁও সদর",
+   "district_code": "D56",
+   "kind": "UPAZILA"
+  }
+ ]
+}

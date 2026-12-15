@@ -80,6 +80,9 @@ public final class RecordResponses {
      * @param riskGrade         the risk grade, or null
      * @param riskScore         the risk score, or null
      * @param branchCode        the branch, or null
+     * @param branchName        the branch's name, or null
+     * @param branchDistrict    the district the customer named, or null
+     * @param branchThana       the thana the customer named, or null
      * @param completedSteps    the steps that completed successfully
      * @param failedAtStep      the step the journey failed at, or null
      * @param phoneMasked       the phone, masked, or null
@@ -108,6 +111,9 @@ public final class RecordResponses {
             String riskGrade,
             BigDecimal riskScore,
             String branchCode,
+            String branchName,
+            String branchDistrict,
+            String branchThana,
             List<String> completedSteps,
             String failedAtStep,
             String phoneMasked,
@@ -259,6 +265,9 @@ public final class RecordResponses {
                 record.riskGrade(),
                 record.riskScore(),
                 record.branchCode(),
+                record.branchName(),
+                record.branchDistrict(),
+                record.branchThana(),
                 record.completedSteps(),
                 record.failedAtStep(),
                 record.phoneMasked(),

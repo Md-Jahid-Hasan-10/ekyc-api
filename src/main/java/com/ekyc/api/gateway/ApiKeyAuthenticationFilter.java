@@ -11,6 +11,8 @@ import jakarta.servlet.http.HttpServletResponse;
 import java.io.IOException;
 import java.util.List;
 import java.util.Optional;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
 import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.web.filter.OncePerRequestFilter;
@@ -88,6 +90,8 @@ import org.springframework.web.filter.OncePerRequestFilter;
  * {@code AnonymousAuthenticationFilter} decides nobody is logged in.
  */
 public class ApiKeyAuthenticationFilter extends OncePerRequestFilter {
+
+    private static final Logger log = LoggerFactory.getLogger(ApiKeyAuthenticationFilter.class);
 
     /**
      * The path prefix this filter authenticates.
@@ -170,9 +174,17 @@ public class ApiKeyAuthenticationFilter extends OncePerRequestFilter {
 
     private final GatewayProperties properties;
 
+    private final JwtProperties jwtProperties;
+
     public ApiKeyAuthenticationFilter(ApiKeyResolver resolver, GatewayProperties properties) {
+        this(resolver, properties, new JwtProperties());
+    }
+
+    public ApiKeyAuthenticationFilter(ApiKeyResolver resolver, GatewayProperties properties,
+            JwtProperties jwtProperties) {
         this.resolver = resolver;
         this.properties = properties;
+        this.jwtProperties = jwtProperties;
     }
 
     @Override
@@ -190,6 +202,33 @@ public class ApiKeyAuthenticationFilter extends OncePerRequestFilter {
         // The credential-issuing endpoints. The caller has no credential YET — that is what
         // these endpoints are for. See EXEMPT_PATH_PREFIXES for the full reasoning.
         if (isExempt(path)) {
+            // BUT A STAFF JWT IS NOT "NO CREDENTIAL" — IT IS THE WRONG CREDENTIAL.
+            //
+            // Every exempted path is a CUSTOMER'S door: the customer exchanges the code
+            // in the link for a session token, and the customer asks to be sent a
+            // one-time code. A bank employee's JWT presented to one of these is a
+            // credential of the wrong KIND, and the platform's own rule is that the two
+            // kinds are not interchangeable — see the class javadoc of
+            // {@link JwtAuthenticationFilter}.
+            //
+            // The customer route makes that rule explicit already: the resume route
+            // refuses a staff JWT with a 401, because a customer who has lost their
+            // session token is there precisely because they have no credential, and a
+            // bank employee's JWT is not that. The exchange route is the same door and
+            // was the one place where the rule did not reach — this filter owns
+            // {@code /api/v1/**}, so nothing else would ever have checked.
+            //
+            // The check is on the HEADER'S SHAPE, not on the token's validity: this
+            // filter cannot verify a JWT — that is the JWT filter's job, and it does not
+            // run here. A bearer header on a customer's door is refused whether or not
+            // the token behind it is real, because the rule is about which KIND of
+            // credential is being offered.
+            if (presentsAStaffJwt(request)) {
+                log.info("A staff JWT was presented to the customer route {}", path);
+                writeUnauthorized(response);
+                return;
+            }
+
             filterChain.doFilter(request, response);
             return;
         }
@@ -273,6 +312,34 @@ public class ApiKeyAuthenticationFilter extends OncePerRequestFilter {
             }
         }
         return false;
+    }
+
+    /**
+     * Whether the request is offering a staff JWT.
+     *
+     * <p><strong>THE HEADER'S SHAPE IS THE QUESTION, NOT THE TOKEN'S VALIDITY.</strong>
+     * This filter cannot verify a JWT — that is the JWT filter's job, and the JWT filter
+     * does not run on {@code /api/v1/**}. So the question here is only "is a bearer
+     * credential being offered on a customer's door", and the answer is yes or no by the
+     * header alone. A bearer header with a garbage token behind it is still a bearer
+     * credential being offered, and it is refused the same way — because the rule is
+     * about which KIND of credential is presented, not about whether it happens to be
+     * real.
+     *
+     * @param request the request
+     * @return true if a staff JWT is being offered
+     */
+    private boolean presentsAStaffJwt(HttpServletRequest request) {
+        String authorization = request.getHeader(jwtProperties.getBearerHeader());
+
+        if (authorization == null) {
+            return false;
+        }
+
+        String prefix = jwtProperties.getBearerPrefix();
+
+        return prefix != null && !prefix.isEmpty()
+                && authorization.startsWith(prefix);
     }
 
     /**

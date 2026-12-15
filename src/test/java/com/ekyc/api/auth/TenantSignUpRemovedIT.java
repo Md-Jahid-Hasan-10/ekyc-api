@@ -160,6 +160,21 @@ class TenantSignUpRemovedIT {
      */
     private static final String ADMIN_ADDRESS = "bank.admin@bank.test";
 
+    /**
+     * The address the platform console's OWN route issues the invitation for.
+     *
+     * <p><strong>IT IS NOT THE SAME ADDRESS AS {@link #ADMIN_ADDRESS}, AND IT CANNOT BE.</strong>
+     * One staff address may hold ONE account across the WHOLE platform — every bank, every
+     * role (see {@code StaffEmailUniquenessService}). The fixture already holds
+     * {@link #ADMIN_ADDRESS} at {@link #BANK}, so the console's route would be refused for
+     * handing out the same address a second time — and it would be refused CORRECTLY.
+     *
+     * <p>So the route is given its own address. The route is not under test here; the
+     * invitation TOKEN it issues is. And the address it names has to be one the platform
+     * has not seen, or the request would never get as far as issuing a token.
+     */
+    private static final String ISSUED_ADMIN_ADDRESS = "issued.bank.admin@bank.test";
+
     // -------------------------------------------------------------------------
     //  The fixture
     // -------------------------------------------------------------------------
@@ -342,7 +357,7 @@ class TenantSignUpRemovedIT {
 
         assertThat(response.getStatusCode()).isEqualTo(HttpStatus.OK);
         assertThat(response.getBody()).contains("TENANT_ADMIN");
-        assertThat(response.getBody()).contains(ADMIN_ADDRESS);
+        assertThat(response.getBody()).contains(ISSUED_ADMIN_ADDRESS);
     }
 
     @Test
@@ -366,7 +381,7 @@ class TenantSignUpRemovedIT {
         try (Connection connection = ownerConnection();
                 PreparedStatement statement = connection.prepareStatement(
                         "SELECT client_id FROM auth.users WHERE email = ?")) {
-            statement.setString(1, ADMIN_ADDRESS);
+            statement.setString(1, ISSUED_ADMIN_ADDRESS);
             try (var result = statement.executeQuery()) {
                 result.next();
                 assertThat(result.getObject("client_id", UUID.class)).isEqualTo(createdBank.id());
@@ -452,7 +467,7 @@ class TenantSignUpRemovedIT {
                   "environment": "SANDBOX",
                   "adminEmail": "%s"
                 }
-                """.formatted(ADMIN_ADDRESS), platformToken);
+                """.formatted(ISSUED_ADMIN_ADDRESS), platformToken);
 
         assertThat(response.getStatusCode()).isEqualTo(HttpStatus.OK);
 

@@ -12,6 +12,7 @@ import java.util.Optional;
 import java.util.UUID;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -117,18 +118,28 @@ public class InvitationService {
      */
     private final BranchAvailability branchAvailability;
 
+    /**
+     * Whether a staff address is still free.
+     *
+     * <p>See {@link StaffEmailUniquenessService} for why the rule is global rather than
+     * per-tenant, and why the answer is a 409 that names no bank and no role.
+     */
+    private final StaffEmailUniquenessService emailUniqueness;
+
     public InvitationService(
             @org.springframework.beans.factory.annotation.Qualifier("authJdbcTemplate")
             JdbcTemplate authJdbcTemplate,
             PasswordService passwordService,
             AuthProperties properties,
             AuthTenantScope tenantScope,
-            BranchAvailability branchAvailability) {
+            BranchAvailability branchAvailability,
+            StaffEmailUniquenessService emailUniqueness) {
         this.authJdbcTemplate = authJdbcTemplate;
         this.passwordService = passwordService;
         this.properties = properties;
         this.tenantScope = tenantScope;
         this.branchAvailability = branchAvailability;
+        this.emailUniqueness = emailUniqueness;
     }
 
     // -------------------------------------------------------------------------
@@ -370,6 +381,18 @@ public class InvitationService {
         // is closed right now.
         requireAssignableBranch(clientId, role, branchCode);
 
+        // THE ADDRESS IS CHECKED BEFORE THE INVITATION IS ISSUED, NOT AFTER.
+        //
+        // The rule is that ONE address may hold ONE staff account across the WHOLE
+        // system — every bank, every role. So an address another bank already holds is
+        // refused here, at the invitation, and the refusal names no bank and no role.
+        //
+        // The check is advisory with respect to the write: another bank may take the
+        // address between this check and the acceptance. That is what the unique index
+        // and the catch at acceptance time are for.
+        String normalisedEmail = StaffEmail.forStorage(email);
+        emailUniqueness.requireFree(normalisedEmail, clientId);
+
         // THE TENANT SCOPE. The INSERT is to a tenant-scoped table with a WITH CHECK
         // clause, so without the tenant it fails with "new row violates row-level
         // security policy". The tenant is a PARAMETER here — the caller knows it.
@@ -388,7 +411,7 @@ public class InvitationService {
                             created_at = EXCLUDED.created_at,
                             branch_code = EXCLUDED.branch_code
                     """,
-                    clientId, email, role.code(), invitedBy,
+                    clientId, normalisedEmail, role.code(), invitedBy,
                     AuthService.hashToken(plaintext),
                     Timestamp.from(now.plus(properties.getInvitationTtl())),
                     Timestamp.from(now),
@@ -664,11 +687,20 @@ public class InvitationService {
             // Create the user. The password is one the INVITEE chose, so the forced-change
             // flag is false and the account is usable immediately.
             UUID created = UUID.randomUUID();
-            authJdbcTemplate.update("""
-                    INSERT INTO auth.users
-                        (id, client_id, email, password_hash, must_change_password, status)
-                    VALUES (?, ?, ?, ?, false, 'ACTIVE')
-                    """, created, invitation.clientId(), invitation.email(), newHash);
+            try {
+                authJdbcTemplate.update("""
+                        INSERT INTO auth.users
+                            (id, client_id, email, password_hash, must_change_password, status)
+                        VALUES (?, ?, ?, ?, false, 'ACTIVE')
+                        """, created, invitation.clientId(),
+                        StaffEmail.forStorage(invitation.email()), newHash);
+            } catch (DataIntegrityViolationException integrityFailure) {
+                // THE RACE, AT ACCEPTANCE TIME. The address was free when the invitation
+                // was issued, but another bank may have taken it since. The index refuses
+                // the second one, and the refusal is the same generic 409 — so it names
+                // no bank and no role.
+                throw emailUniqueness.translateDuplicateKey(integrityFailure);
+            }
 
             // And the role the invitation named.
             authJdbcTemplate.update("""

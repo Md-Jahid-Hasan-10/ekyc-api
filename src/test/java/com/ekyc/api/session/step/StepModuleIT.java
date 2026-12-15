@@ -472,6 +472,78 @@ class StepModuleIT {
     }
 
     // -------------------------------------------------------------------------
+    //  THE SAVED ANSWERS IN THE ATTEMPT'S RESPONSE
+    // -------------------------------------------------------------------------
+
+    @Test
+    @DisplayName("the attempt's response carries the answers the customer has saved")
+    void theAttemptResponseCarriesTheSavedAnswers() throws SQLException {
+        // THE RESPONSE CARRIES THE SAVED ANSWERS SO ONE ROUND TRIP CAN SEED EVERY FORM.
+        //
+        // The customer's own branch comes out of this map — so an empty map is a form
+        // that has forgotten what the customer told it. The step was completed, the
+        // answer was written, and the response says the customer has answered nothing.
+        UUID tenant = seedTenantWithConfig(
+                config("PHONE_OTP", 0, true, true, List.of()),
+                config("BRANCH_DETAILS", 1, true, true, List.of()));
+        UUID sessionId = createSession(tenant, "CUST-SAVED");
+
+        StepEngine.StepAttempt attempt = stepEngine.attempt(tenant, sessionId,
+                StepType.BRANCH_DETAILS, outcome("{\"branchId\":\"BRANCH-001\"}"));
+
+        assertThat(attempt.savedData()).containsKey("BRANCH_DETAILS");
+        // THE VALUE IS THE PARSED PAYLOAD — a JSON node, not a plain map.
+        assertThat(String.valueOf(attempt.savedData().get("BRANCH_DETAILS")))
+                .isEqualTo("{\"branchId\":\"BRANCH-001\"}");
+    }
+
+    @Test
+    @DisplayName("the attempt's response carries the answers of the steps BEFORE it too")
+    void theAttemptResponseCarriesTheEarlierAnswersAsWell() throws SQLException {
+        // THE CONTROL CASE FOR THE ONE ABOVE.
+        //
+        // The two tests together say the map is not "the answer to this step" — it is
+        // EVERY answer the customer has given. A reader that only looked at the current
+        // step's row would pass the first test and fail this one.
+        UUID tenant = seedTenantWithConfig(
+                config("PHONE_OTP", 0, true, true, List.of()),
+                config("BRANCH_DETAILS", 1, true, true, List.of()));
+        UUID sessionId = createSession(tenant, "CUST-SAVED2");
+
+        stepEngine.attempt(tenant, sessionId, StepType.PHONE_OTP, success());
+
+        StepEngine.StepAttempt attempt = stepEngine.attempt(tenant, sessionId,
+                StepType.BRANCH_DETAILS, outcome("{\"branchId\":\"BRANCH-001\"}"));
+
+        assertThat(attempt.savedData()).containsKey("PHONE_OTP");
+        assertThat(attempt.savedData()).containsKey("BRANCH_DETAILS");
+    }
+
+    @Test
+    @DisplayName("the answers survive a step being completed AGAIN")
+    void theAnswersSurviveACompletion() throws SQLException {
+        // A CUSTOMER WHO CAME BACK AND CHANGED THEIR ANSWER.
+        //
+        // The map holds the CURRENT value, not the first one — so a customer who
+        // completed the step, went away and came back to change their mind sees their
+        // new answer, not the one they left behind.
+        UUID tenant = seedTenantWithConfig(
+                config("PHONE_OTP", 0, true, true, List.of()),
+                config("BRANCH_DETAILS", 1, true, true, List.of()));
+        UUID sessionId = createSession(tenant, "CUST-SAVED3");
+
+        stepEngine.attempt(tenant, sessionId, StepType.BRANCH_DETAILS,
+                outcome("{\"branchId\":\"BRANCH-001\"}"));
+
+        StepEngine.StepAttempt attempt = stepEngine.attempt(tenant, sessionId,
+                StepType.BRANCH_DETAILS, outcome("{\"branchId\":\"BRANCH-002\"}"));
+
+        assertThat(attempt.alreadyCompleted()).isTrue();
+        assertThat(String.valueOf(attempt.savedData().get("BRANCH_DETAILS")))
+                .isEqualTo("{\"branchId\":\"BRANCH-002\"}");
+    }
+
+    // -------------------------------------------------------------------------
     //  GATE 4 — RETRYABILITY
     // -------------------------------------------------------------------------
 

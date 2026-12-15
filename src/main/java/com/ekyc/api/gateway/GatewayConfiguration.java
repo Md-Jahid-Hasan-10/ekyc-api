@@ -543,7 +543,13 @@ public class GatewayConfiguration implements WebMvcConfigurer {
      * now checks the path itself.
      */
     private ApiKeyAuthenticationFilter apiKeyAuthenticationFilter() {
-        return new ApiKeyAuthenticationFilter(apiKeyResolver, gatewayProperties);
+        // THE JWT PROPERTIES ARE HANDED OVER SO THE FILTER CAN RECOGNISE A STAFF JWT.
+        //
+        // The exempt paths under /api/v1/ are the CUSTOMER's doors, and the platform's
+        // rule is that a staff JWT is not a customer's credential. This filter owns
+        // /api/v1/**, so it is the only place that can enforce the rule there — the JWT
+        // filter itself never runs on these paths.
+        return new ApiKeyAuthenticationFilter(apiKeyResolver, gatewayProperties, jwtProperties);
     }
 
     /**

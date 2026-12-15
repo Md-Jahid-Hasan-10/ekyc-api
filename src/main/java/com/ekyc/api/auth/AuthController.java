@@ -1,6 +1,7 @@
 package com.ekyc.api.auth;
 
 import com.ekyc.api.auth.model.AuthRequests;
+import com.ekyc.api.auth.model.EmailAvailability;
 import com.ekyc.api.auth.model.InvitationResponse;
 import com.ekyc.api.auth.model.LoginRequest;
 import com.ekyc.api.auth.model.LoginResponse;
@@ -22,10 +23,12 @@ import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.security.core.Authentication;
 import org.springframework.security.core.context.SecurityContextHolder;
+import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
+import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 
 /**
@@ -101,13 +104,65 @@ public class AuthController {
 
     private final InvitationService invitationService;
 
+    /**
+     * The tier that issues a password reset key.
+     *
+     * <p>See {@link PasswordResetKeyService} for the rule about WHO may be reset. The
+     * controller only wires it up; the rule itself lives in the service, so the two tiers
+     * are answered by the same place.
+     */
     private final PasswordResetKeyService passwordResetKeyService;
 
+    /**
+     * Whether a staff address is still free.
+     *
+     * <p>See {@link StaffEmailUniquenessService} for the rule. The controller uses it for
+     * the optional endpoint that lets a form check the address while the person is typing
+     * it; the refusal itself is raised deeper, where the write happens.
+     */
+    private final StaffEmailUniquenessService emailUniqueness;
+
     public AuthController(AuthService authService, InvitationService invitationService,
-            PasswordResetKeyService passwordResetKeyService) {
+            PasswordResetKeyService passwordResetKeyService,
+            StaffEmailUniquenessService emailUniqueness) {
         this.authService = authService;
         this.invitationService = invitationService;
         this.passwordResetKeyService = passwordResetKeyService;
+        this.emailUniqueness = emailUniqueness;
+    }
+
+    /**
+     * Whether a staff address is still free.
+     *
+     * <p><strong>ONLY AN ADMINISTRATOR MAY ASK, AND ONLY ABOUT AN ADDRESS THEY MAY USE.</strong>
+     * The answer is a BOOLEAN about one address, and the caller has to be authenticated and
+     * hold an administrative role — so the endpoint is not a way to ask about the platform's
+     * staff.
+     *
+     * <p><strong>THE ANSWER IS A BOOLEAN AND NOT A MESSAGE.</strong> "This address is
+     * already in use at Test Bank by a maker" is a way of discovering the staff of every
+     * bank in the platform. "That address is taken" is what a form needs, and it says
+     * nothing it should not.
+     *
+     * <p><strong>IT IS RATE LIMITED BY THE EXISTING PER-IP LIMIT</strong>, like every other
+     * dashboard route — the rate limiter runs on {@code /*} and classifies the dashboard
+     * paths. An endpoint that answers "is this address taken" is exactly the shape that
+     * would be walked to enumerate addresses, so it inherits the platform's per-IP limit
+     * rather than getting a route of its own.
+     */
+    @GetMapping("/dashboard/v1/users/email-available")
+    public ResponseEntity<ApiResponse<EmailAvailability>> emailAvailable(
+            @RequestParam(name = "email") String email) {
+
+        UUID userId = currentUserId();
+        UUID clientId = currentClientId();
+
+        requireAdministrator(clientId, userId);
+
+        boolean available = emailUniqueness.isFree(email, clientId);
+
+        return ResponseEntity.ok(ApiResponse.success(
+                new EmailAvailability(available), CorrelationIdHolder.getOrCreate()));
     }
 
     // -------------------------------------------------------------------------

@@ -158,6 +158,18 @@ class AuthIT {
 
     private static final String EMAIL = "staff@bank.test";
 
+    /**
+     * The OTHER tenant's staff member's address.
+     *
+     * <p><strong>IT IS NOT THE SAME ADDRESS, AND THAT IS NOW THE RULE.</strong> A staff
+     * address is one person in the WHOLE system: {@code uq_users_email_global} forbids
+     * the same normalised address at two banks, and the login path already refused to
+     * resolve an ambiguous one. So the other tenant's fixture carries a DIFFERENT
+     * address — the cross-tenant case is now "two different people at two banks", and
+     * the ambiguity case has no way to exist.
+     */
+    private static final String OTHER_EMAIL = "other.staff@bank.test";
+
     @Autowired
     private TestRestTemplate rest;
 
@@ -192,10 +204,11 @@ class AuthIT {
             insertUser(connection, TENANT, "mustchange@bank.test",
                     passwordService.hash(PASSWORD), true);
 
-            // A user at a DIFFERENT tenant with the SAME email address — the case that
-            // proves the tenant is a credential input and not decoration.
-            deleteUser(connection, OTHER_TENANT, EMAIL);
-            insertUser(connection, OTHER_TENANT, EMAIL, passwordService.hash(PASSWORD), false);
+            // A user at a DIFFERENT tenant, with their OWN address. A staff address is
+            // one person in the whole system, so the other tenant cannot hold this one.
+            deleteUser(connection, OTHER_TENANT, OTHER_EMAIL);
+            insertUser(connection, OTHER_TENANT, OTHER_EMAIL, passwordService.hash(PASSWORD),
+                    false);
 
             // A role for the main user.
             try (PreparedStatement statement = connection.prepareStatement(
@@ -452,21 +465,28 @@ class AuthIT {
     }
 
     @Test
-    @DisplayName("the same email at ANOTHER tenant does not authenticate here")
-    void theSameEmailAtAnotherTenantDoesNotAuthenticate() throws Exception {
-        // The tenant is a CREDENTIAL INPUT. The same address exists at two tenants, and a
-        // login at the wrong one must fail — otherwise alice at bank A signs in as alice at
-        // bank B, and every request afterwards carries the wrong tenant, so the RLS policy
-        // evaluates against the wrong tenant.
+    @DisplayName("a login at the WRONG tenant does not authenticate here")
+    void aLoginAtTheWrongTenantDoesNotAuthenticate() throws Exception {
+        // The tenant is a CREDENTIAL INPUT. Two different people hold two different
+        // addresses, one at each tenant, and a login that names the wrong tenant must
+        // fail — otherwise alice at bank A signs in as alice at bank B, and every request
+        // afterwards carries the wrong tenant, so the RLS policy evaluates against the
+        // wrong tenant.
         ResponseEntity<String> response = post("/api/v1/auth/login",
                 loginBody(OTHER_TENANT, EMAIL, PASSWORD));
 
-        // It does NOT fail — the user exists there, with the same password. What matters is
-        // that the token names the RIGHT tenant. So: the other tenant's login works, and
-        // the token's clientId claim is that tenant.
-        assertThat(response.getStatusCode()).isEqualTo(HttpStatus.OK);
+        // It FAILS — the address belongs to the other tenant, and naming the wrong
+        // tenant with the right address is not a valid credential.
+        assertThat(response.getStatusCode()).isEqualTo(HttpStatus.UNAUTHORIZED);
 
-        String token = dataOf(response).get("accessToken").asText();
+        // And the OTHER tenant's own person logs in at THEIR tenant, and the token names
+        // it.
+        ResponseEntity<String> theirs = post("/api/v1/auth/login",
+                loginBody(OTHER_TENANT, OTHER_EMAIL, PASSWORD));
+
+        assertThat(theirs.getStatusCode()).isEqualTo(HttpStatus.OK);
+
+        String token = dataOf(theirs).get("accessToken").asText();
         assertThat(claimOf(token, "clientId")).isEqualTo(OTHER_TENANT.toString());
 
         // And the token from the FIRST tenant names the first tenant.

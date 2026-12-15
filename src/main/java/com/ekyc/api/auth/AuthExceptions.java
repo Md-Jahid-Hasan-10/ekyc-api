@@ -1,5 +1,6 @@
 package com.ekyc.api.auth;
 
+import com.ekyc.api.gateway.ConflictException;
 import com.ekyc.api.gateway.UnprocessableEntityException;
 import java.util.Map;
 
@@ -177,6 +178,43 @@ public final class AuthExceptions {
 
         public Forbidden(String message) {
             super(message);
+        }
+    }
+
+    /**
+     * The address is already in use by another staff member.
+     *
+     * <p><strong>THE MESSAGE SAYS NOTHING ABOUT WHO OWNS THE ADDRESS, AND THAT IS THE
+     * POINT.</strong> "This email is already in use" tells the person typing the form that
+     * they need a different address. "This email is already in use at Test Bank by a maker"
+     * tells them something else entirely: it is a way of discovering which addresses exist
+     * at which bank, and who holds them. An authenticated administrator would be able to
+     * enumerate the staff of every bank in the platform, one guess at a time.
+     *
+     * <p>So the message names the problem and the remedy, and nothing else. The bank and
+     * the role that hold the address are in the OPERATOR'S LOG, where they belong — the log
+     * says who was refused and why, and the caller hears only what it needs to fix.
+     *
+     * <p><strong>THE ADDRESS ITSELF IS NOT IN THE DETAILS EITHER.</strong> The details
+     * carry the field name, so the form can put the message next to the email input. The
+     * value is already in the form the person is looking at; echoing it into a log line
+     * would write a personal identifier into the log for no reason.
+     */
+    public static class DuplicateEmail extends ConflictException {
+
+        private static final long serialVersionUID = 1L;
+
+        /**
+         * The message every duplicate-address failure carries.
+         *
+         * <p>The same string for every caller and every bank, because the answer is the same
+         * for all of them: this address is taken.
+         */
+        public static final String MESSAGE =
+                "This email is already in use. Use a different email.";
+
+        public DuplicateEmail() {
+            super("auth.duplicate_email", MESSAGE, java.util.Map.of("field", "email"));
         }
     }
 }

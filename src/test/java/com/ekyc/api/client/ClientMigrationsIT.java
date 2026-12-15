@@ -562,8 +562,20 @@ class ClientMigrationsIT {
         //
         // The rows are DELETED, not skipped around: this test is about the constraint's
         // list, and the list is what is under test.
-        executeAsOwner("DELETE FROM client.client_change_audit WHERE change_type = "
-                + "'RISK_MATRIX_CHANGED'");
+        //
+        // AND EVERY TYPE THE REPLACEMENT LIST REFUSES HAS TO GO — NOT ONLY THE ONE THIS
+        // TEST IS ABOUT. A CHECK constraint is validated against the rows that exist
+        // when it is added, so the replacement list cannot be INSTALLED over a table
+        // that holds ANY row the list refuses. The container is shared by the whole
+        // class, so a row of a type added later — `SESSION_CREATED` — was already in
+        // the table, and the constraint could not be installed over it. The install
+        // failed with the constraint's own name in the error and pointed at a
+        // constraint the test was about to DROP anyway.
+        //
+        // So the rows are removed BY THE LIST'S OWN LOGIC: every type the replacement
+        // refuses. That is the same rule the constraint enforces, applied by hand.
+        executeAsOwner("DELETE FROM client.client_change_audit WHERE change_type IN ("
+                + "'RISK_MATRIX_CHANGED', 'SESSION_CREATED')");
 
         executeAsOwner("ALTER TABLE client.client_change_audit "
                 + "DROP CONSTRAINT client_change_audit_change_type_check");
@@ -595,16 +607,7 @@ class ClientMigrationsIT {
                 + "DROP CONSTRAINT client_change_audit_change_type_check");
         executeAsOwner("ALTER TABLE client.client_change_audit "
                 + "ADD CONSTRAINT client_change_audit_change_type_check CHECK (change_type IN ("
-                + "'CONFIG_VERSION_PUBLISHED',"
-                + "'NOTIFY_CUSTOMER_ON_DECISION_CHANGED',"
-                + "'NOTIFY_BANK_ON_DECISION_CHANGED',"
-                + "'DECISION_EMAIL_ENABLED_CHANGED',"
-                + "'DECISION_SMS_ENABLED_CHANGED',"
-                + "'COMPLIANCE_POLICY_CHANGED',"
-                + "'RETENTION_CHANGED',"
-                + "'KYC_STEPS_CHANGED',"
-                + "'RISK_MATRIX_CHANGED',"
-                + "'BRANCH_CHANGED'))");
+                + unionChangeTypeList() + "))");
 
         executeAsAppRole("INSERT INTO client.client_change_audit ("
                 + "client_id, change_type, old_value, new_value, actor_type, "
@@ -626,6 +629,35 @@ class ClientMigrationsIT {
     // -------------------------------------------------------------------------
     //  Helpers
     // -------------------------------------------------------------------------
+
+    /**
+     * The union list of change types, as a SQL fragment — TAKEN FROM THE ENUM.
+     *
+     * <p><strong>WHY THIS IS NOT A HAND-COPIED LIST.</strong> A hand-copied list is the
+     * same mistake in a different place: it passes while the code has grown a value the
+     * constraint refuses. This test's own comments say the enum is the single source of
+     * truth for "what the platform can write" — and a list written out here quietly
+     * stopped being that the moment a new change type was added.
+     *
+     * <p>It did. The dashboard's session door added {@code SESSION_CREATED}, and this
+     * list — still the one written before that type existed — refused it, so the repair
+     * this test performs left the constraint NARROWER than the code. The test failed on
+     * its own loop, which is the loop that was there to catch exactly this.
+     *
+     * @return the quoted, comma-separated list of every change type
+     */
+    private static String unionChangeTypeList() {
+        StringBuilder list = new StringBuilder();
+
+        for (ClientAuditService.ChangeType type : ClientAuditService.ChangeType.values()) {
+            if (list.length() > 0) {
+                list.append(",");
+            }
+            list.append("'").append(type.name()).append("'");
+        }
+
+        return list.toString();
+    }
 
     /**
      * Seeds one client and its settings for a given pair of tenants, as the OWNER with the

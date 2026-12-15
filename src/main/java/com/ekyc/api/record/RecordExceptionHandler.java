@@ -52,9 +52,23 @@ import org.springframework.web.bind.annotation.RestControllerAdvice;
  * catch-all would answer a designed refusal with {@code 500 internal.error} — telling the
  * reviewer the platform had an internal fault when the truth was that the record does not
  * exist.
+ *
+ * <p><strong>AND NOW THE THIRD: THE IMAGE ROUTE.</strong>
+ * {@link ReviewImageController} serves a reviewer's photograph and raises this module's
+ * refusals too — an unknown step ({@code record.unknown_image_step}), a missing record
+ * ({@code record.not_found}) and a missing photograph
+ * ({@code record.image_not_found}). It was NOT in this list, so all three fell through to
+ * the global catch-all and answered {@code 500 request.failed}: a reviewer who asked for
+ * a case that did not exist was told the platform was broken.
+ *
+ * <p>It was found by the widened scope scan in {@code ErrorMappingIT}, which is the scan
+ * that asks the question every module's advice has to answer — "which controllers can
+ * raise my exceptions, and does my list name them?" — for the whole source tree rather
+ * than for one package.
  */
 @RestControllerAdvice(assignableTypes = {RecordController.class,
-        ReviewRecordController.class})
+        ReviewRecordController.class,
+        ReviewImageController.class})
 @Order(Ordered.HIGHEST_PRECEDENCE + 100)
 public class RecordExceptionHandler {
 

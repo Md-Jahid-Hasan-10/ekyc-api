@@ -13,6 +13,7 @@ import static org.mockito.Mockito.when;
 import com.ekyc.api.auth.AuthService;
 import com.ekyc.api.auth.AuthTenantScope;
 import com.ekyc.api.auth.InvitationService;
+import com.ekyc.api.auth.StaffEmailUniquenessService;
 import com.ekyc.api.auth.model.UserRole;
 import java.sql.ResultSet;
 import java.time.Instant;
@@ -78,12 +79,22 @@ class PlatformClientServiceTest {
     @Mock
     private InvitationService invitationService;
 
+    @Mock
+    private StaffEmailUniquenessService emailUniqueness;
+
+    @Mock
+    private DefaultJourneySeeder defaultJourneySeeder;
+
+    @Mock
+    private BranchDisplayNames branchDisplayNames;
+
     private PlatformClientService service;
 
     @BeforeEach
     void setUp() {
         service = new PlatformClientService(clientJdbcTemplate, authJdbcTemplate,
-                mock(AuthTenantScope.class), mock(AuthService.class), invitationService);
+                mock(AuthTenantScope.class), mock(AuthService.class), invitationService,
+                emailUniqueness, defaultJourneySeeder, branchDisplayNames);
     }
 
     /**
@@ -282,7 +293,8 @@ class PlatformClientServiceTest {
                 ((java.util.function.Supplier<?>) invocation.getArgument(1)).get());
 
         service = new PlatformClientService(clientJdbcTemplate, authJdbcTemplate,
-                scope, mock(AuthService.class), invitationService);
+                scope, mock(AuthService.class), invitationService, emailUniqueness,
+                defaultJourneySeeder, branchDisplayNames);
 
         // THE ROWS THE QUERY WOULD RETURN. A maker on a branch, and an administrator on
         // none — the second row is the LEFT JOIN's whole reason.
@@ -325,7 +337,8 @@ class PlatformClientServiceTest {
                 ((java.util.function.Supplier<?>) invocation.getArgument(1)).get());
 
         service = new PlatformClientService(clientJdbcTemplate, authJdbcTemplate,
-                scope, mock(AuthService.class), invitationService);
+                scope, mock(AuthService.class), invitationService, emailUniqueness,
+                defaultJourneySeeder, branchDisplayNames);
 
         givenStaffRows(new StaffRow(MAKER_ID, "maker@example.com", "MAKER", BRANCH));
 
@@ -348,7 +361,8 @@ class PlatformClientServiceTest {
                 ((java.util.function.Supplier<?>) invocation.getArgument(1)).get());
 
         service = new PlatformClientService(clientJdbcTemplate, authJdbcTemplate,
-                scope, mock(AuthService.class), invitationService);
+                scope, mock(AuthService.class), invitationService, emailUniqueness,
+                defaultJourneySeeder, branchDisplayNames);
 
         // ONE USER, ONE ROLE, ONE BRANCH — ONE ROW. If the join fanned out, the grouping
         // would see the user twice and list them as two people.
